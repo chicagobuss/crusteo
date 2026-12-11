@@ -112,7 +112,7 @@ restart ([compatibility.md](compatibility.md#cursor-acp)).
 ### Not yet
 
 Terminals, checking out pull requests and forge search, rewind and fork, provider subagents,
-`list_commands` content, password auth. All of these
+`list_commands` content. All of these
 get Paseo's answer to an unknown request, or a refusal that says so.
 
 ## Crates
@@ -140,7 +140,8 @@ Reef.
 
 | Flag | Default | |
 |---|---|---|
-| `--listen` | `127.0.0.1:6797` (`BURROW_LISTEN`, comma-separated) | Repeatable. The first must bind at start; the others are retried until they bind (a VPN that comes up later). There is no password support. Bind it wider only on a locked-down network. |
+| `--listen` | `127.0.0.1:6797` (`BURROW_LISTEN`, comma-separated) | Repeatable. The first must bind at start; the others are retried until they bind (a VPN that comes up later). Bound wider than loopback, give it a password, or keep it on a locked-down network. |
+| `--password-file` | none (`BURROW_PASSWORD_FILE`; `PASEO_PASSWORD` wins) | The daemon password, as Paseo's: clients must give it. See [install.md](install.md#give-it-a-password). |
 | `--home` | `$BURROW_HOME`, else `~/.burrow` | Records, timelines and `server-id`, the identity clients key the host by. |
 | `--worktrees-root` | `<home>/worktrees` (`BURROW_WORKTREES_ROOT`) | Where new git worktrees go, as `<project hash>/<slug>`. |
 | `--claude-bin`, `--no-claude` | `claude` on PATH | Claude is offered when found. |
@@ -153,13 +154,9 @@ Reef.
 | `--echo-provider` | off | A provider that answers from the prompt text, for trying clients without a model. |
 | `--server-id`, `--hostname`, `--advertise-version` | taken from home, the OS, and `<version>-burrow` | What `server_info` reports. |
 | `--seed-demo` | off | Adds a placeholder project and agent to an empty home. |
-| `--allow-host`, `--allow-origin` | none | Extra `Host` and `Origin` values to accept at upgrade. |
-| `--mcp-tokenless` | off (`BURROW_MCP_TOKENLESS`) | Serves the agent tools (MCP) to a client with no token, as Burrow did before 0.2.0. Off, such a client is refused; it sends the token in `<home>/mcp-token`. Agents always send their own. |
+| `--allow-host`, `--allow-origin` | none | Extra `Host` values, and the `Origin` values, to accept at upgrade. `--allow-origin` replaces the default, `https://app.paseo.sh`, as Paseo's `cors.allowedOrigins` does; `'*'` accepts any origin. |
 
 Other settings:
-- Each `BURROW_*` variable here was `CARAPACE_*` before 0.1.0-beta.1. For one release the old
-  name still works when the new one is not set, and the log says it is deprecated. The default
-  home moves from `~/.carapace` on first start ([install.md](install.md#upgrading-from-carapace)).
 - `BURROW_LOG=debug` turns on verbose logs.
 - `BURROW_CLAUDE_TRACE=<dir>` records every frame exchanged with each Claude Code process as
   JSONL. A recording contains account details, so scrub it before using it as a fixture.

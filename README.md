@@ -20,7 +20,7 @@ A 76-second overview video:
 
 https://github.com/user-attachments/assets/f5af6fcf-6d1e-4ad6-b496-8fcaaa0aaa2d
 
-> **Status: 0.2.2. Early, and moving fast; expect rough edges.** Crusteo is not affiliated
+> **Status: 0.3.0. Early, and moving fast; expect rough edges.** Crusteo is not affiliated
 > with or endorsed by the Paseo project. Everything speaks Paseo's daemon protocol (version 1), so
 > Paseo's own apps and CLI work with Burrow, and Crusteo and Reef work with Paseo's daemons. See
 > [docs/burrow/compatibility.md](docs/burrow/compatibility.md) for exactly which versions were
@@ -45,8 +45,7 @@ Reef runs `--open`), the desktop takes its hosts from Reef and keeps following t
 removed in Skiff comes and goes on the desktop too. It also takes the fleet's label catalog from
 Reef, so labels belong to agents, as in Skiff, and Lanes groups by them. And it connects only to
 Reef: Reef passes each daemon through to it, so the desktop needs to reach Reef and nothing else,
-as a phone does. `overrides` give a host another address (reached directly) or a password, for
-this desktop only.
+as a phone does.
 
 ## Screenshots
 
@@ -141,9 +140,9 @@ Paseo's apps and Paseo's CLI all connect to it.
   `burrow import-paseo` brings over its projects, workspaces, labels and agents, which carry on their
   sessions; it only ever reads `~/.paseo`. The [install guide](docs/burrow/install.md) covers
   both, upgrades, and going back.
-- **Not yet:** diffs, file editing, voice, Paseo's connected hosts and relay pairing, terminals
-  that outlive a restart of Burrow, and passwords, so keep Burrow on loopback or a locked-down
-  network such as a VPN.
+- **Not yet:** diffs, file editing, voice, Paseo's connected hosts and relay pairing, and
+  terminals that outlive a restart of Burrow. Off loopback, give it a password
+  (`--password-file`) or keep it on a locked-down network such as a VPN.
 
 Try it with a placeholder project and agent:
 
@@ -235,24 +234,24 @@ the data directory:
 - On first launch Crusteo writes a default list containing only `localhost:6767`. After that the file
   in the data directory is the source of truth. Edit it there, or use the **Hosts** screen (sidebar
   footer).
-- `CRUSTEO_HOSTS=/path/to/hosts.json` uses a different host list without touching the saved one.
+- `CRUSTEO_HOSTS=/path/to/hosts.json` uses a different host list without touching the saved one
+  (standalone only).
 - In [reef mode](#how-the-parts-fit) the list comes from Reef instead (asked for every 30
-  seconds), and `reef-hosts.json` keeps the last one, so a start without Reef still has hosts.
-  `reef.json` in the data directory turns it on:
+  seconds), and the desktop reaches every daemon through Reef. `reef.json` in the data directory
+  turns it on:
 
   ```json
   {
     "url": "http://reef.example:6798",
-    "token": "…",
-    "overrides": {"hst_…": {"endpoint": "10.0.0.5:6767"}}
+    "token": "…"
   }
   ```
 
   `token` is a device token Reef prints when it starts (not needed with `--open`). The desktop
   then connects only to Reef, which passes each daemon through with its own address, ssh and
-  password for it. `overrides` give a host, by its id, another address, which this desktop then
-  connects to directly, or a password. `"direct": true` connects to every daemon directly, as
-  with a Reef from before 0.2.1 or one at an `https://` address.
+  password for it. Reef must be 0.2.1 or later and at an `http://` address. A `reef.json` that
+  does not read, or that still has `direct` or `overrides` (dropped in 0.3.0), is shown as an
+  error on the Hosts screen, and the desktop does not fall back to its own host list.
 
 A daemon only accepts connections from other machines if it is listening on a reachable address:
 Burrow's `--listen`, or Paseo's `listen` and `hostnames` settings.

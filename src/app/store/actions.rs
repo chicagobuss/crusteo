@@ -4,7 +4,6 @@
 use fleet::prompt::{ImageAttachment, Prompt};
 use fleet::{HostId, requests};
 use gpui_kit::gpui::{App, AppContext, Context, Task};
-use paseo_client::Client;
 use serde_json::{Value, json};
 
 use super::{
@@ -51,28 +50,13 @@ impl FleetStore {
         })
     }
 
-    /// In reef mode, a new agent's `labels` for its create request: those
-    /// given, else those the workspace's agents share
-    /// ([`fleet::labels::workspace_default`]). None outside reef mode, or
-    /// for a workspace not made yet with none given: it inherits.
-    fn new_agent_labels(
-        &self,
-        host: &HostId,
-        workspace: Option<&str>,
-        labels: Option<Vec<fleet::labels::LabelId>>,
-    ) -> Option<Value> {
-        let catalog = self.fleet.labels.as_ref()?;
-        let ids = match labels {
-            Some(ids) => ids,
-            None => {
-                let directory = &self.fleet.host(host)?.directory;
-                let workspace = directory.workspaces.get(workspace?)?;
-                let agents = (directory.agents.values())
-                    .filter(|agent| agent.workspace_id.as_deref() == Some(workspace.id.as_str()));
-                fleet::labels::workspace_default(agents, workspace, catalog)
-            }
-        };
-        Some(json!({ fleet::labels::KEY: fleet::labels::encode(&ids) }))
+    /// A new agent's `labels` for its create request: its tiers
+    /// ([`fleet::tiers`]), such as the lane it was made from. None with no
+    /// tiers: it starts unplaced.
+    fn new_agent_labels(tiers: &[Option<String>]) -> Option<Value> {
+        let request = fleet::tiers::set_request("", tiers, &serde_json::Map::new());
+        let labels = &request["labels"];
+        (labels.as_object().is_some_and(|map| !map.is_empty())).then(|| labels.clone())
     }
 
     /// Reef's label catalog, when it is newer than the one there is: Lanes
@@ -86,147 +70,68 @@ impl FleetStore {
         self.publish(true, cx);
     }
 
-    /// Reef mode: changes the labels of `agents` on `host` by `changes`,
-    /// named as the picker names them. Each agent keeps its own labels but
-    /// those taken off, plus those put on; a name the catalog lacks is made
-    /// at Reef first. The batch names each change's label by its id, as
-    /// reef-mode lanes key them, so it lands when the agents' labels have
-    /// those ids.
-    pub fn relabel_agents(
+    /// Changes how tier values look or sort at Reef ([`fleet::tiers`]):
+    /// `{"op": "tier_color", "value", "color"}` or `{"op": "tier_order",
+    /// "values"}`. Every client then shows it; this one at once, from the
+    /// catalog Reef answers with. None outside reef mode, where tiers take
+    /// their colours from their names; else whether Reef took it.
+    pub fn edit_tiers(
         &mut self,
-        host: &HostId,
-        agents: Vec<String>,
-        changes: Vec<LabelChange>,
+        edit: Value,
         cx: &mut Context<Self>,
-    ) -> Task<LabelBatch> {
-        let failed = |error: String| {
-            Task::ready(LabelBatch {
-                applied: vec![],
-                error: Some(error),
+    ) -> Option<Task<Result<(), String>>> {
+        let link = self.reef.as_ref().map(|status| status.link.clone())?;
+        Some(cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_spawn(async move { link.edit_labels(&edit) })
+                .await;
+            this.update(cx, |store, cx| match answer {
+                Ok((_, catalog)) => {
+                    store.set_catalog(catalog, cx);
+                    Ok(())
+                }
+                Err(error) => {
+                    // A Reef from before tiers refuses the op. Nothing is
+                    // lost: this desktop keeps the change as its own.
+                    eprintln!("crusteo: Reef kept no tier change: {error}");
+                    Err(error)
+                }
             })
-        };
-        let Some(link) = self.reef.as_ref().map(|reef| reef.link.clone()) else {
-            return failed("Labels are Reef's, and this desktop is not on a Reef".into());
-        };
-        let Some(catalog) = &self.fleet.labels else {
-            return failed("Reef's labels have not arrived yet".into());
-        };
-        let missing: Vec<String> = (changes.iter())
-            .filter(|change| change.assigned && catalog.by_name(&change.name).is_none())
-            .map(|change| change.name.trim().to_string())
-            .collect();
-        let host = host.clone();
-        cx.spawn(async move |this, cx| {
-            let failed = |error: String| LabelBatch {
-                applied: vec![],
-                error: Some(error),
-            };
-            for name in missing {
-                let link = link.clone();
-                let edit = json!({ "op": "create", "name": name });
-                let answer = cx
-                    .background_spawn(async move { link.edit_labels(&edit) })
-                    .await;
-                let catalog = match answer {
-                    Ok((_, catalog)) => catalog,
-                    Err(error) => return failed(error),
-                };
-                if this
-                    .update(cx, |store, cx| store.set_catalog(catalog, cx))
-                    .is_err()
-                {
-                    return failed("crusteo is closing".into());
-                }
-            }
-            let plan = this.update(cx, |store, _| store.relabel_plan(&host, &agents, &changes));
-            let (client, writes, applied) = match plan {
-                Ok(Ok(plan)) => plan,
-                Ok(Err(error)) => return failed(error),
-                Err(_) => return failed("crusteo is closing".into()),
-            };
-            for (agent, ids) in writes {
-                let message = fleet::labels::set_request(&agent, &ids);
-                let failure = match send_request(&client, message, WRITE_TIMEOUT).await {
-                    Err(error) => Some(error),
-                    Ok(payload) => reply_error(&payload),
-                };
-                if let Some(error) = failure {
-                    return failed(error);
-                }
-            }
-            LabelBatch {
-                applied,
-                error: None,
-            }
-        })
+            .map_err(|_| "closed".to_string())?
+        }))
     }
 
-    /// What [`Self::relabel_agents`] sends: each agent's new labels, and
-    /// the changes by label id. Agents whose labels stay the same are left
-    /// out.
-    #[allow(clippy::type_complexity)]
-    fn relabel_plan(
+    /// Moves `agents` on `host` to the lane of `path`: each one's tier
+    /// labels set, those it has beyond `path` cleared, its other labels
+    /// left alone ([`fleet::tiers::set_request`]). Agents already there are
+    /// left out. The writes go together; the first that fails is the error.
+    pub fn set_tiers(
         &self,
         host: &HostId,
         agents: &[String],
-        changes: &[LabelChange],
-    ) -> Result<
-        (
-            Client,
-            Vec<(String, Vec<fleet::labels::LabelId>)>,
-            Vec<LabelChange>,
-        ),
-        String,
-    > {
-        let catalog = self
-            .fleet
-            .labels
-            .as_ref()
-            .ok_or("Reef's labels have not arrived yet")?;
-        let link = self
-            .links
-            .get(host)
-            .ok_or_else(|| self.not_connected(host))?;
-        let by_id: Vec<(fleet::labels::LabelId, bool)> = (changes.iter())
-            .filter_map(|change| {
-                let label = catalog.by_name(&change.name)?;
-                Some((label.id.clone(), change.assigned))
-            })
+        path: &[Option<String>],
+        cx: &App,
+    ) -> Task<Result<(), String>> {
+        let Some(found) = self.fleet.host(host) else {
+            return Task::ready(Err(self.not_connected(host)));
+        };
+        let writes: Vec<Task<Result<Value, String>>> = (agents.iter())
+            .filter_map(|id| found.directory.agents.get(id))
+            .filter(|agent| fleet::tiers::path(&agent.labels) != path)
+            .map(|agent| fleet::tiers::set_request(&agent.id, path, &agent.labels))
+            .map(|message| self.write(host, message, cx))
             .collect();
-        let found = self
-            .fleet
-            .host(host)
-            .ok_or_else(|| self.not_connected(host))?;
-        let mut writes = Vec::new();
-        for agent in agents {
-            let Some(current) = found.directory.agents.get(agent) else {
-                continue;
-            };
-            let workspace =
-                (current.workspace_id.as_deref()).and_then(|id| found.directory.workspaces.get(id));
-            let had = fleet::labels::effective(current, workspace, catalog);
-            let mut ids: Vec<_> = (had.iter())
-                .filter(|id| !by_id.iter().any(|(off, on)| !on && off == *id))
-                .cloned()
-                .collect();
-            for (id, on) in &by_id {
-                if *on && !ids.contains(id) {
-                    ids.push(id.clone());
-                }
+        cx.background_spawn(async move {
+            let mut failure = None;
+            for write in writes {
+                let error = match write.await {
+                    Err(error) => Some(error),
+                    Ok(payload) => reply_error(&payload),
+                };
+                failure = failure.or(error);
             }
-            // One that would keep its labels keeps inheriting them, if it does.
-            if ids != had {
-                writes.push((agent.clone(), ids));
-            }
-        }
-        let applied = (by_id.into_iter())
-            .map(|(id, assigned)| LabelChange {
-                name: id.to_string(),
-                color: String::new(),
-                assigned,
-            })
-            .collect();
-        Ok((link.client.clone(), writes, applied))
+            failure.map_or(Ok(()), Err)
+        })
     }
 
     /// The protocol has one assignment per request. Preserve successful writes
@@ -561,11 +466,10 @@ impl FleetStore {
         &mut self,
         plan: &fleet::creation::Plan,
         agent: Option<(Value, Prompt)>,
-        labels: Option<Vec<fleet::labels::LabelId>>,
+        tiers: &[Option<String>],
         cx: &mut Context<Self>,
     ) -> Task<Result<Created, String>> {
-        // A new workspace has no agents to share labels from.
-        let labels = self.new_agent_labels(&plan.host, None, labels);
+        let labels = Self::new_agent_labels(tiers);
         let support = self
             .fleet
             .host(&plan.host)
@@ -646,19 +550,19 @@ impl FleetStore {
         })
     }
 
-    /// Creates an agent in a workspace and returns its id when ready. In
-    /// reef mode it carries `labels`, else its workspace's default.
+    /// Creates an agent in a workspace, with `tiers`, and returns its id
+    /// when ready.
     pub fn create_agent(
         &mut self,
         host: &HostId,
         workspace_id: &str,
         config: Value,
         prompt: Option<Prompt>,
-        labels: Option<Vec<fleet::labels::LabelId>>,
+        tiers: &[Option<String>],
         cx: &mut Context<Self>,
     ) -> Task<Result<String, String>> {
         let mut message = requests::create_agent(Some(workspace_id), config, prompt, &uuid_v4());
-        if let Some(labels) = self.new_agent_labels(host, Some(workspace_id), labels) {
+        if let Some(labels) = Self::new_agent_labels(tiers) {
             message["labels"] = labels;
         }
         let task = self.write(host, message, cx);

@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use burrow_provider::{Command, Image, Mode, ProviderEvent};
+use burrow_provider::{Command, Image, Mode, Origin, ProviderEvent, SteerAnswer};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -45,6 +45,9 @@ pub struct Settings {
     pub cwd: String,
     pub model: Option<String>,
     pub mode: Option<String>,
+    /// Set when the CLI was started for Burrow's full-access mode: the
+    /// agent's own mode that stands for it, shown as this mode instead.
+    pub full_access: Option<(String, Mode)>,
     pub thinking: Option<String>,
     /// The agent's session id, to resume instead of starting fresh.
     pub resume: Option<String>,
@@ -226,6 +229,8 @@ pub struct Session<L: Launcher> {
     /// Set while `session/load` replays the conversation.
     replaying: bool,
     turn: Option<String>,
+    /// The daemon was told the running turn started ([`Self::accepted`]).
+    started_told: bool,
     /// The running turn's prompt had text, so the agent's echo of it is
     /// not shown again.
     submitted_text: bool,
@@ -276,6 +281,7 @@ impl<L: Launcher> Session<L> {
             early: Vec::new(),
             replaying: false,
             turn: None,
+            started_told: false,
             submitted_text: false,
             turn_usage: None,
             fallback_message_id: None,
@@ -329,9 +335,32 @@ impl<L: Launcher> Session<L> {
             "sessionId": self.session_id,
             "model": self.current_model,
             "thinkingOptionId": self.thinking,
-            "modeId": self.current_mode,
+            "modeId": self.shown_mode(),
             "extra": {"title": self.title, "updatedAt": self.updated_at},
         })
+    }
+
+    /// The current mode as clients see it: in a CLI started for full
+    /// access, the agent's mode that stands for it shows as full access.
+    fn shown_mode(&self) -> Option<String> {
+        let mode = self.current_mode.clone()?;
+        Some(match &self.settings.full_access {
+            Some((stands_for, full)) if *stands_for == mode => full.id.clone(),
+            _ => mode,
+        })
+    }
+
+    /// The modes a client can switch this session to. Full access is one
+    /// only when the CLI was started for it: switching to it would need a
+    /// new CLI.
+    fn shown_modes(&self) -> Vec<Mode> {
+        let mut modes = self.modes.clone();
+        if let Some((_, full)) = &self.settings.full_access
+            && !modes.is_empty()
+        {
+            modes.push(full.clone());
+        }
+        modes
     }
 
     fn emit_runtime(&self) {
@@ -343,13 +372,11 @@ impl<L: Launcher> Session<L> {
     fn emit_mode(&self) {
         if !self.modes.is_empty() {
             self.emit_live(ProviderEvent::ModesAvailable {
-                modes: self.modes.clone(),
+                modes: self.shown_modes(),
             });
         }
-        if let Some(mode) = &self.current_mode {
-            self.emit_live(ProviderEvent::ModeChanged {
-                mode_id: mode.clone(),
-            });
+        if let Some(mode) = self.shown_mode() {
+            self.emit_live(ProviderEvent::ModeChanged { mode_id: mode });
         }
         self.emit_runtime();
     }
@@ -504,14 +531,17 @@ impl<L: Launcher> Session<L> {
 
     fn on_command(&mut self, command: Command) {
         if self.stage != Stage::Ready {
-            if !matches!(command, Command::Interrupt) {
+            let Command::Interrupt { expected } = command else {
                 self.held.push_back(command);
                 return;
-            }
-            // A prompt that was not sent yet is simply dropped.
+            };
+            // A prompt that was not sent yet is simply dropped: the one
+            // the interrupt names, or every one when it names none.
             let mut canceled = Vec::new();
             self.held.retain(|held| match held {
-                Command::Prompt { turn_id, .. } => {
+                Command::Prompt { turn_id, .. }
+                    if expected.as_ref().is_none_or(|expected| expected == turn_id) =>
+                {
                     canceled.push(turn_id.clone());
                     false
                 }
@@ -534,8 +564,21 @@ impl<L: Launcher> Session<L> {
             } => self.prompt(turn_id, message_id, &text, &images),
             // ACP has no way to add to a running turn; the daemon never
             // sends this to a provider without `steer`.
-            Command::Steer { .. } => warn!("ACP agents cannot steer a running turn"),
-            Command::Interrupt => {
+            Command::Steer { message_id, .. } => {
+                warn!("ACP agents cannot steer a running turn");
+                self.emit(ProviderEvent::Steered {
+                    message_id,
+                    answer: SteerAnswer::Refused("ACP agents cannot steer a running turn".into()),
+                });
+            }
+            Command::Interrupt { expected } => {
+                // `session/cancel` names the session, not a turn, so the
+                // check is made here: an interrupt meant for a turn that
+                // has ended since must not cancel the one running now.
+                if expected.is_some() && expected != self.turn {
+                    debug!(running = ?self.turn, "an interrupt for another turn; ignored");
+                    return;
+                }
                 self.cancel_permissions();
                 if self.turn.is_some() {
                     self.notify("session/cancel", self.session_params());
@@ -554,11 +597,11 @@ impl<L: Launcher> Session<L> {
     fn prompt(&mut self, turn: String, message_id: String, text: &str, images: &[Image]) {
         self.flush_user_message();
         self.turn = Some(turn.clone());
+        self.started_told = false;
         self.fallback_message_id = None;
         self.submitted_text = !text.trim().is_empty();
-        self.emit(ProviderEvent::TurnStarted {
-            turn: Some(turn.clone()),
-        });
+        // Started once the agent works on it ([`Self::accepted`]): one it
+        // answers with an error before anything else was refused.
         let mut prompt = Vec::new();
         if !text.is_empty() {
             prompt.push(json!({"type": "text", "text": text}));
@@ -572,6 +615,22 @@ impl<L: Launcher> Session<L> {
     }
 
     fn set_mode(&mut self, mode: String, setup: bool) {
+        // Full access is how the CLI was started, not a mode it can be put
+        // in: in a CLI started for it, it is the agent's mode that stands
+        // for it; in any other, it is refused, and the real mode reported
+        // again, so the agent does not read as running without asking.
+        let mode = match &self.settings.full_access {
+            Some((stands_for, full)) if mode == full.id => stands_for.clone(),
+            None if mode == crate::FULL_ACCESS => {
+                warn!(
+                    "{}: full access is chosen when the agent is created; it stays in its mode",
+                    self.settings.provider
+                );
+                self.emit_mode();
+                return self.next_setup(setup);
+            }
+            _ => mode,
+        };
         if !self.modes.is_empty() {
             if !self.modes.iter().any(|m| m.id == mode) {
                 let ids: Vec<&str> = self.modes.iter().map(|m| m.id.as_str()).collect();
@@ -855,6 +914,7 @@ impl<L: Launcher> Session<L> {
                 if let Some(usage) = usage_of(&result["usage"]) {
                     self.turn_usage = Some(usage);
                 }
+                self.accepted();
                 if result["stopReason"] == "cancelled" {
                     self.synthesize_canceled_tools();
                     self.finish_turn(ProviderEvent::TurnCanceled {
@@ -1065,6 +1125,17 @@ impl<L: Launcher> Session<L> {
         if kind == "user_message_chunk" {
             return self.on_user_chunk(update);
         }
+        // The agent's work on the turn: it took the prompt.
+        const WORK: [&str; 5] = [
+            "agent_message_chunk",
+            "agent_thought_chunk",
+            "tool_call",
+            "tool_call_update",
+            "plan",
+        ];
+        if WORK.contains(&kind) {
+            self.accepted();
+        }
         self.flush_user_message();
         match kind {
             "agent_message_chunk" => {
@@ -1219,6 +1290,25 @@ impl<L: Launcher> Session<L> {
         }
     }
 
+    /// The agent works on the running turn's prompt: it is told started,
+    /// once. ACP answers `session/prompt` only at the turn's end, so the
+    /// agent's first output for it, or a permission it asks, or that
+    /// answer, is the sign it took the prompt; an error answered before any
+    /// of them is a refusal.
+    fn accepted(&mut self) {
+        let Some(turn) = &self.turn else {
+            return;
+        };
+        if std::mem::replace(&mut self.started_told, true) {
+            return;
+        }
+        let turn = Some(turn.clone());
+        self.emit(ProviderEvent::TurnStarted {
+            turn,
+            origin: Origin::Prompt,
+        });
+    }
+
     fn finish_turn(&mut self, event: ProviderEvent) {
         self.flush_user_message();
         // A turn that did not complete leaves no way to answer its
@@ -1319,6 +1409,7 @@ impl<L: Launcher> Session<L> {
     }
 
     fn on_permission(&mut self, id: Value, params: &Value) {
+        self.accepted();
         let call = &params["toolCall"];
         let call_id = call["toolCallId"].as_str().unwrap_or_default();
         let snapshot = self

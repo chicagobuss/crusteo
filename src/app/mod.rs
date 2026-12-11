@@ -2,6 +2,7 @@
 //! navigation; switching layout does not reconnect or lose the place.
 
 pub mod config;
+pub mod find;
 pub mod images;
 pub mod nav;
 pub mod notifications;

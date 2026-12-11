@@ -10,13 +10,44 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use super::create::PARENT_AGENT_LABEL;
-use super::live::{Live, interrupt};
+use super::live::{Holding, Live, interrupt};
+use super::turn::{CancelCause, Retire};
 use super::{resolve, update_quietly};
 use crate::daemon::Daemon;
 
 /// How long a session told to stop gets before its replacement starts
 /// anyway. Codex's gives app-server 2 s to exit.
 const SESSION_END_WAIT: Duration = Duration::from_secs(10);
+
+/// Lets go of the agent's session `live`, under the agent's lock: first it
+/// stops taking work (it is no longer the agent's session), then its CLI is
+/// told to shut down. The next session waits for that CLI to exit
+/// ([`until_retired`]). Every way of stopping a CLI goes through here (B8).
+///
+/// What waits in the agent's inbox stays there: it is the agent's, not the
+/// session's, and the next batch the inbox releases starts a new CLI.
+pub(super) fn retire(daemon: &Daemon, agent_id: &str, live: &Arc<Live>) {
+    let cell = daemon.agents.cell(agent_id);
+    cell.set_retiring(live);
+    if (daemon.agents.live(agent_id)).is_some_and(|now| Arc::ptr_eq(&now, live)) {
+        daemon.agents.forget(agent_id);
+    }
+    // What it asked goes with it: the next session starts with none.
+    super::live::deny_pending(daemon, agent_id, live);
+    let _ = live.commands.send(Command::Shutdown);
+}
+
+/// Waits, at most [`SESSION_END_WAIT`], for the CLI of the agent's session
+/// last let go of to exit, before a new one starts.
+pub(super) async fn until_retired(daemon: &Daemon, agent_id: &str) {
+    let cell = daemon.agents.cell(agent_id);
+    if !cell.until_retired(SESSION_END_WAIT).await {
+        warn!(
+            agent_id,
+            "the session let go of did not end in time; starting the new one anyway"
+        );
+    }
+}
 
 /// Lets go of idle agents' CLIs every `idle_check`, as Paseo 0.14 releases
 /// idle runtimes: the next prompt resumes the session in a new one.
@@ -37,11 +68,7 @@ pub async fn release_idle_loop(daemon: Arc<Daemon>, mut shutdown: watch::Receive
 /// has a provider session to resume, is idle, and none of its subagents is
 /// busy. Returns the agents let go of.
 pub async fn release_idle(daemon: &Arc<Daemon>, after: Duration) -> Vec<String> {
-    let live: Vec<(String, Arc<Live>)> = (daemon.agents.live.lock())
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .map(|(id, live)| (id.clone(), live.clone()))
-        .collect();
+    let live: Vec<(String, Arc<Live>)> = daemon.agents.sessions();
     let busy: Vec<&str> = (live.iter())
         .filter(|(_, live)| live.busy())
         .map(|(id, _)| id.as_str())
@@ -62,7 +89,15 @@ pub async fn release_idle(daemon: &Arc<Daemon>, after: Duration) -> Vec<String> 
         if resumable != Some(true) || agent.busy() || agent.idle_for() < after {
             continue;
         }
-        let _gate = agent.gate.lock().await;
+        // Kept while it waits to hear from an agent it prompted, or has
+        // messages of its own to go (Paseo's `isProtected`,
+        // `bootstrap.ts:1641-1646`; Codex's M6b review 29).
+        let queued = daemon.agents.cell(agent_id).has_pending();
+        if crate::mcp::finish::protects(daemon, agent_id) || queued {
+            continue;
+        }
+        let cell = daemon.agents.cell(agent_id);
+        let _gate = cell.op.lock().await;
         let still = (daemon.agents.live(agent_id)).is_some_and(|now| Arc::ptr_eq(&now, agent));
         if !still || agent.busy() || agent.idle_for() < after {
             continue;
@@ -72,12 +107,7 @@ pub async fn release_idle(daemon: &Arc<Daemon>, after: Duration) -> Vec<String> 
             provider = agent.info.id,
             "releasing the CLI of an agent idle for an hour; its next prompt resumes it"
         );
-        let ended = agent.ended.subscribe();
-        (daemon.agents.released.lock())
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(agent_id.clone(), ended);
-        daemon.agents.forget(agent_id);
-        let _ = agent.commands.send(Command::Shutdown);
+        retire(daemon, agent_id, agent);
         super::set_cli(daemon, agent_id, None);
         released.push(agent_id.clone());
     }
@@ -85,18 +115,19 @@ pub async fn release_idle(daemon: &Arc<Daemon>, after: Duration) -> Vec<String> 
 }
 
 /// `kill_agent` (Paseo's `closeAgent`): ends the agent's CLI, its turn
-/// with it. The agent stays, `closed`, and a later prompt resumes it.
+/// with it. The agent stays, `closed`, and a later prompt resumes it; so
+/// does a message that waited in its inbox, which starts a new CLI once
+/// this one is closed.
 pub async fn close(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> {
     let agent_id = resolve(daemon, key)?;
+    // Held until the agent's record says closed, so a batch the turn's end
+    // releases starts its CLI after that, not under it.
+    let cell = daemon.agents.cell(&agent_id);
+    let _gate = cell.op.lock().await;
     if let Some(live) = daemon.agents.live(&agent_id) {
-        let _gate = live.gate.lock().await;
-        let _ = interrupt(&live).await;
-        let ended = live.ended.subscribe();
-        (daemon.agents.released.lock())
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(agent_id.clone(), ended);
-        daemon.agents.forget(&agent_id);
-        let _ = live.commands.send(Command::Shutdown);
+        let close = CancelCause::Retire(Retire::Close);
+        let _ = interrupt(daemon, &agent_id, &live, close, Holding::Op).await;
+        retire(daemon, &agent_id, &live);
     }
     update_quietly(daemon, &agent_id, |agent| {
         agent.status = AgentStatus::Closed;
@@ -104,32 +135,19 @@ pub async fn close(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> {
         agent.pending_permissions.clear();
         agent.cli = None;
     });
+    // Who follows it learns it closed, as from a CLI that exits by itself:
+    // its session is let go of already, so that exit says nothing (Paseo's
+    // `closed` state; Codex's M6b review 15, Gemini's 14).
+    cell.happened(super::cell::Happened::Closed);
     Ok(agent_id)
 }
 
-/// Waits for the CLI of a session let go of for being idle to exit, so the
-/// one that resumes it does not find the session still held.
-async fn wait_released(daemon: &Daemon, agent_id: &str) {
-    let ended = (daemon.agents.released.lock())
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(agent_id);
-    if let Some(mut ended) = ended
-        && tokio::time::timeout(SESSION_END_WAIT, ended.wait_for(|ended| *ended))
-            .await
-            .is_err()
-    {
-        warn!(
-            agent_id,
-            "the released session did not end in time; resuming it anyway"
-        );
-    }
-}
-
 /// Closes an idle agent's session when its provider was found again since
-/// it started (its CLI was upgraded), so the prompt about to be sent starts
+/// it started (its CLI was upgraded), so the batch about to be sent starts
 /// the new CLI on the same provider session. A running agent keeps its CLI.
-pub(super) async fn restart_if_superseded(daemon: &Arc<Daemon>, agent_id: &str) {
-    wait_released(daemon, agent_id).await;
+/// Called under the agent's lock, by the step sending the batch.
+pub(super) async fn restart_superseded(daemon: &Arc<Daemon>, agent_id: &str) {
+    until_retired(daemon, agent_id).await;
     let Some(live) = daemon.agents.live(agent_id) else {
         return;
     };
@@ -137,10 +155,9 @@ pub(super) async fn restart_if_superseded(daemon: &Arc<Daemon>, agent_id: &str) 
     if current.is_none_or(|current| Arc::ptr_eq(&current, &live.provider)) {
         return;
     }
-    let _gate = live.gate.lock().await;
     let idle = {
-        let state = live.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.active_turn.is_none() && state.permissions.is_empty()
+        let run = live.run();
+        run.run.is_none() && !run.asking()
     };
     let still = daemon
         .agents
@@ -152,19 +169,8 @@ pub(super) async fn restart_if_superseded(daemon: &Arc<Daemon>, agent_id: &str) 
             provider = live.info.id,
             "restarting the agent's CLI, which was upgraded"
         );
-        let mut ended = live.ended.subscribe();
-        daemon.agents.forget(agent_id);
-        let _ = live.commands.send(Command::Shutdown);
-        // The old CLI lets go of the session before the new one resumes it:
-        // Codex refuses a thread another app-server still has open.
-        if tokio::time::timeout(SESSION_END_WAIT, ended.wait_for(|ended| *ended))
-            .await
-            .is_err()
-        {
-            warn!(
-                agent_id,
-                "the old session did not end in time; starting the new one anyway"
-            );
-        }
+        retire(daemon, agent_id, &live);
+        // The old CLI lets go of the session before the new one resumes it.
+        until_retired(daemon, agent_id).await;
     }
 }

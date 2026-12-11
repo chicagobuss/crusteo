@@ -160,6 +160,8 @@ pub(crate) fn new_workspace(
 /// - a Claude Code session's markers, which Paseo clears for every provider.
 pub const AGENT_UNSET: &[&str] = &[
     "PASEO_HOME",
+    "PASEO_PASSWORD",
+    "BURROW_PASSWORD_FILE",
     "PASEO_WORKSPACE_ID",
     "PASEO_TERMINAL_ID",
     "PASEO_NODE_ENV",
@@ -185,10 +187,13 @@ const PASEO_APP_CLI_DIRS: &[&str] = &["/Applications/Paseo.app/Contents/Resource
 /// than interrupt; where its daemon is (`PASEO_HOST`), so a `paseo` command
 /// it runs reaches Burrow without `--host`; what the client that made it
 /// asked for (`paseo run --env`); and the Paseo app's CLI on its `PATH`.
+/// An agent in a workspace also gets `PASEO_WORKSPACE_ID`, as Paseo gives it,
+/// since several workspaces can share one directory.
 pub(super) fn agent_env(
     daemon: &Daemon,
     agent_id: &str,
     cwd: &str,
+    workspace_id: Option<&str>,
     provider_config: Option<&Value>,
 ) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = (provider_config.and_then(|c| c["env"].as_object()))
@@ -202,8 +207,21 @@ pub(super) fn agent_env(
     if let Some(endpoint) = daemon.local_endpoint.get() {
         env.push(("PASEO_HOST".into(), endpoint.clone()));
     }
-    env.push(("PASEO_AGENT_ID".into(), agent_id.to_string()));
-    env.push(("PASEO_AGENT_CWD".into(), cwd.to_string()));
+    env.extend(identity_env(agent_id, cwd, workspace_id));
+    env
+}
+
+/// Who the agent is, in Paseo's variables (`agentIdentityEnv`). These come
+/// after [`AGENT_UNSET`] is applied, so an agent's own workspace id wins over
+/// one Burrow inherited, and an agent with none gets none.
+fn identity_env(agent_id: &str, cwd: &str, workspace_id: Option<&str>) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("PASEO_AGENT_ID".into(), agent_id.to_string()),
+        ("PASEO_AGENT_CWD".into(), cwd.to_string()),
+    ];
+    if let Some(workspace_id) = workspace_id {
+        env.push(("PASEO_WORKSPACE_ID".into(), workspace_id.to_string()));
+    }
     env
 }
 
@@ -270,6 +288,26 @@ fn with_programs<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_env_names_the_agents_workspace() {
+        let with = identity_env("agt", "/w", Some("wks_1"));
+        assert!(
+            with.contains(&("PASEO_WORKSPACE_ID".into(), "wks_1".into())),
+            "{with:?}"
+        );
+        assert!(
+            with.contains(&("PASEO_AGENT_ID".into(), "agt".into())),
+            "{with:?}"
+        );
+        let without = identity_env("agt", "/w", None);
+        assert!(
+            !without.iter().any(|(key, _)| key == "PASEO_WORKSPACE_ID"),
+            "{without:?}"
+        );
+        // Burrow's own inherited value is still cleared for every agent.
+        assert!(AGENT_UNSET.contains(&"PASEO_WORKSPACE_ID"));
+    }
 
     #[test]
     fn an_agent_finds_burrow_and_paseo_on_its_path() {

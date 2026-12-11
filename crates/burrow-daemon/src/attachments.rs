@@ -22,15 +22,25 @@ const OUTSIDE: &str = "Access outside of workspace is not allowed";
 
 pub struct Attachments {
     dir: PathBuf,
+    /// Where a client's uploaded files are (Paseo's `<home>/uploads`).
+    uploads: PathBuf,
 }
+
+/// The largest uploaded image a prompt takes (`MAX_UPLOADED_IMAGE_BYTES`,
+/// `file-upload/index.ts:11` at v0.19.1).
+const MAX_UPLOADED_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 
 impl Attachments {
     pub fn new(home: Option<&Path>, server_id: &str) -> Self {
-        let dir = match home {
-            Some(home) => home.join("attachments"),
-            None => std::env::temp_dir().join(format!("burrow-attachments-{server_id}")),
+        let (dir, uploads) = match home {
+            Some(home) => (home.join("attachments"), home.join("uploads")),
+            None => {
+                let temp = std::env::temp_dir();
+                let dir = temp.join(format!("burrow-attachments-{server_id}"));
+                (dir, temp.join(format!("burrow-uploads-{server_id}")))
+            }
         };
-        Self { dir }
+        Self { dir, uploads }
     }
 
     /// Keeps a prompt's images and returns the `user_message`'s `images`.
@@ -50,6 +60,90 @@ impl Attachments {
             .collect()
     }
 
+    /// [`keep`](Self::keep), for a prompt that is saved naming its images:
+    /// one that cannot be written fails it, as Paseo's write of a queued
+    /// message's image does (`queuedAttachments`, `session.ts:10144-10158`;
+    /// Codex's M7 review 25). One that is not an image is left out.
+    pub fn keep_all(&self, images: &[Image]) -> Result<Vec<Value>, String> {
+        let mut kept = Vec::new();
+        for image in images {
+            if extension(&image.mime_type).is_none() || STANDARD.decode(image.data.trim()).is_err()
+            {
+                continue;
+            }
+            let path = self.keep_one(image)?;
+            kept.push(json!({"path": path.to_string_lossy(), "mimeType": image.mime_type}));
+        }
+        Ok(kept)
+    }
+
+    /// The image an `uploaded_file` attachment with the role `image` names,
+    /// read as Paseo reads one (`readUploadedImageFile`, `file-upload/
+    /// index.ts:25-76` at v0.19.1): a regular file inside the uploads, of
+    /// at most 50 MB, in Paseo's words when it is not.
+    pub fn uploaded(&self, attachment: &Value) -> Result<Image, String> {
+        const OUTSIDE_UPLOADS: &str = "Uploaded image path is outside the uploads directory.";
+        let root = self.uploads.canonicalize().map_err(|_| OUTSIDE_UPLOADS)?;
+        let path = attachment["path"].as_str().unwrap_or_default().trim();
+        if path.is_empty() {
+            return Err(OUTSIDE_UPLOADS.into());
+        }
+        let name = attachment["fileName"].as_str().unwrap_or_default();
+        let missing = |error: std::io::Error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("Uploaded image not found: {name}"),
+            _ => error.to_string(),
+        };
+        let file = Path::new(path).canonicalize().map_err(missing)?;
+        if file == root || !file.starts_with(&root) {
+            return Err(OUTSIDE_UPLOADS.into());
+        }
+        let metadata = std::fs::metadata(&file).map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err("Uploaded image path is not a regular file.".into());
+        }
+        if metadata.len() > MAX_UPLOADED_IMAGE_BYTES {
+            return Err(format!(
+                "Uploaded image exceeds the {MAX_UPLOADED_IMAGE_BYTES} byte limit ({} bytes).",
+                metadata.len()
+            ));
+        }
+        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+        let named = attachment["mimeType"].as_str().unwrap_or_default();
+        let mime_type = sniff(&bytes).unwrap_or(named).to_string();
+        Ok(Image {
+            data: STANDARD.encode(bytes),
+            mime_type,
+        })
+    }
+
+    /// The images `kept` names (`[{path, mimeType}]`, as [`keep`](Self::keep)
+    /// returns them), read back: for a saved message restored after a
+    /// restart. One that is gone, or not in the attachments, is left out.
+    pub fn images(&self, kept: &[Value]) -> Vec<Image> {
+        let dir = self.dir.canonicalize().ok();
+        kept.iter()
+            .filter_map(|image| {
+                let path = image["path"].as_str()?;
+                let mime_type = image["mimeType"].as_str()?.to_string();
+                let file = Path::new(path).canonicalize().ok()?;
+                if file.parent() != dir.as_deref() {
+                    warn!(path, "a saved message's image is not among the attachments");
+                    return None;
+                }
+                match std::fs::read(&file) {
+                    Ok(bytes) => Some(Image {
+                        data: STANDARD.encode(bytes),
+                        mime_type,
+                    }),
+                    Err(error) => {
+                        warn!(path, %error, "a saved message's image is gone");
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
     fn keep_one(&self, image: &Image) -> Result<PathBuf, String> {
         let extension = extension(&image.mime_type).ok_or("not an image type")?;
         let bytes = STANDARD
@@ -62,10 +156,19 @@ impl Attachments {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let path = self.dir.join(format!("{hash}.{extension}"));
         if !path.is_file() {
-            // Write then rename, so a reader never sees half an image.
-            let temp = self.dir.join(format!("{hash}.{extension}.tmp"));
+            // Write then rename, so a reader never sees half an image; under
+            // a name of its own, so two sends of the same image do not trip
+            // over each other's (Codex's M7b review 24). The file there,
+            // whoever wrote it, is the image.
+            let unique = uuid::Uuid::new_v4();
+            let temp = self.dir.join(format!("{hash}.{extension}.{unique}.tmp"));
             std::fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
-            std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+            if let Err(error) = std::fs::rename(&temp, &path) {
+                let _ = std::fs::remove_file(&temp);
+                if !path.is_file() {
+                    return Err(error.to_string());
+                }
+            }
         }
         Ok(path)
     }
@@ -142,6 +245,22 @@ fn mime_type(extension: &str) -> Option<&'static str> {
     TYPES.iter().find(|(e, _)| *e == extension).map(|(_, m)| *m)
 }
 
+/// The raster type `bytes` are, by their first bytes (`sniffRasterMimeType`,
+/// `image-dimensions.ts:179-187` at v0.19.1).
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +309,32 @@ mod tests {
             attachments.read(root, path, Some(2)),
             Err("File is too large to display".into())
         );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Codex's M7b review 24: sends of the same new image at once all keep
+    /// it.
+    #[test]
+    fn the_same_image_kept_at_once_is_kept_by_each() {
+        let (attachments, home) = scratch();
+        let attachments = std::sync::Arc::new(attachments);
+        for round in 0..20u8 {
+            let bytes = [b'r', round];
+            let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let keepers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (attachments, start) = (attachments.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        attachments.keep_all(&[image(&bytes, "image/png")])
+                    })
+                })
+                .collect();
+            for keeper in keepers {
+                let kept = keeper.join().unwrap();
+                assert_eq!(kept.map(|k| k.len()), Ok(1), "round {round}");
+            }
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 

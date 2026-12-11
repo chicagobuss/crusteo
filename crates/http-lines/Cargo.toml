@@ -1,0 +1,16 @@
+[package]
+name = "http-lines"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A small HTTP/1.1 client whose answers are read line by line and whose requests end when dropped"
+
+[dependencies]
+serde.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+# HTTPS on rustls with ring, as ureq has it elsewhere in the workspace.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
+# Lines handed to a caller on another executor, such as the desktop's.
+async-channel = "2"

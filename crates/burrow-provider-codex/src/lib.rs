@@ -75,7 +75,7 @@ impl CodexProvider {
             binary,
             version,
             catalog: Arc::new(Mutex::new(catalog)),
-            trace_dir: burrow_provider::env::var_os("BURROW_CODEX_TRACE").map(PathBuf::from),
+            trace_dir: std::env::var_os("BURROW_CODEX_TRACE").map(PathBuf::from),
             launch: None,
         })
     }
@@ -293,6 +293,11 @@ impl Provider for CodexProvider {
             commands,
             events: event_rx,
         })
+    }
+
+    /// app-server starts its thread at once, and names it.
+    fn opens_at_start(&self) -> bool {
+        true
     }
 
     fn history(&self, cwd: &str, session_id: &str) -> Vec<HistoryItem> {

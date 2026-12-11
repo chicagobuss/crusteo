@@ -54,6 +54,39 @@ pub struct AgentConfig {
     /// Sent as `clientCapabilities._meta`.
     pub capability_meta: Option<Value>,
     pub models: Models,
+    /// A [`FULL_ACCESS`] mode Burrow adds to the agent's own, when its CLI
+    /// has a flag that runs commands without asking.
+    pub full_access: Option<FullAccess>,
+}
+
+/// Burrow's own mode for an ACP agent started so that it runs commands
+/// without asking, beside the modes the agent lists. The agent itself is in
+/// [`FullAccess::mode`] meanwhile.
+pub const FULL_ACCESS: &str = "full-access";
+
+/// How an agent is started for [`FULL_ACCESS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullAccess {
+    /// Put before the command's own arguments (`cursor-agent --force acp`).
+    pub flag: String,
+    /// The agent's own mode it runs in (Cursor's `agent`).
+    pub mode: String,
+    /// What the mode says, for people choosing it.
+    pub description: String,
+}
+
+impl FullAccess {
+    /// The mode as clients list it.
+    pub fn as_mode(&self) -> burrow_provider::Mode {
+        burrow_provider::Mode {
+            id: FULL_ACCESS.into(),
+            label: "Full access".into(),
+            description: Some(self.description.clone()),
+            icon: Some("ShieldOff".into()),
+            color_tier: Some("dangerous".into()),
+            unattended: true,
+        }
+    }
 }
 
 /// Cursor's agent, `cursor-agent acp`, as Paseo's catalog adds it: provider
@@ -70,6 +103,17 @@ pub fn cursor(binary: Option<&Path>) -> AgentConfig {
         permission_provider: "acp".into(),
         capability_meta: Some(json!({"parameterizedModelPicker": true})),
         models: Models::CursorExtension,
+        // Cursor's `--force` ("allow commands unless explicitly denied")
+        // holds over ACP too: a command outside the allowlist runs without
+        // a permission request, and one the config's `deny` names is still
+        // refused, without asking.
+        full_access: Some(FullAccess {
+            flag: "--force".into(),
+            mode: "agent".into(),
+            description: "Runs commands without asking (Cursor's --force). Commands your Cursor \
+                          configuration denies stay refused. Chosen when the agent is created."
+                .into(),
+        }),
     }
 }
 
@@ -87,6 +131,7 @@ pub fn opencode(binary: Option<&Path>) -> AgentConfig {
         permission_provider: "acp".into(),
         capability_meta: None,
         models: Models::Session,
+        full_access: None,
     }
 }
 
@@ -154,6 +199,7 @@ pub fn gemini(binary: Option<&Path>) -> AgentConfig {
         permission_provider: "acp".into(),
         capability_meta: None,
         models: Models::Session,
+        full_access: None,
     }
 }
 
@@ -173,11 +219,17 @@ pub const CAPABILITIES: Capabilities = Capabilities {
 /// The providers-snapshot entry of an agent with what its probe found.
 /// There is no default mode: the session's own current mode stands.
 pub fn info(config: &AgentConfig, catalog: &Catalog) -> ProviderInfo {
+    let mut modes = catalog.modes.clone();
+    if let Some(full) = &config.full_access
+        && !modes.is_empty()
+    {
+        modes.push(full.as_mode());
+    }
     ProviderInfo {
         id: config.id.clone(),
         label: config.label.clone(),
         description: Some(config.description.clone()),
-        modes: catalog.modes.clone(),
+        modes,
         default_mode_id: None,
         models: catalog.models.clone(),
         capabilities: CAPABILITIES,
@@ -217,7 +269,7 @@ impl AcpProvider {
             probing: Arc::new(AtomicBool::new(true)),
             failure: Arc::default(),
             probed_ok: Arc::default(),
-            trace_dir: burrow_provider::env::var_os("BURROW_ACP_TRACE").map(PathBuf::from),
+            trace_dir: std::env::var_os("BURROW_ACP_TRACE").map(PathBuf::from),
         })
     }
 
@@ -266,6 +318,7 @@ impl AcpProvider {
         let cwd = home.display().to_string();
         let mut launcher = AgentLauncher {
             config: self.config.clone(),
+            flag: None,
             cwd: home,
             env: Vec::new(),
             unset: Vec::new(),
@@ -317,11 +370,22 @@ impl Provider for AcpProvider {
         )
     }
 
+    /// The agent opens its session right after `initialize`, and names it.
+    fn opens_at_start(&self) -> bool {
+        true
+    }
+
     fn start(&self, spec: SessionSpec) -> Result<ProviderSession, ProviderError> {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
+        // Full access is a way of starting the CLI: its flag, and the
+        // agent's own mode it runs in.
+        let full_access = (self.config.full_access.as_ref())
+            .filter(|_| spec.mode_id.as_deref() == Some(FULL_ACCESS))
+            .cloned();
         let launcher = AgentLauncher {
             config: self.config.clone(),
+            flag: full_access.as_ref().map(|full| full.flag.clone()),
             cwd: PathBuf::from(&spec.cwd),
             env: spec.env.clone(),
             unset: spec.unset.clone(),
@@ -335,7 +399,11 @@ impl Provider for AcpProvider {
             permission_provider: self.config.permission_provider.clone(),
             cwd: spec.cwd,
             model: spec.model,
-            mode: spec.mode_id,
+            mode: match &full_access {
+                Some(full) => Some(full.mode.clone()),
+                None => spec.mode_id,
+            },
+            full_access: full_access.map(|full| (full.mode.clone(), full.as_mode())),
             thinking: spec.thinking_option_id,
             resume: spec.resume,
             capability_meta: self.config.capability_meta.clone(),
@@ -369,9 +437,19 @@ impl Provider for AcpProvider {
     }
 }
 
+/// The command's arguments, with full access's flag first: it is the CLI's
+/// own option, before its `acp` subcommand.
+fn arguments<'a>(flag: Option<&'a str>, args: &'a [String]) -> Vec<&'a str> {
+    flag.into_iter()
+        .chain(args.iter().map(String::as_str))
+        .collect()
+}
+
 /// Starts the configured command in the session's directory.
 struct AgentLauncher {
     config: Arc<AgentConfig>,
+    /// [`FullAccess::flag`], for a session started in [`FULL_ACCESS`].
+    flag: Option<String>,
     cwd: PathBuf,
     env: Vec<(String, String)>,
     unset: Vec<String>,
@@ -386,7 +464,9 @@ impl Launcher for AgentLauncher {
             .split_first()
             .ok_or_else(|| std::io::Error::other("no command configured"))?;
         let mut command = tokio::process::Command::new(program);
-        command.args(args).current_dir(&self.cwd);
+        command
+            .args(arguments(self.flag.as_deref(), args))
+            .current_dir(&self.cwd);
         for key in &self.unset {
             command.env_remove(key);
         }
@@ -478,6 +558,44 @@ mod tests {
         assert!(!info.capabilities.steer && info.capabilities.session_persistence);
         let custom = cursor(Some(Path::new("/opt/cursor/bin/cursor-agent")));
         assert_eq!(custom.command[0], "/opt/cursor/bin/cursor-agent");
+    }
+
+    /// Cursor lists full access after its own modes, once it has listed
+    /// some; agents without a full-access flag do not.
+    #[test]
+    fn full_access_is_offered_where_the_cli_has_a_flag_for_it() {
+        let mode = |id: &str| burrow_provider::Mode {
+            id: id.into(),
+            label: id.into(),
+            ..Default::default()
+        };
+        let catalog = Catalog {
+            modes: vec![mode("agent"), mode("plan"), mode("ask")],
+            models: Vec::new(),
+        };
+        let ids = |config: &AgentConfig, catalog: &Catalog| -> Vec<String> {
+            info(config, catalog)
+                .modes
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(&cursor(None), &catalog),
+            ["agent", "plan", "ask", "full-access"]
+        );
+        assert!(
+            ids(&cursor(None), &Catalog::default()).is_empty(),
+            "nothing before a probe"
+        );
+        assert_eq!(ids(&opencode(None), &catalog), ["agent", "plan", "ask"]);
+        let listed = info(&cursor(None), &catalog).modes.pop().unwrap();
+        assert!(listed.unattended && listed.color_tier.as_deref() == Some("dangerous"));
+        assert!(listed.description.unwrap().contains("denies stay refused"));
+
+        let args = ["acp".to_string()];
+        assert_eq!(arguments(Some("--force"), &args), ["--force", "acp"]);
+        assert_eq!(arguments(None, &args), ["acp"]);
     }
 
     #[test]

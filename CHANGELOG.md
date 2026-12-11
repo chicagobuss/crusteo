@@ -5,6 +5,366 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-11
+
+0.3.0 follows Paseo 0.19.1: each agent's queue lives on its host, saved across restarts, and
+every client uses it; a send is answered with Paseo's receipt; finish notices follow 0.19.1's
+rule; a chat can move to another provider and keep its conversation; and Burrow takes Paseo's
+daemon password. On the desktop, lanes come from each agent's own tiers. Highlights:
+
+- **The host keeps the queue.** A message to a busy agent waits on its host, saved to disk, and
+  every client shows the same queue, with Send now and Cancel. The desktop's and Reef's own
+  queues are gone.
+- **Switch a chat's provider** from the desktop's composer or Skiff, as Paseo 0.19.1 does: the new
+  provider gets the conversation so far.
+- **Finish notices follow Paseo 0.19.1:** one at every turn's end, none when the child already
+  reported, and they steer into the caller's turn.
+- **A daemon password**, opt-in, as Paseo's: `PASEO_PASSWORD` or `--password-file`.
+- **Find and Ask across the fleet:** search older conversations from the desktop, Skiff, `burrow search`/`ask`, and agents (`fleet_search`/`fleet_ask`), backed by Reef's built-in SQLite FTS5 index or an external backend.
+- **Tier lanes:** an agent's lane is its `t1 > t2 > t3` path, edited from its card.
+
+Before you upgrade:
+
+- **The password is off until you set one**, so hosts can move over one at a time. Give
+  crusteo and Reef a host's password before setting it there, or they are refused. See "Give it
+  a password" in the install guide.
+- **Messages to agents carry Paseo 0.19's trailing `<paseo-message …/>` marker** instead of the
+  leading `<paseo-system>` envelope. Anything that reads agents' prompts or transcripts by the old
+  prefix must read the new form too; the fleet's timeline reads both.
+- **Workspace labels no longer decide lanes.** An agent without tier labels shows under
+  Unplaced until it is given a lane.
+- **A message sent mid-turn to a host without the host queue** (Paseo before 0.19, Burrow before
+  0.3.0) steers into the running turn, as Paseo's app sends it there.
+
+### Added
+
+- **The host's queue, as Paseo 0.19.1 keeps it.** A message to an agent mid-turn waits on its
+  host until the turn ends, from a person or an agent alike, up to 100 per agent. It is saved
+  (`<home>/queues/<agent>.json`) before its sender is answered and restored when Burrow starts, so
+  a restart loses none; one that was on its way to the CLI is sent again only when its row is
+  missing from the conversation. Burrow serves it on the wire (`agent.queue.sync`,
+  `agent.queue.update`, `agent.queue.withdraw`, `agent.queue.promote`) and advertises
+  `agentMessageQueue`, `nonAgentMessageQueue` and `agentActiveTurnBehaviors`, as Paseo's 0.19 app
+  and CLI ask of a host.
+- **Receipts at admission.** A send that is queued is answered as soon as it is saved, with
+  Paseo's receipt: `deliveryStatus: "queued"`, its `messageId`, the behaviour it got and Paseo's
+  guidance, on `send_agent_message_response` and the agents' `send_agent_prompt` alike. Paseo's
+  CLI prints the guidance; `burrow send` prints it and waits on the queued prompt by its id.
+- **Switch a chat to another provider**, as Paseo 0.19.1 does (`agent.provider.switch.request`,
+  `providerSwitching`). The new provider's session opens first, and nothing changes if it cannot;
+  its first turn gets the chat's last 80 entries ahead of the prompt. A switch waits behind a
+  running turn on request, is answered once its first turn started, and a retry of the same
+  message is answered again without a second switch. A switch cut short by a crash is finished
+  or dropped at the next start. On the desktop, the composer shows the provider beside the model
+  on a host that can switch; Skiff's agent details have a provider picker; both show where the
+  chat moved as a divider ("Switched provider: claude → codex · 42 items carried").
+- **A daemon password, as Paseo's.** With `PASEO_PASSWORD` or `--password-file`
+  (`BURROW_PASSWORD_FILE`), a client's hello must carry the password, or the local credential
+  Burrow writes beside each lock it holds, which lets `burrow` and Paseo's CLI in on the host
+  itself; Paseo's bearer header and `paseo.bearer.*` subprotocol work too. A refusal is
+  `hello.rejected` and close 4401, as from Paseo's daemon. crusteo's Add host takes a password,
+  Reef gives each host's from `hosts.json`, and `burrow` commands take `PASEO_PASSWORD` or a
+  `tcp://host:port?password=…` address. Off when not set.
+- **Find and Ask across the fleet (through Reef).** Reef serves `POST /api/search` and
+  `POST /api/ask` (`docs/reef/search.md`) over a built-in SQLite FTS5 index (live records first,
+  throttled resumable backfill behind, deleted agents filtered out) or configured external search
+  and Q&A backends, plus `/api/proxy/<name>/*` for private panels and an example Elasticsearch
+  adapter (`packaging/reef/search/elasticsearch/`). On the desktop, Find on the board shows matches
+  from older conversations below the live list, supports `?` / Ask and Ctrl/Cmd+Shift+F, and jumps
+  to the matching entry; History attaches hits to each agent's row. Skiff adds Find and Ask in its
+  search box. Connected Burrows expose `fleet_search` and `fleet_ask` MCP tools and `burrow search`
+  / `burrow ask` CLI commands over the Reef channel when routing is on.
+- **Find in the open chat.** With a chat open on the board, Ctrl/Cmd+F shows a second pane, "In
+  this chat", beside the fleet's results. Tab switches between the panes. Up and Down step through
+  the chat's matches, newest first, scrolling to each and reading older history in the background.
+  Enter leaves the chat there, and Esc puts it back where it was.
+- **Agents carry `lastActivityAt`**: when a turn last started, took a prompt or ended, which a
+  label or title write leaves alone. The desktop's cards, lane order, lists and history, and
+  Reef's rows, use it, so moving an agent to another lane no longer makes a weeks-old agent read
+  as active minutes ago. From a daemon without it, `updatedAt` as before.
+- **Tier lanes.** An agent's lane is the path of its `crusteo_t1`, `crusteo_t2` and `crusteo_t3`
+  labels (`home > search > testing`); one without is Unplaced. The label picker on a card, a box
+  and a popped-out agent edits the tiers (a field each, offering the values in use, and Unplace),
+  and the board follows the card to its new lane. A box's tag still edits its workspace's own
+  labels, which Paseo's app shows and which decide no lane; moving its agents is "Move … to
+  another lane" in its menu. An agent's details say which lane each other agent in its
+  workspace is in.
+- **Lane colours and order are shared through Reef.** A lane takes its colour from its t2, else
+  its t1, so lanes under one t1 differ; a colour picked on a t3 lane is that lane's alone. In reef
+  mode a picked colour and a band's place are kept at Reef, so every desktop and Skiff shows and
+  sorts them alike; a colour stays the desktop's own until Reef has it.
+- **Skiff groups by tier lane**, under t1 bands and the t2 bands that hold more than one lane,
+  each in its colour. Its filter takes a band, a lane, Unplaced or Background; an agent's lane
+  button opens a tier editor; a new agent starts in the lane the map is in.
+- **Skiff's map can be drawn to t1 or t2** instead of every tier, so a phone has room: the lanes
+  under each t1 (or t2) are one block, and a card in it names its own lane below the block.
+  The choice is kept per device.
+- **The gap between columns is a setting**, 0 to 15 px, 6 px by default (it was 12 px), for
+  Lanes, Board and Fleet.
+- **An agent's details, from its card or its popped-out window.** Clicking where a card says it
+  is ("workspace · host"), or the info button on a card inside its workspace's box, opens a
+  popover: its Paseo workspace, working directory, branch and host; the other agents in its
+  workspace, each a click away, in a list that scrolls past five so a busy workspace does not
+  make it tall; its model, effort, mode, CLI and how full its context is; when it was created
+  and last active, who started it, its labels and its id. Each value has a copy button, and
+  "Copy all details" copies everything as text. Hovering still names the workspace and working
+  directory in full; the click no longer copies the directory itself. The agent id stays on one
+  line, fading at the right; hovering shows it whole.
+- **An agent in a workspace gets `PASEO_WORKSPACE_ID`**, as under Paseo's daemon, next to
+  `PASEO_AGENT_ID` and `PASEO_AGENT_CWD`. Several workspaces can share one directory, so the
+  directory alone does not say which one the agent is in.
+
+- **Cursor agents can run with full access.** A Cursor agent created in the new `full-access` mode
+  starts its CLI with Cursor's `--force`: commands run without asking, so an unattended agent does
+  not stall on a permission prompt for each command outside Cursor's allowlist. Commands your
+  Cursor configuration denies are still refused. The mode is chosen when the agent is created; a
+  child that an unattended agent makes on Cursor gets it.
+
+### Changed
+
+- **Sends follow Paseo 0.19.1's delivery rules**, for every client. A person's prompt to a busy
+  agent interrupts and runs alone, and what was queued drains after it; an agent's message
+  steers into the running turn, and waits for the turn's end on a provider that cannot steer, or
+  when the turn will not take it, instead of replacing it. A person's queued prompt skips the
+  one-second quiet window; agents' messages and notices still gather in it. A dispatch that fails
+  goes back in place, held until the agent's next prompt. `activeTurnBehavior` is Paseo's
+  (`interrupt`, `steer`, `queue`); anything else is refused, and Burrow's own `auto` is gone. An
+  agent's message from a client that does not announce the behaviours (an older CLI) queues
+  unless it asks to interrupt, as in Paseo.
+- **Finish notices follow Paseo 0.19.1** (`finish-subscriptions`, ported as written). A caller is
+  told as it happens of an error, a close, a cancel or a permission request, and of each turn's
+  end as `finished` with its reply; while the child has more work pending the notice says so
+  and the child is followed until it settles, for up to 24 hours. A turn the child reported
+  itself, by messaging its caller, is not told. A notice steers into the caller's turn after the
+  quiet window, never unarchives it, and is told once: a repeat is refused as a duplicate.
+  Subscriptions are saved in `finish-subscriptions.json`. Through Reef, a child on another host is
+  followed the same way, and the route is saved before its prompt goes.
+- **A prompt's turn starts only once the CLI has the prompt**: Codex once it answers
+  `turn/start`, Claude once the prompt is in its input, pi once it answers, Antigravity once the
+  prompt is written, an ACP agent once it works on it. A prompt refused or lost before then
+  fails without a turn, and a queued batch whose turn never started stays queued, held.
+- **Messages to agents carry Paseo 0.19's trailing marker**: the text first, as written, then a
+  `<paseo-message kind=… message-id=… length=…/>` line, in place of the leading
+  `<paseo-system>` envelope with escaped text. A person's prompt alone still goes as typed. The
+  format is in `docs/burrow/compatibility.md`.
+- **Reef keeps no queue.** A phone's message to an agent mid-turn goes to the host with
+  `activeTurnBehavior: "queue"` and waits there; Steer and Drop on a queued message are the host's
+  promote and withdraw, and Skiff shows the host's queue for the conversations it has open.
+  Agents' messages to other hosts go through the target's receipt.
+- **The desktop uses the host's queue.** A message typed with Cmd/Ctrl+Enter during a turn is
+  queued on the host, where every client sees it and a closed app loses nothing; the queue strip
+  shows who sent each message, with Send now and Cancel until it is on its way, and says when a
+  Stop holds the queue. On a host without the queue it steers, as Paseo's app does.
+- **Lane headers name only what their bands do not**: `docs` under home's band, not
+  `home › docs`; the tooltip, tab, Find and Skiff's lane view keep the whole path. The label-mode
+  toolbar control is gone with the label modes.
+- **Collapsed tabs nest by tier.** Neighbouring collapsed tabs under the same t2 share a box
+  inside their t1's box, and so on down.
+- **Find filters the board only when asked**, from its "Filter the board to" row. Enter and hover
+  on a label or host no longer filter, and the app always starts unfiltered.
+- **A card opened from Find or Ask blinks its outline**, as one opened from a notification does.
+- **Loading earlier messages keeps your place** instead of jumping to the top.
+- **The subprotocol a client offers is answered**, as Paseo answers it: the first offered, or with
+  a password the `paseo.bearer.*` one. Burrow answered none, which a browser offering one refuses.
+- **The desktop runs one of two ways: on its own, or through Reef.** With a `reef.json` it takes
+  its hosts from Reef and reaches every daemon through Reef, always; on its own it keeps its own
+  host list and connects to each daemon. `reef.json`'s `direct` and `overrides` are gone, and so
+  is reaching daemons directly for a Reef at an `https://` address or from before 0.2.1: such a
+  Reef is refused, saying why. A `reef.json` that does not read, or still has `direct` or
+  `overrides`, is shown as an error on the Hosts screen instead of the desktop quietly using its
+  own host list. `reef-hosts.json` (the last list Reef gave) is no longer kept, and
+  `CRUSTEO_HOSTS` applies only without Reef.
+- **An agent whose CLI is stopped is idle, and `burrow ls` lists it.** Paseo calls such an agent
+  `closed`: its CLI was released after going idle, or has not resumed since its Burrow restarted.
+  It takes a prompt as any idle agent does, and nothing about it is closed until it is archived.
+  `burrow ls` now hides only archived agents, as `paseo ls` does, and shows these as `idle`
+  (`--state closed` asks for `idle` too); `burrow inspect` adds that the CLI is stopped.
+  `list_agents`' compact rows say `idle`, and its `statuses: ["idle"]` finds them. Full snapshots
+  keep Paseo's `closed`, so Paseo's apps and CLI see what they expect. Right after a fleet
+  restart, `burrow ls --fleet` showed 12 of 147 agents.
+
+### Fixed
+
+- **Bold text no longer runs past the conversation's edge.** A paragraph with inline code
+  measured its lines in the regular font, so a line ending in bold ran a few pixels wide and was
+  cut off. Skiff's map no longer breaks a narrow name mid-word in Firefox: it breaks after a
+  hyphen, underscore, slash or dot first.
+- **A colour picked on a t3 lane colours that lane**, not every lane under its t2.
+- **Skiff's map no longer hides a block's tiles under the block** when the block appears after
+  them: a new lane, or switching the grouping and back.
+- **Skiff's sign-in form stays up** until a token is given. A redraw every 30 seconds put the map
+  over it, and coming back to the page reconnected and emptied it. A browser that refuses to
+  store the token keeps it for the visit.
+- **Skiff can switch provider with a photo attached.** Only a send or a steer could carry a frame
+  that big, and the refusal named no request, so Send and Steer stayed disabled until a reload.
+  Any frame refused as too big is now answered as its request's error.
+- **A schedule that starts a new agent no longer stops every schedule on its host.** One without
+  `archiveOnFinish`, as `create_schedule` makes them, crashed Burrow's schedule loop when Burrow
+  started, and no schedule on that host ran again.
+- **A plain-mode `exec` sink no longer stalls when its program writes to stdout.** Reef never read
+  it, so once the pipe filled the program stopped, and with it the records. What it writes now
+  goes to Reef's log, as stderr does, and a program that stops reading is restarted.
+- **Records carry an agent's tiers as its labels**, t1 first, as the lists show them, so a sink's
+  and Find's label filters match tiered agents. An agent in no tier keeps the older labels.
+- **Find in a conversation, and opening an older Find hit, no longer re-ask a host that cannot
+  answer.** When reading older history failed (the host offline, say), the app asked again at
+  once, without end.
+- **A queued prompt no longer also shows as a "Sending…" message in the chat**, where it stayed
+  after it was dropped from the queue. It shows in the queue, as a queued message from elsewhere
+  does.
+- **A question card no longer sticks on "Sending…"** when its host is offline or the answer times
+  out, and a refused answer frees the card in every view, not only after something else redraws
+  it.
+- **A second `burrow run` against a Paseo host creates an agent.** Paseo keys a create on its
+  request id and keeps it across restarts, and the CLI counted its ids from 1 in every run, so
+  the second run was refused with `agent_request_key_conflict`. The app's and Reef's ids could
+  repeat the same way, more rarely. Request ids are random now.
+- **`burrow status` names a Paseo daemon Paseo**, not Burrow.
+- **The desktop's queue strip keeps up with a host that answers fast.** Updates that came before
+  the sync naming their subscription were dropped, and two overlapping syncs could rewind the
+  strip.
+- **A message to a pi agent busy with a run of its own is no longer lost.** pi starts runs by
+  itself (an extension's message, a background result) and says so only once they begin; a prompt
+  that arrived just before was refused ("Agent is already processing"). Prompts now go as
+  follow-ups, as Paseo 0.18.1 sends them, so pi folds one into the run it is busy with.
+- **Fleet listings are no longer cut short without a word.** `burrow ls --fleet` (and `-a`) and
+  finding a fleet agent by name ask for the whole fleet instead of its first 200. `list_agents`
+  says how many agents matched (`total`), on one host and, through Reef, for the fleet; a list
+  cut to its `limit` carries a `note` saying how many more there are and how to narrow it.
+- **Paseo's app and CLI can create an agent with saved provider options against Burrow.** Since
+  Paseo 0.16 they first ask the host for the provider's feature toggles
+  (`list_provider_features_request`) and give up on the create if that fails; Burrow refused the
+  request as unknown. It now answers with no toggles, so the options are sent as provider options,
+  as Paseo does for a host without provider option controls.
+- **Archiving a worktree workspace no longer waits up to an hour on a stuck teardown.** A
+  worktree's `paseo.json` teardown commands now share one deadline, 60 seconds unless
+  `worktree.teardownTimeoutMs` sets it, as in Paseo; each command used to get an hour of its own.
+  A teardown that runs out of time fails, and the worktree is kept. Since 0.17, Paseo's app and
+  CLI wait for an archive's answer with no time limit of their own.
+- **A whole agent id names only that agent.** When no agent has it, Burrow (its requests, its
+  agent tools and `burrow` commands) says it is not found, as Paseo does, instead of falling back
+  to an id prefix or to an agent whose name happens to be that id. A key padded with spaces is
+  trimmed, and a blank key names nobody; it used to match the only agent there was.
+- **Paseo's app can archive a worktree workspace on a Burrow host.** Before it archives one, its
+  sidebar asks the host for the checkout's git status (`checkout_status_request`), to warn about
+  uncommitted files and unpushed commits, and it refuses to archive when that fails. Burrow
+  refused the request. It now answers as Paseo does: whether the checkout is dirty (untracked
+  files included), its branch, how it relates to its upstream (`upstreamState`, ahead and behind),
+  where a first push would go, and, for a worktree cut by Burrow, the branch it was cut from and
+  the commits since. It is the status only: no diffs, and no updates while the checkout changes.
+- **Schedules read cron days as Paseo and standard cron do.** When both the day of the month and
+  the day of the week are restricted (`0 9 1 * 1`), a day matching either one runs; Burrow
+  required both. A field starting with `*` still leaves the other to decide.
+- **A cron step needs `*` or a range before it** (`*/15`, `0-30/15`), as in Paseo. `0/15` reads as
+  minute 0 alone, so a new or changed schedule using it is refused with Paseo's message instead of
+  quietly running once an hour; one saved before keeps running as it did.
+- **Pi models keep their whole name when it is free text.** A name such as
+  `Qwen3 IQ3_S (tail skip: on, 52/56)` was cut to its last `/` part, with its underscores turned
+  into spaces; as in Paseo, only a path-like name (no spaces) is shortened that way, and only a
+  leading `Vendor: ` is dropped, not a colon inside the name.
+- **`paseo send` says "queued" when Burrow queued the message.** A send that waits behind the
+  running turn now carries Paseo's `deliveryStatus: "queued"`; Paseo's CLI printed "sent" for
+  every send.
+- **A resumed Codex agent works in its own directory.** Resuming a Codex thread now names the
+  agent's working directory, as Paseo does since 0.17; the thread otherwise kept the directory it
+  was started in.
+- **A provider that could not be used is checked again when it is needed.** A CLI signed out when
+  Burrow probed it (Cursor's "Authentication required") stayed unavailable until the next hourly
+  probe, even after signing in. Making an agent on it, or inspecting it, now probes it again first,
+  at most every 30 seconds.
+- **One process out of memory no longer stops Burrow and every agent with it.** The example
+  systemd units set `OOMPolicy=continue`: agents' CLIs and what they run are in Burrow's unit, and
+  systemd's default stopped the whole unit when the kernel killed one of them. A unit installed
+  from an earlier release wants the same line.
+- **An agent no longer reads as asking for good after Burrow was killed.** A permission or question
+  pending when the daemon was killed (out of memory, say) came back with it, though the CLI that
+  asked was gone: nothing could answer it, and an answer was refused. Burrow drops them when it
+  starts.
+- **A refused answer to a question says so.** When the daemon refuses an answer (a question it no
+  longer has), the desktop's question card now shows why and can be used again, and a notice says
+  the agent did not get it; before, the card faded and came back with no word.
+- **`burrow` commands reach Burrow on a host that also runs Paseo.** Without `--host`, a command
+  found its daemon through Paseo's daemon lock, which a running Paseo holds, so it talked to
+  Paseo. Burrow now keeps a lock of its own in its state directory (`burrow.pid`), and commands
+  read it first.
+- **An API key in an agent's environment, named in another case, counts on Windows.** Windows
+  does not tell `anthropic_api_key` from `ANTHROPIC_API_KEY`, so the CLI signs in with it ahead of
+  the token file, but Burrow did not see it there and blamed a refused sign-in on the token. An
+  agent's own `CLAUDE_CODE_OAUTH_TOKEN` in another case also wins over the token file now.
+- **A conversation Burrow cannot read is kept, not replaced by an empty one.** A timeline file
+  that failed to read (a line torn inside a character by a full disk or a power loss, a header
+  from another version, a read error) was written over with a new, empty timeline. A torn line
+  now only ends the rows read, and a file that cannot be read at all is kept beside the new one
+  as `<agent>.jsonl.unreadable-<time>`.
+- **A conversation keeps what is written after a torn line or a failed write.** Burrow stopped
+  reading a timeline at a damaged line but went on writing behind it, so every row after it was
+  dropped at each restart; a write that failed (a full disk) was only logged, with the same end.
+  What follows a timeline's last whole row is now cut off when it is loaded, and kept as
+  `<agent>.jsonl.damaged-<time>`; rows that could not be written are kept and written again, with
+  the agent's next rows and at every save.
+- **`--env` reaches the agent between Paseo and Burrow.** Paseo sends a new agent's environment
+  as the create request's own `env`; Burrow read it only inside `config`, where `burrow run` put
+  it and Paseo drops it. So `paseo run --env` against Burrow, and `burrow run --env` against
+  Paseo, started the agent without the variables and said nothing. Burrow reads Paseo's place
+  (for a workspace's first agent too), and `burrow run` sends it there.
+- **`paseo run --workspace <id>` finds the workspace on Burrow**, and so does a bare `paseo run`
+  in one of Burrow's terminals, which names its workspace in `PASEO_WORKSPACE_ID`. Paseo's CLI
+  looks the workspace up by searching for its id, and Burrow searched workspace names only, so
+  both failed with "Workspace not found". A workspace search now covers the id, folder, title,
+  project and labels, as Paseo's does.
+- **The desktop keeps a `hosts.json` it cannot read.** One with a typo from an edit by hand, or
+  cut short, read as "no hosts saved", and the bundled defaults were written over it: every saved
+  host and password was gone at the next launch. It is now kept beside it as
+  `hosts.json.unreadable-<time>`, and the launch says so on stderr.
+- **The desktop's queue strip recovers from a sync that failed.** A queue sync that timed out or
+  was refused after a reconnect was only logged, and the open chat's queue stayed as it was, with
+  Cancel and Send now acting on rows the host no longer had, until the next reconnect. It is asked
+  again after three seconds, as Reef does, and a subscription the desktop did not take is released.
+
+### Security
+
+- **Claude's MCP token is no longer on its command line.** Each Claude agent's MCP config, with
+  the token its tools sign in with, was passed inline to `--mcp-config`, where any user of the
+  host could read it in the process list. It is now written to a file only its owner can read
+  (mode 600; on Windows the temporary folder's ACL), passed by path, and removed when the CLI is
+  launched again or its session ends. The other providers already took theirs over stdin or in
+  the environment.
+- **An `Origin: *` header is refused**, as Paseo refuses it; Burrow took it as any origin. Origins
+  are otherwise Paseo's: none, Paseo's app's, the localhost forms of the port it came in on, the
+  same as the host, or those `--allow-origin` names (`*` among them allows any).
+- **A daemon password** (see Added).
+
+### Removed
+
+- **The desktop's own queue and Reef's**, for the host's.
+- **Label lanes' modes** (Labels, Combinations, Both), raising labels to bands, and relabelling
+  agents through the catalog: tiers say outright what those recovered from a flat list of labels.
+- **Burrow's `auto` turn behaviour**, for Paseo's three.
+- **The names from before 0.1.0-beta.1.** Burrow no longer moves a `~/.carapace` state folder to
+  `~/.burrow` or reads `CARAPACE_*` variables, and Reef no longer renames crusteo-hub's `hub`
+  data folder and `hub-*` files or reads `CRUSTEO_HUB_PAGE`; Skiff no longer moves its old
+  `hub-*` browser storage. They were kept for one release. To upgrade from carapace or
+  crusteo-hub, start a 0.2.x release once first.
+- **Shims from before 0.2.0.** `--mcp-tokenless` (`BURROW_MCP_TOKENLESS`): the agent tools always
+  need a token. Reef reads a device token in the URL (`?t=`) only for images now, not for its
+  API, and the desktop no longer falls back to sending it there. Reef no longer rewords an old
+  Burrow's "try upgrading the daemon" error; the error comes through as that Burrow gives it.
+
+### Known issues
+
+The rest of what 0.3.0 does differently from Paseo 0.19.1 is in `docs/burrow/compatibility.md`
+("Known gaps in 0.3.0", "Crash windows").
+
+- **A crash at the wrong moment can lose or repeat work.** Killed (not stopped) just after a
+  prompt went into the CLI's input, Burrow counts it delivered at the next start though the CLI
+  never read it, as Paseo does. Killed in the middle of a provider switch's writes, the chat can
+  come back on the new provider without the old one's history, or hand that history over twice.
+  A clean stop saves everything first.
+- **On Windows the password file's and the token file's permissions are not checked.**
+- **A switch's retry is remembered for the agent's last 256 switches**; an older one runs again.
+
 ## [0.2.2] - 2026-11-19
 
 The last 0.2 release: fixes, mostly to messages between agents, and a token file that keeps a
@@ -1325,6 +1685,8 @@ First alpha, for a few early testers. Early software: expect rough edges.
 - Patched GPUI (`vendor/gpui-pre`) that skips redraws on window moves and lets cached views be
   reused after they move.
 
+[Unreleased]: https://github.com/chicagobuss/crusteo/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/chicagobuss/crusteo/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/chicagobuss/crusteo/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/chicagobuss/crusteo/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/chicagobuss/crusteo/releases/tag/v0.2.0

@@ -272,6 +272,83 @@ pub fn send_message(
     message
 }
 
+/// The provider (and model, mode and thinking) a chat is switched to,
+/// Paseo 0.19's `agent.provider.switch.request` without its message. A
+/// field left out is the new provider's default.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderSwitch {
+    pub provider: String,
+    pub model: Option<String>,
+    pub mode: Option<String>,
+    pub thinking: Option<String>,
+}
+
+impl ProviderSwitch {
+    /// A switch to `to` as Paseo's app stages one: the model, mode and
+    /// thinking last used with that provider (`last`, when it was that
+    /// provider), else its defaults; never one it does not offer.
+    pub fn staged(to: &crate::providers::Provider, last: &crate::creation::AgentChoice) -> Self {
+        let same = last.provider.as_deref() == Some(to.id.as_str());
+        let kept = |value: &Option<String>| value.clone().filter(|_| same);
+        let model = (kept(&last.model))
+            .and_then(|id| to.models.iter().find(|m| m.id == id))
+            .or_else(|| to.default_model());
+        let mode =
+            (kept(&last.mode).filter(|id| to.modes.iter().any(|m| &m.id == id))).or_else(|| {
+                (to.default_mode.clone()).filter(|id| to.modes.iter().any(|m| &m.id == id))
+            });
+        let mut switch = Self {
+            provider: to.id.clone(),
+            model: model.map(|m| m.id.clone()),
+            mode,
+            thinking: None,
+        };
+        switch.thinking = model.and_then(|model| {
+            (kept(&last.thinking).filter(|id| model.thinking.iter().any(|t| &t.id == id)))
+                .or_else(|| model.default_thinking.clone())
+        });
+        switch
+    }
+
+    /// Picks `model` of `to` for the switch, with that model's own thinking
+    /// default: the thinking picked before belonged to another model.
+    pub fn pick_model(&mut self, to: &crate::providers::Provider, model: &str) {
+        self.model = Some(model.to_string());
+        self.thinking =
+            (to.models.iter().find(|m| m.id == model)).and_then(|m| m.default_thinking.clone());
+    }
+}
+
+/// Switches `agent_id`'s chat to another provider, keeping the
+/// conversation: the prompt is the first the new provider gets. With
+/// `queue`, the switch waits for the running turn to end; send it only to a
+/// host with `features.agentMessageQueue`, as one without refuses a running
+/// agent.
+pub fn switch_provider(
+    agent_id: &str,
+    message_id: &str,
+    prompt: &crate::prompt::Prompt,
+    switch: &ProviderSwitch,
+    queue: bool,
+) -> Value {
+    let mut message = json!({"type": "agent.provider.switch.request", "agentId": agent_id,
+        "provider": switch.provider, "text": prompt.text, "messageId": message_id});
+    if let Some(model) = &switch.model {
+        message["model"] = json!(model);
+    }
+    if let Some(mode) = &switch.mode {
+        message["modeId"] = json!(mode);
+    }
+    if let Some(thinking) = &switch.thinking {
+        message["thinkingOptionId"] = json!(thinking);
+    }
+    add_images(&mut message, prompt);
+    if queue {
+        message["activeTurnBehavior"] = json!("queue");
+    }
+    message
+}
+
 /// Creates an agent in a workspace, or, with no workspace, in `config`'s
 /// `cwd`, where the daemon finds or makes the workspace for that directory.
 pub fn create_agent(
@@ -415,6 +492,118 @@ mod tests {
         assert_eq!(agents["sync"]["generation"], "g:background");
         assert_eq!(agents["scope"], "active");
         assert!(fetch_workspaces(new, None)["subscribe"].is_object());
+    }
+
+    /// Paseo 0.19.1's `agent.provider.switch.request`: the prompt is the
+    /// first message on the new provider; `queue` only when asked.
+    #[test]
+    fn a_provider_switch_carries_its_message() {
+        let prompt = crate::prompt::Prompt {
+            text: "Carry on".into(),
+            ..Default::default()
+        };
+        let to = ProviderSwitch {
+            provider: "codex".into(),
+            model: Some("gpt-6.2-astra".into()),
+            mode: Some("full-access".into()),
+            thinking: Some("high".into()),
+        };
+        let now = switch_provider("a1", "m1", &prompt, &to, false);
+        assert_eq!(
+            now,
+            json!({"type": "agent.provider.switch.request", "agentId": "a1",
+                   "provider": "codex", "model": "gpt-6.2-astra",
+                   "modeId": "full-access", "thinkingOptionId": "high",
+                   "text": "Carry on", "messageId": "m1"})
+        );
+        let later = switch_provider(
+            "a1",
+            "m1",
+            &prompt,
+            &ProviderSwitch {
+                provider: "codex".into(),
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(later["activeTurnBehavior"], "queue");
+        for field in ["model", "modeId", "thinkingOptionId"] {
+            assert!(later.get(field).is_none(), "{later}");
+        }
+    }
+
+    /// As Paseo's app stages a switch: what was last used with that
+    /// provider, else its defaults, never what it does not offer.
+    #[test]
+    fn a_staged_switch_keeps_what_was_last_used_with_that_provider() {
+        use crate::providers::{Choice, Model, Provider};
+        let choice = |id: &str| Choice {
+            id: id.into(),
+            label: id.into(),
+        };
+        let model = |id: &str, thinking: &[&str], default: &str, is_default: bool| Model {
+            id: id.into(),
+            label: id.into(),
+            is_default,
+            thinking: thinking.iter().map(|t| choice(t)).collect(),
+            default_thinking: Some(default.into()),
+        };
+        let codex = Provider {
+            id: "codex".into(),
+            label: "Codex".into(),
+            status: "ready".into(),
+            error: None,
+            enabled: true,
+            default_mode: Some("auto".into()),
+            modes: vec![choice("auto"), choice("full-access")],
+            models: vec![
+                model("astra", &["medium", "high"], "medium", true),
+                model("sol", &["low"], "low", false),
+            ],
+            version: None,
+            install_kind: None,
+        };
+        let none = crate::creation::AgentChoice::default();
+        let fresh = ProviderSwitch::staged(&codex, &none);
+        assert_eq!(
+            fresh,
+            ProviderSwitch {
+                provider: "codex".into(),
+                model: Some("astra".into()),
+                mode: Some("auto".into()),
+                thinking: Some("medium".into()),
+            }
+        );
+        let used = crate::creation::AgentChoice {
+            provider: Some("codex".into()),
+            model: Some("astra".into()),
+            mode: Some("full-access".into()),
+            thinking: Some("high".into()),
+        };
+        let kept = ProviderSwitch::staged(&codex, &used);
+        assert_eq!(kept.mode.as_deref(), Some("full-access"));
+        assert_eq!(kept.thinking.as_deref(), Some("high"));
+        // Another provider's choices are not this one's.
+        let other = crate::creation::AgentChoice {
+            provider: Some("claude".into()),
+            ..used.clone()
+        };
+        assert_eq!(ProviderSwitch::staged(&codex, &other), fresh);
+        // A mode it no longer offers falls back to its default.
+        let gone = crate::creation::AgentChoice {
+            mode: Some("yolo".into()),
+            ..used
+        };
+        assert_eq!(
+            ProviderSwitch::staged(&codex, &gone).mode.as_deref(),
+            Some("auto")
+        );
+        let mut picked = kept;
+        picked.pick_model(&codex, "sol");
+        assert_eq!(
+            (picked.model.as_deref(), picked.thinking.as_deref()),
+            (Some("sol"), Some("low"))
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use burrow_provider::{Command, ProviderEvent};
+use burrow_provider::{Command, Origin, ProviderEvent, SteerAnswer};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -239,8 +239,16 @@ impl<L: Launcher> Session<L> {
             Phase::Ready => {
                 let input = driver.transport.input.clone();
                 if let Some(text) = self.turn.as_mut().and_then(|t| t.unsent.take()) {
-                    let _ = input.send(json!({"event": "user", "message": {"content": text}}));
+                    let message = json!({"event": "user", "message": {"content": text}});
+                    let sent = input.send(message).is_ok();
                     self.first_message = false;
+                    // The CLI has the prompt: the turn started.
+                    if let Some(turn) = self.turn.as_ref().filter(|_| sent) {
+                        self.emit(ProviderEvent::TurnStarted {
+                            turn: Some(turn.id.clone()),
+                            origin: Origin::Prompt,
+                        });
+                    }
                 }
             }
         }
@@ -268,9 +276,9 @@ impl<L: Launcher> Session<L> {
                     });
                     return;
                 }
-                self.emit(ProviderEvent::TurnStarted {
-                    turn: Some(turn_id.clone()),
-                });
+                // Started once the prompt is written to the CLI
+                // ([`Self::advance`]); one that never gets there never
+                // started.
                 let native = match self.files.encode(&text, &images) {
                     Ok(native) => native,
                     Err(error) => {
@@ -298,8 +306,15 @@ impl<L: Launcher> Session<L> {
                 });
                 self.advance();
             }
-            Command::Interrupt => {
+            Command::Interrupt { expected } => {
                 let Some(turn) = &self.turn else { return };
+                // The CLI is stopped as a whole, so the check is made here:
+                // an interrupt meant for a turn that has ended since must
+                // not stop the one running now.
+                if expected.is_some_and(|expected| expected != turn.id) {
+                    debug!(running = %turn.id, "an interrupt for another turn; ignored");
+                    return;
+                }
                 if turn.unsent.is_none() {
                     // The CLI has the prompt: SIGINT, and it exits.
                     self.stop(Stop::Interrupt);
@@ -314,7 +329,13 @@ impl<L: Launcher> Session<L> {
             Command::SetModel(model) => self.settings.model = model,
             // Full access is the only mode, and effort is part of the model id.
             Command::SetMode(_) | Command::SetThinking(_) => {}
-            Command::Steer { .. } => warn!("Antigravity cannot steer a running turn"),
+            Command::Steer { message_id, .. } => {
+                warn!("Antigravity cannot steer a running turn");
+                self.emit(ProviderEvent::Steered {
+                    message_id,
+                    answer: SteerAnswer::Refused("Antigravity cannot steer a running turn".into()),
+                });
+            }
             Command::RespondPermission { id, .. } => {
                 warn!(id, "Antigravity asks for no permissions");
             }

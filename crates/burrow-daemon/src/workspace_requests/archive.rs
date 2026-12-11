@@ -115,7 +115,12 @@ async fn remove_worktree_if_unused(daemon: &Arc<Daemon>, workspace: &WorkspaceRe
                     git.branch.as_deref().unwrap_or_default(),
                     &repo,
                 )?;
-                setup::run(&commands, Path::new(&cwd), &env, |_| {}).map_err(|(error, _)| error)?;
+                // Paseo's client waits for this answer with no time limit
+                // since 0.17, so teardown has one; a teardown that runs out
+                // of time fails, and the worktree is left on disk.
+                let timeout = setup::teardown_timeout(Path::new(&cwd));
+                setup::run_teardown(&commands, Path::new(&cwd), &env, timeout)
+                    .map_err(|(error, _)| error)?;
             }
         }
         let repo = git.main_repo_root.as_deref().map(Path::new);

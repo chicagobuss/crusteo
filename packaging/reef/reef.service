@@ -8,9 +8,8 @@
 #
 # It runs as `user`, from /home/user/reef, which holds the binary and
 # hosts.json. Reef keeps its own files (client id, device tokens,
-# reef-settings.json) in the `reef-data` folder it makes beside hosts.json; a `hub`
-# folder there from crusteo-hub becomes it on first start. Replace `user` and
-# the paths with your own.
+# reef-settings.json) in the `reef-data` folder it makes beside hosts.json.
+# Replace `user` and the paths with your own.
 
 [Unit]
 Description=Reef: the agent fleet, for phones

@@ -1,16 +1,28 @@
-//! Relabelling from the board: the label pickers, moving cards and
-//! workspaces between lanes, and following them there.
+//! Relabelling from the board: the label pickers, moving cards between
+//! lanes by their tiers, and following them there.
 
 use fleet::HostId;
+use fleet::tiers::Path;
 use std::time::Duration;
 
-use fleet::lanes::{Lane, LaneGrouping, LaneKind, order_with_new_lanes};
+use fleet::lanes::{LaneGrouping, order_with_new_lanes};
 use gpui_kit::gpui::{App, AppContext, Context, Entity, Window};
 
 use crate::app::store::{LabelBatch, LabelChange};
-use crate::widgets::label_picker::{ApplyLabels, LabelPicker};
+use crate::widgets::label_picker::{ApplyLabels, ApplyTiers, LabelPicker};
 
 use super::*;
+
+/// What a label picker changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Picking {
+    /// One card's agent's lane.
+    Card,
+    /// The lane of a box's agents in its lane.
+    Box,
+    /// The box's workspace's own labels, as Paseo's app shows them.
+    Workspace,
+}
 
 pub(super) struct RelabelPending {
     pub(super) source: String,
@@ -19,50 +31,17 @@ pub(super) struct RelabelPending {
     /// workspace relabeled from its box.
     pub(super) agent: Option<String>,
     pub(super) workspace: String,
-    /// In reef mode, the agents whose own labels changed; the progress
-    /// then names labels by id. Empty when the workspace's changed.
+    /// The agents moved to `tiers`. Empty when the workspace's labels
+    /// changed instead.
     pub(super) agents: Vec<String>,
+    /// The path the agents move to; None for workspace labels.
+    pub(super) tiers: Option<Path>,
     pub(super) progress: placement::Progress,
     pub(super) follow: bool,
     pub(super) token: u64,
     /// Every lane key, in board order, when the relabel began: a lane not
     /// among them is new, and is placed right after `source`.
     pub(super) known: Vec<String>,
-}
-
-/// The labels a workspace made from `lane` takes so it lands in that lane:
-/// the lane's labels, named and coloured as `host` has them. None for a
-/// lane that is not a label's.
-pub(super) fn lane_labels(lane: &Lane, host: &HostId, fleet: &fleet::Fleet) -> Vec<LabelChange> {
-    if !matches!(lane.kind, LaneKind::Label | LaneKind::Combination) {
-        return Vec::new();
-    }
-    let defs = fleet
-        .host(host)
-        .map(|host| host.directory.labels.clone())
-        .unwrap_or_default();
-    lane.label_keys
-        .iter()
-        .map(|key| {
-            let def = defs
-                .iter()
-                .find(|def| fleet::directory::label_key(&def.name) == *key);
-            LabelChange {
-                name: def.map(|def| def.name.clone()).unwrap_or_else(|| {
-                    if lane.label_keys.len() == 1 {
-                        lane.title.clone()
-                    } else {
-                        key.clone()
-                    }
-                }),
-                color: def
-                    .map(|def| def.color.clone())
-                    .or_else(|| lane.color.clone())
-                    .unwrap_or_else(|| "violet".into()),
-                assigned: true,
-            }
-        })
-        .collect()
 }
 
 impl Lanes {
@@ -84,38 +63,64 @@ impl Lanes {
         if let Some(picker) = self.label_pickers.get(&key) {
             return picker.clone();
         }
-        let picker = self.new_label_picker(lane, host, Some(agent), false, workspace, window, cx);
+        let picker = self.new_label_picker(
+            lane,
+            host,
+            Some(agent),
+            Picking::Card,
+            workspace,
+            window,
+            cx,
+        );
         self.label_pickers.insert(key, picker.clone());
         picker
     }
 
-    /// A picker for `workspace`'s labels that relabels it from `lane`,
-    /// following `agent`'s card when there is one. In reef mode it changes
-    /// that agent's own labels, or, for a box (`whole_box`), those of the
-    /// box's agents in the lane.
+    /// A picker for what `picking` names: `agent`'s card or the box's
+    /// agents in `lane`, moved by their tiers (following `agent`'s card when
+    /// there is one), or `workspace`'s own labels.
     #[allow(clippy::too_many_arguments)]
     fn new_label_picker(
         &mut self,
         lane: &str,
         host: &HostId,
         agent: Option<&str>,
-        whole_box: bool,
+        picking: Picking,
         workspace: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<LabelPicker> {
         let core = self.core.clone();
-        let card = agent.filter(|_| !whole_box);
-        let agents = self.relabel_targets(lane, host, card, workspace, cx);
+        let agent = agent.filter(|_| picking != Picking::Workspace);
+        let agents = match picking {
+            Picking::Workspace => Vec::new(),
+            Picking::Card => self.relabel_targets(lane, host, agent, workspace, cx),
+            Picking::Box => self.relabel_targets(lane, host, None, workspace, cx),
+        };
         let picker =
             cx.new(|cx| LabelPicker::new(core, host, workspace, agents.clone(), window, cx));
         cx.observe(&picker, |_, _, cx| cx.notify()).detach();
-        let source = lane.to_string();
-        let host = host.clone();
-        let agent = agent.map(str::to_string);
-        let workspace = workspace.to_string();
+        let job = (
+            lane.to_string(),
+            host.clone(),
+            agent.map(str::to_string),
+            workspace.to_string(),
+        );
+        let (source, host, agent, workspace) = job.clone();
         cx.subscribe(&picker, move |this, _, event: &ApplyLabels, cx| {
             this.start_relabel(
+                &source,
+                &host,
+                agent.as_deref(),
+                &workspace,
+                event.0.clone(),
+                cx,
+            );
+        })
+        .detach();
+        let (source, host, agent, workspace) = job;
+        cx.subscribe(&picker, move |this, _, event: &ApplyTiers, cx| {
+            this.start_retier(
                 &source,
                 &host,
                 agent.as_deref(),
@@ -129,27 +134,8 @@ impl Lanes {
         picker
     }
 
-    /// Reef mode: once per catalog revision, lane keys saved by label name
-    /// become label ids ([`crate::app::nav::Nav::adopt_label_ids`]).
-    pub(super) fn adopt_label_ids(&mut self, cx: &mut Context<Self>) {
-        let store = self.core.store.read(cx);
-        let Some(catalog) = &store.fleet.labels else {
-            return;
-        };
-        if self.labels_adopted == Some(catalog.revision) {
-            return;
-        }
-        self.labels_adopted = Some(catalog.revision);
-        let catalog = catalog.clone();
-        self.core
-            .nav
-            .update(cx, |nav, cx| nav.adopt_label_ids(&catalog, cx));
-    }
-
-    /// In reef mode, whose labels a picker changes: the card's agent, or,
-    /// from a workspace's box, its agents in that lane. Empty outside reef
-    /// mode, and for a box with no agents: those change the workspace's
-    /// Paseo labels, which its agents without their own inherit.
+    /// Whose tiers a picker changes: the card's agent, or, from a
+    /// workspace's box, its agents in that lane.
     fn relabel_targets(
         &self,
         lane: &str,
@@ -158,9 +144,6 @@ impl Lanes {
         workspace: &str,
         cx: &App,
     ) -> Vec<String> {
-        if self.core.store.read(cx).fleet.labels.is_none() {
-            return Vec::new();
-        }
         if let Some(agent) = agent {
             return vec![agent.to_string()];
         }
@@ -174,17 +157,21 @@ impl Lanes {
             .collect()
     }
 
-    /// Opens the label picker for a workspace box's header.
+    /// Opens a workspace box's picker, under its tag button: the
+    /// workspace's labels, or ([`Picking::Box`]) the lane of its agents in
+    /// `lane`, following `agent`'s card.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_box_picker(
         &mut self,
         lane: &str,
         host: &HostId,
         agent: Option<&str>,
+        picking: Picking,
         workspace: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let picker = self.new_label_picker(lane, host, agent, true, workspace, window, cx);
+        let picker = self.new_label_picker(lane, host, agent, picking, workspace, window, cx);
         picker.update(cx, |picker, cx| picker.set_open(true, window, cx));
         // The header shows the picker while it is open.
         cx.observe(&picker, |this, picker, cx| {
@@ -208,17 +195,15 @@ impl Lanes {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn start_relabel(
+    /// Whether a relabel can start now: none is still landing, and the
+    /// card has not moved to another workspace since its picker opened.
+    fn may_relabel(
         &mut self,
-        source: &str,
         host: &HostId,
         agent: Option<&str>,
         workspace: &str,
-        agents: &[String],
-        changes: Vec<LabelChange>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.relabel_pending.is_some() {
             self.core.store.update(cx, |store, cx| {
                 store.toast(
@@ -226,7 +211,7 @@ impl Lanes {
                     cx,
                 )
             });
-            return;
+            return false;
         }
         if let Some(agent) = agent
             && !self
@@ -238,8 +223,22 @@ impl Lanes {
                 .is_some_and(|agent| agent.workspace_id.as_deref() == Some(workspace))
         {
             self.core.store.update(cx, |store, cx| store.toast("This card moved to a different workspace. Reopen Relabel to update its labels.", cx));
-            return;
+            return false;
         }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pend(
+        &mut self,
+        source: &str,
+        host: &HostId,
+        agent: Option<&str>,
+        workspace: &str,
+        agents: &[String],
+        tiers: Option<Path>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         self.next_relabel += 1;
         let token = self.next_relabel;
         let known = self
@@ -254,20 +253,68 @@ impl Lanes {
             agent: agent.map(str::to_string),
             workspace: workspace.into(),
             agents: agents.to_vec(),
+            tiers,
             progress: placement::Progress::Writing,
             follow: self.core.nav.read(cx).follow_relabel,
             token,
         });
-        let task = if agents.is_empty() {
-            (self.core.store.read(cx)).set_workspace_labels(host, workspace, changes, cx)
-        } else {
-            let agents = agents.to_vec();
-            (self.core.store).update(cx, |store, cx| {
-                store.relabel_agents(host, agents, changes, cx)
-            })
-        };
+        token
+    }
+
+    /// Changes a workspace's labels, from a box with no agents in its lane.
+    fn start_relabel(
+        &mut self,
+        source: &str,
+        host: &HostId,
+        agent: Option<&str>,
+        workspace: &str,
+        changes: Vec<LabelChange>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.may_relabel(host, agent, workspace, cx) {
+            return;
+        }
+        let token = self.pend(source, host, agent, workspace, &[], None, cx);
+        let task = (self.core.store.read(cx)).set_workspace_labels(host, workspace, changes, cx);
         cx.spawn(async move |this, cx| {
             let batch = task.await;
+            let _ = this.update(cx, |this, cx| this.label_batch_done(token, batch, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Moves `agents` to the lane of `path`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_retier(
+        &mut self,
+        source: &str,
+        host: &HostId,
+        agent: Option<&str>,
+        workspace: &str,
+        agents: &[String],
+        path: Path,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.may_relabel(host, agent, workspace, cx) {
+            return;
+        }
+        let token = self.pend(
+            source,
+            host,
+            agent,
+            workspace,
+            agents,
+            Some(path.clone()),
+            cx,
+        );
+        let task = (self.core.store.read(cx)).set_tiers(host, agents, &path, cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let batch = LabelBatch {
+                applied: Vec::new(),
+                error: result.err(),
+            };
             let _ = this.update(cx, |this, cx| this.label_batch_done(token, batch, cx));
         })
         .detach();
@@ -282,24 +329,36 @@ impl Lanes {
             return;
         }
         job.progress = placement::Progress::Acknowledged(batch.applied);
+        // A write that failed has nothing to wait for.
+        let failed = batch.error.is_some();
         if let Some(error) = batch.error {
             self.core
                 .store
                 .update(cx, |store, cx| store.toast(error, cx));
         }
-        self.finish_relabel(false, cx);
+        self.finish_relabel(failed, cx);
         if self.relabel_pending.is_some() {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(10)).await;
+                cx.background_executor()
+                    .timer(Duration::from_secs(10))
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.relabel_pending.as_ref().is_some_and(|job| job.token == token) {
-                        this.core.store.update(cx, |store, cx| store.toast(
-                            "Labels were acknowledged, but the updated workspace has not arrived yet.", cx
-                        ));
+                    if this
+                        .relabel_pending
+                        .as_ref()
+                        .is_some_and(|job| job.token == token)
+                    {
+                        this.core.store.update(cx, |store, cx| {
+                            store.toast(
+                                "Labels were acknowledged, but the change has not arrived yet.",
+                                cx,
+                            )
+                        });
                         this.finish_relabel(true, cx);
                     }
                 });
-            }).detach();
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -309,26 +368,22 @@ impl Lanes {
             return;
         };
         let store = self.core.store.read(cx);
-        let landed = if job.agents.is_empty() {
-            let labels = (store.fleet.workspace(&job.host, &job.workspace))
-                .map(|workspace| workspace.labels.as_slice());
-            job.progress.can_finish(labels, force)
-        } else {
-            // Each agent's labels, by id, as the progress names them.
-            let catalog = store.fleet.labels.as_ref();
-            job.agents.iter().all(|agent| {
-                // An agent gone meanwhile has nothing to wait for.
-                let (Some(found), Some(catalog)) = (store.fleet.agent(&job.host, agent), catalog)
-                else {
-                    return job.progress.can_finish(None, true);
-                };
-                let workspace = (found.workspace_id.as_deref())
-                    .and_then(|w| store.fleet.workspace(&job.host, w));
-                let ids: Vec<String> = (fleet::labels::effective(found, workspace, catalog).iter())
-                    .map(|id| id.to_string())
-                    .collect();
-                job.progress.can_finish(Some(&ids), force)
-            })
+        let landed = match &job.tiers {
+            None => {
+                let labels = (store.fleet.workspace(&job.host, &job.workspace))
+                    .map(|workspace| workspace.labels.as_slice());
+                job.progress.can_finish(labels, force)
+            }
+            // Every agent at its new path; one gone meanwhile has nothing
+            // to wait for.
+            Some(path) => {
+                matches!(job.progress, placement::Progress::Acknowledged(_))
+                    && (force
+                        || job.agents.iter().all(|agent| {
+                            (store.fleet.agent(&job.host, agent))
+                                .is_none_or(|found| fleet::tiers::path(&found.labels) == *path)
+                        }))
+            }
         };
         if !landed {
             return;
@@ -344,14 +399,17 @@ impl Lanes {
             return;
         };
         let lanes = self.current_lanes(cx);
+        // Grouped by label, the card went to its new path's lane.
         let label_grouping = self.core.nav.read(cx).lane_grouping == LaneGrouping::Label;
+        let target = (job.tiers.as_ref())
+            .filter(|_| label_grouping)
+            .map(|path| fleet::tiers::lane_key(path));
         let destination = placement::destination(
             &lanes,
             &job.source,
             &job.host,
             &job_agent,
-            job.progress.changes(),
-            label_grouping,
+            target.as_deref(),
         );
         let agent = (job.host.clone(), job_agent);
         let was_expanded = self.expanded.values().any(|pair| pair == &agent);
@@ -377,9 +435,13 @@ impl Lanes {
     }
 
     /// Lanes a relabel created appear right after the lane it was made from,
-    /// rather than wherever a new lane sorts. This fixes the board's order
-    /// as it stands, as moving a lane by hand does.
+    /// rather than wherever a new lane sorts, once the user has arranged
+    /// the board: this fixes its order as it stands, as moving a lane by
+    /// hand does. Unarranged, lanes keep sorting by their tiers.
     fn place_new_lanes(&mut self, known: &[String], source: &str, cx: &mut Context<Self>) {
+        if self.core.nav.read(cx).lane_order.is_empty() {
+            return;
+        }
         let current: Vec<String> = self
             .current_lanes(cx)
             .iter()
@@ -388,6 +450,13 @@ impl Lanes {
         let Some(order) = order_with_new_lanes(known, source, &current) else {
             return;
         };
+        // A new lane in another band goes to that band, not beside the lane
+        // it came from.
+        let new: Vec<&str> = (current.iter())
+            .filter(|key| !known.contains(key))
+            .map(String::as_str)
+            .collect();
+        let order = fleet::bands::regroup(&order, &new);
         self.core.nav.update(cx, |nav, cx| {
             nav.lane_order = order;
             nav.save();

@@ -128,7 +128,20 @@ async fn events_until(
     panic!("the awaited event never came; saw {seen:#?}");
 }
 
+fn fixture_text(fixture: &str) -> String {
+    std::fs::read_to_string(format!(
+        "{}/tests/fixtures/{fixture}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
 async fn play(fixture: &str, settings: Settings) -> Played {
+    play_text(&fixture_text(fixture), settings).await
+}
+
+/// Plays a fixture given as text: one step a line.
+async fn play_text(text: &str, settings: Settings) -> Played {
     let (launches_tx, mut launches) = mpsc::unbounded_channel();
     let (events_tx, mut events) = mpsc::unbounded_channel();
     let (commands, command_rx) = mpsc::unbounded_channel();
@@ -143,11 +156,6 @@ async fn play(fixture: &str, settings: Settings) -> Played {
     let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
     let mut seen = Vec::new();
     let mut last_request = Value::Null;
-    let text = std::fs::read_to_string(format!(
-        "{}/tests/fixtures/{fixture}",
-        env!("CARGO_MANIFEST_DIR")
-    ))
-    .unwrap();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -162,7 +170,10 @@ async fn play(fixture: &str, settings: Settings) -> Played {
                     text: args["text"].as_str().unwrap().into(),
                     images: Vec::new(),
                 },
-                "interrupt" => Command::Interrupt,
+                // A string names the turn the interrupt is for.
+                "interrupt" => Command::Interrupt {
+                    expected: args.as_str().map(str::to_string),
+                },
                 "mode" => Command::SetMode(args.as_str().unwrap().into()),
                 "model" => Command::SetModel(args.as_str().map(str::to_string)),
                 "thinking" => Command::SetThinking(args.as_str().map(str::to_string)),
@@ -352,6 +363,73 @@ async fn an_interrupt_cancels_the_prompt_and_its_tools() {
     }));
 }
 
+/// An interrupt that names another turn than the one running cancels
+/// nothing; the one that names it cancels it, once.
+#[tokio::test]
+async fn an_interrupt_for_another_turn_cancels_nothing() {
+    let interrupt = r#"{"cmd":{"interrupt":null}}"#;
+    let recorded = fixture_text("cancel.jsonl");
+    assert!(recorded.contains(interrupt));
+    let both = "{\"cmd\":{\"interrupt\":\"t0\"}}\n{\"cmd\":{\"interrupt\":\"t1\"}}";
+    // After the turn: what is written next is the mode change, so nothing
+    // more was written for the interrupt that named `t0`.
+    let fixture = format!(
+        "{}\n{}\n{}\n",
+        recorded.replace(interrupt, both).trim_end(),
+        r#"{"cmd":{"mode":"plan"}}"#,
+        r#"{"dir":"in","frame":{"method":"session/set_mode","params":{"modeId":"plan"}}}"#
+    );
+    let played = play_text(&fixture, settings()).await;
+    let canceled: Vec<&ProviderEvent> = (played.events.iter())
+        .filter(|e| matches!(e, ProviderEvent::TurnCanceled { .. }))
+        .collect();
+    assert_eq!(
+        canceled,
+        [&ProviderEvent::TurnCanceled {
+            turn: Some("t1".into()),
+            reason: "Interrupted".into()
+        }]
+    );
+}
+
+/// Before the session is ready, an interrupt drops the prompt it names and
+/// leaves the others waiting.
+#[tokio::test]
+async fn an_interrupt_before_the_session_is_ready_drops_only_its_prompt() {
+    let recorded = fixture_text("cancel.jsonl");
+    let handshake: Vec<&str> = recorded.lines().take(4).collect();
+    assert!(handshake[2].contains("session/new"), "{}", handshake[2]);
+    let fixture = format!(
+        "{}\n{}\n{}\n",
+        r#"{"cmd":{"prompt":{"turn":"t1","text":"One"}}}
+{"cmd":{"prompt":{"turn":"t2","text":"Two","messageId":"msg-2"}}}
+{"cmd":{"interrupt":"t2"}}"#,
+        handshake.join("\n"),
+        r#"{"dir":"in","frame":{"method":"session/prompt","params":{"sessionId":"sess-1","prompt":[{"type":"text","text":"One"}]}}}
+{"dir":"out","frame":{"jsonrpc":"2.0","id":"$REQ","result":{"stopReason":"end_turn"}}}"#
+    );
+    let played = play_text(&fixture, settings()).await;
+    let turns: Vec<String> = (played.events.iter())
+        .filter_map(|e| match e {
+            ProviderEvent::TurnStarted { turn, .. } => Some(format!("started {turn:?}")),
+            ProviderEvent::TurnCompleted { turn, .. } => Some(format!("completed {turn:?}")),
+            ProviderEvent::TurnCanceled { turn, .. } => Some(format!("canceled {turn:?}")),
+            ProviderEvent::TurnFailed { turn, .. } => Some(format!("failed {turn:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            r#"canceled Some("t2")"#,
+            r#"started Some("t1")"#,
+            r#"completed Some("t1")"#
+        ],
+        "{:#?}",
+        played.events
+    );
+}
+
 #[tokio::test]
 async fn a_resumed_session_loads_without_replaying_history() {
     let played = play(
@@ -414,6 +492,67 @@ async fn settings_apply_in_order_and_thinking_uses_its_option() {
     assert!(played.events.contains(&ProviderEvent::ModeChanged {
         mode_id: "plan".into()
     }));
+}
+
+/// A Cursor CLI started for full access: its own `agent` mode shows as full
+/// access, the modes clients can switch to list it, and switching to plan
+/// and back to full access puts Cursor in plan, then in agent.
+#[tokio::test]
+async fn a_full_access_session_shows_its_agent_mode_as_full_access() {
+    let full = burrow_provider_acp::cursor(None).full_access.unwrap();
+    let played = play(
+        "full_access.jsonl",
+        Settings {
+            mode: Some(full.mode.clone()),
+            full_access: Some((full.mode.clone(), full.as_mode())),
+            ..settings()
+        },
+    )
+    .await;
+    let changes: Vec<&str> = (played.events.iter())
+        .filter_map(|e| match e {
+            ProviderEvent::ModeChanged { mode_id } => Some(mode_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes.first(), Some(&"full-access"), "{changes:?}");
+    assert!(changes.contains(&"plan"), "{changes:?}");
+    assert_eq!(changes.last(), Some(&"full-access"), "{changes:?}");
+    assert!(
+        !changes.contains(&"agent"),
+        "agent is what full access runs in: {changes:?}"
+    );
+    let listed = (played.events.iter()).find_map(|e| match e {
+        ProviderEvent::ModesAvailable { modes } => Some(modes),
+        _ => None,
+    });
+    let ids: Vec<&str> = listed.unwrap().iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["agent", "plan", "ask", "full-access"]);
+    assert_eq!(played.runtime().last().unwrap()["modeId"], "full-access");
+}
+
+/// A CLI started without full access cannot be switched into it: the
+/// session stays in its mode and says so again, and does not list it.
+#[tokio::test]
+async fn a_session_not_started_for_full_access_refuses_it() {
+    let played = play("full_access_refused.jsonl", settings()).await;
+    let changes: Vec<&str> = (played.events.iter())
+        .filter_map(|e| match e {
+            ProviderEvent::ModeChanged { mode_id } => Some(mode_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!changes.contains(&"full-access"), "{changes:?}");
+    assert!(
+        changes.len() >= 2,
+        "the real mode is said again: {changes:?}"
+    );
+    assert_eq!(changes.last(), Some(&"agent"));
+    assert!(played.events.iter().all(|e| match e {
+        ProviderEvent::ModesAvailable { modes } => modes.iter().all(|m| m.id != "full-access"),
+        _ => true,
+    }));
+    assert_eq!(played.runtime().last().unwrap()["modeId"], "agent");
 }
 
 #[tokio::test]
@@ -598,4 +737,8 @@ async fn a_failed_prompt_reports_the_agent_error() {
     assert_eq!(error, "Internal error: Rate limited");
     assert_eq!(code.as_deref(), Some("-32603"));
     assert!(diagnostic.as_deref().unwrap().contains("code=-32603"));
+    // Refused before the agent said anything of it: it never started
+    // (Codex's M7b review 1, Gemini's 1).
+    let started = (played.events.iter()).any(|e| matches!(e, ProviderEvent::TurnStarted { .. }));
+    assert!(!started, "{:?}", played.events);
 }

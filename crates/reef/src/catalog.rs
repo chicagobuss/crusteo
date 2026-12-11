@@ -65,7 +65,10 @@ pub fn keep_up(fleet: &mut Fleet, started: Instant, now: Instant) -> bool {
         });
         fleet.labels = Some(catalog);
     }
+    // Every tier value in use gets a style of its own, kept from then on.
+    let paths = fleet::tiers::known_paths(fleet);
     let mut catalog = fleet.labels.take().expect("checked above");
+    catalog.seed_tiers(&paths);
     for host in fleet.hosts.iter().filter(|host| ready(host)) {
         for def in &host.directory.labels {
             catalog.adopt(&def.name, &def.color);
@@ -103,8 +106,10 @@ pub fn resolve_names(catalog: &mut Catalog, names: &[String]) -> Vec<LabelId> {
 
 /// One edit from a desktop, `POST /api/labels`: `{"op": "create", "name",
 /// "color"?}`, `{"op": "rename", "id", "name"}`, `{"op": "recolor", "id",
-/// "color"}` or `{"op": "delete", "id"}`. Answers what changed and the
-/// catalog's new revision.
+/// "color"}` or `{"op": "delete", "id"}`; for tiers ([`fleet::tiers`]),
+/// `{"op": "tier_color", "value", "color"}` or `{"op": "tier_order",
+/// "values": [...]}`, siblings in the order wanted. Answers what changed
+/// and the catalog's new revision.
 pub fn edit(catalog: &mut Catalog, edit: &Value) -> Result<Value, String> {
     let text = |key: &str| edit[key].as_str().ok_or(format!("{key} is missing"));
     let id = || text("id").map(LabelId::new);
@@ -139,7 +144,25 @@ pub fn edit(catalog: &mut Catalog, edit: &Value) -> Result<Value, String> {
             catalog.delete(&id()?)?;
             json!({})
         }
-        _ => return Err("op is not create, rename, recolor or delete".into()),
+        Some("tier_color") => {
+            catalog.color_tier(text("value")?, text("color")?)?;
+            json!({})
+        }
+        Some("tier_order") => {
+            let values: Vec<String> = (edit["values"].as_array())
+                .ok_or("values is a list of tier values")?
+                .iter()
+                .map(|value| value.as_str().map(str::to_string))
+                .collect::<Option<_>>()
+                .ok_or("values is a list of tier values")?;
+            catalog.order_tiers(&values)?;
+            json!({})
+        }
+        _ => {
+            return Err(
+                "op is not create, rename, recolor, delete, tier_color or tier_order".into(),
+            );
+        }
     };
     let mut answer = answer;
     answer["revision"] = json!(catalog.revision);
@@ -236,5 +259,40 @@ mod tests {
         edit(&mut catalog, &json!({"op": "delete", "id": id})).unwrap();
         assert!(catalog.get(&LabelId::new(&id)).is_none());
         assert!(edit(&mut catalog, &json!({"op": "nope"})).is_err());
+    }
+
+    #[test]
+    fn tier_values_are_styled_as_agents_use_them_and_edited() {
+        let start = Instant::now();
+        let mut fleet = fleet_with(json!([]), json!([]));
+        fleet.hosts[0].directory.apply_agents_reply(
+            &json!({"entries": [{"agent": {"id": "a1", "provider": "claude", "cwd": "/w",
+                "status": "idle", "labels": {"crusteo_t1": "home", "crusteo_t2": "search"}}}]}),
+            true,
+        );
+        keep_up(&mut fleet, start, start);
+        let catalog = fleet.labels.as_mut().unwrap();
+        assert!(catalog.tiers.values.contains_key("home"));
+        assert!(catalog.tiers.values.contains_key("search"));
+        let made = edit(
+            catalog,
+            &json!({"op": "tier_color", "value": "home", "color": "teal"}),
+        )
+        .unwrap();
+        assert_eq!(made["revision"], json!(catalog.revision));
+        assert_eq!(catalog.tiers.values["home"].color, "teal");
+        edit(
+            catalog,
+            &json!({"op": "tier_order", "values": ["work", "home"]}),
+        )
+        .unwrap();
+        assert!(catalog.tiers.values["work"].order < catalog.tiers.values["home"].order);
+        for bad in [
+            json!({"op": "tier_color", "value": "home", "color": "#fff"}),
+            json!({"op": "tier_order", "values": "home"}),
+            json!({"op": "tier_order", "values": [1]}),
+        ] {
+            assert!(edit(catalog, &bad).is_err(), "{bad}");
+        }
     }
 }

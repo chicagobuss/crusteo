@@ -7,6 +7,7 @@ use burrow_protocol::directory::{AgentSnapshot, AttentionReason};
 use burrow_provider::Command;
 use serde_json::{Value, json};
 
+use super::live::Live;
 use super::{last_assistant_text, preview, publish, resolve, stream, update, update_quietly};
 use crate::clock;
 use crate::daemon::Daemon;
@@ -105,19 +106,25 @@ fn permission_summary(request: &Value) -> String {
         .to_string()
 }
 
-/// Publishes a resolution: the stream event and the session event.
+/// Publishes a resolution: the stream event and the session event, and
+/// the session's cell keeps it. Called with the run held: the cell comes
+/// with the session, never from the registry (the lock order,
+/// [`super`]).
 pub(super) fn resolved(
     daemon: &Daemon,
+    live: &Live,
     agent_id: &str,
-    provider: &str,
     request_id: &str,
     resolution: Value,
 ) {
+    let provider = live.info.id.as_str();
     update(daemon, agent_id, |agent| {
         agent
             .pending_permissions
             .retain(|p| p["id"].as_str() != Some(request_id));
     });
+    let id = request_id.to_string();
+    (live.cell).happened(super::cell::Happened::PermissionResolved { id });
     stream(
         daemon,
         agent_id,
@@ -145,30 +152,40 @@ pub fn respond_permission(
         .agents
         .live(&agent_id)
         .ok_or_else(|| format!("Agent {agent_id} has no pending permission {request_id}"))?;
+    // Under the session's gate: a provider switch lets go of the session
+    // either before the answer, which then finds none, or after it went to
+    // the CLI (Codex's M7b review 11).
+    let gate = live.gate();
+    let none = || format!("Agent {agent_id} has no pending permission {request_id}");
+    if live.is_detached() {
+        return Err(none());
+    }
     let provider_id = {
-        let mut state = live.state.lock().unwrap_or_else(|p| p.into_inner());
-        let at = state
-            .permissions
-            .iter()
-            .position(|(client, _, _)| client == request_id)
+        // The running turn's, or one asked with no turn running.
+        let mut state = live.run();
+        let asked = (state.pending())
+            .find(|pending| pending.client_id == request_id)
             .ok_or_else(|| format!("Permission request {request_id} not found"))?;
-        if !question_answer_deliverable(&state.permissions[at].2, &response) {
+        if !question_answer_deliverable(&asked.request, &response) {
             // Paseo 0.12: the question stays pending and can be answered again.
             return Err("question_answer_required: answer at least one question".into());
         }
-        state.permissions.remove(at).1
+        state
+            .take_pending(|pending| pending.client_id == request_id)
+            .map(|pending| pending.provider_id)
+            .ok_or_else(|| format!("Permission request {request_id} not found"))?
     };
-    let _ = live.commands.send(Command::RespondPermission {
+    let answered = live.commands.send(Command::RespondPermission {
         id: provider_id,
         response: response.clone(),
     });
-    resolved(
-        daemon,
-        &agent_id,
-        &live.info.id,
-        request_id,
-        response.clone(),
-    );
+    if answered.is_err() {
+        return Err(format!(
+            "Agent {agent_id}'s session ended before the answer reached it"
+        ));
+    }
+    resolved(daemon, &live, &agent_id, request_id, response.clone());
+    drop(gate);
     Ok(response)
 }
 

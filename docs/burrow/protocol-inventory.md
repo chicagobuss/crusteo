@@ -75,7 +75,10 @@ outbound messages are `{type, payload}`. Both travel inside `{"type":"session","
 | `agent.timeline.replacement` | D→C | Timeline rebuilt (new epoch); refetch the tail | yes | P1 | |
 | `agent.create.request` | C→D | Create (modern, with receipts); `agent.create.update`* when subscribed | yes | P1 | done |
 | `create_agent_request` | C→D | Legacy create; reply `status{agent_created\|agent_create_failed}` | | P1 | done |
-| `send_agent_message_request` | C→D | Prompt: `text`, `messageId`, `images?`, `attachments?`, `activeTurnBehavior?`, `sourceAgentId?` (Paseo 0.12, behind `agentMessageProvenance`: the sending agent; delivered in a `<paseo-system kind="agent-message">` envelope and recorded as an `agent_message` call), `sessionMode?` (Paseo 0.13: the mode set before the prompt; one the agent cannot take refuses the send) | yes | P1 | done |
+| `send_agent_message_request` | C→D | Prompt: `text`, `messageId`, `images?`, `attachments?`, `activeTurnBehavior?` (`queue` for any sender, Paseo 0.19), `sourceAgentId?` (Paseo 0.12, behind `agentMessageProvenance`: the sending agent; delivered with a `<paseo-message kind="agent-message" …/>` marker and recorded as an `agent_message` call), `sessionMode?` (Paseo 0.13: the mode set before the prompt; one the agent cannot take refuses the send). A queued message's reply carries its receipt (`deliveryStatus`, `messageId`, `activeTurnBehavior`, `guidance`), at admission for a client with `agent_active_turn_behaviors` | yes | P1 | done |
+| `agent.queue.sync.request` | C→D | An agent's queue as a synced collection: snapshot or changes after a cursor; with `subscribe`, `agent.queue.update` per change (Paseo 0.19) | yes | P1 | done |
+| `agent.queue.withdraw.request` | C→D | Take a queued message out; `not_found` or `already_dispatching` (Paseo 0.19) | yes | P1 | done |
+| `agent.queue.promote.request` | C→D | Send a queued message and everything before it now, `steer` or `interrupt` (Paseo 0.19) | yes | P1 | done |
 | `cancel_agent_request` | C→D | Interrupt the turn | yes | P1 | done |
 | `archive_agent_request` | C→D | Archive; reply `agent_archived` | yes | P1 | done |
 | `refresh_agent_request` | C→D | Reload / unarchive; reply `status{agent_refreshed}` | yes | P1 | done |
@@ -198,7 +201,7 @@ state), `0x05` restore. Slots are per socket.
 | Message | Purpose | C | Tier |
 |---|---|---|---|
 | `checkout_status_request`, `checkout_status_update` (D→C) | Git status | | P2 |
-| `checkout.diff.get.request`, `subscribe_checkout_diff_request` → `checkout_diff_update`, `unsubscribe_checkout_diff_request` | Diffs | | P2 |
+| `checkout.diff.get.request`, `subscribe_checkout_diff_request` → `checkout_diff_update`, `unsubscribe_checkout_diff_request` | Working-tree diffs are served (`subscribe` / `update` / `unsubscribe`). `checkout.diff.get.request` is not | | P2 |
 | `checkout.refresh.request`, `checkout.discard_changes.request` | Refresh, discard | | P2 |
 | `checkout_commit_request`, `checkout_merge_request`, `checkout_merge_from_base_request`, `checkout_pull_request`, `checkout_push_request` | Commit and sync | | P2 |
 | `checkout_pr_create_request`, `checkout_pr_merge_request`, `checkout_pr_status_request`, `pull_request_timeline_request` | Pull requests | | P2 |

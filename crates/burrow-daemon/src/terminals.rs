@@ -602,6 +602,8 @@ fn create(daemon: &Arc<Daemon>, message: &Value) -> Result<Arc<Pty>, String> {
     command.cwd(&cwd);
     // Paseo's daemon's own variables are not the shell's.
     for key in [
+        "PASEO_PASSWORD",
+        "BURROW_PASSWORD_FILE",
         "PASEO_NODE_ENV",
         "PASEO_DESKTOP_MANAGED",
         "PASEO_SUPERVISED",

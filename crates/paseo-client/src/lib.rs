@@ -21,7 +21,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 pub use burrow_protocol::{PROTOCOL_VERSION, routing, terminal};
-pub use connection::{ConnState, Socket, Transport, open_socket};
+pub use connection::{ConnState, LinkHealth, LinkState, Socket, Timing, Transport, open_socket};
 pub use events::EventReceiver;
 pub use proto::ServerInfo;
 
@@ -95,6 +95,10 @@ pub struct Config {
     /// own limit: it must outlast the slowest healthy write, a prompt with
     /// several MB of images on a slow link.
     pub write_timeout: Duration,
+    /// Heartbeat and reconnect pauses. [`Config::new`] uses the production
+    /// ones: a ping every 10 s that gives the link 15 s to answer, and a
+    /// redial that waits from 1.5 s out to 30 s. Tests shorten them.
+    pub timing: Timing,
 }
 
 impl Config {
@@ -108,6 +112,7 @@ impl Config {
             bearer: None,
             relayed: false,
             write_timeout: connection::WRITE_TIMEOUT,
+            timing: Timing::default(),
         }
     }
 
@@ -157,6 +162,7 @@ struct Inner {
     commands: mpsc::UnboundedSender<Command>,
     events: EventReceiver,
     endpoint: String,
+    health: Arc<connection::Health>,
 }
 
 impl Drop for Inner {
@@ -175,14 +181,29 @@ impl Client {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (event_tx, events) = events::channel();
         let endpoint = config.endpoint.clone();
-        runtime().spawn(connection::run(config, command_rx, event_tx));
+        let health = Arc::new(connection::Health::default());
+        runtime().spawn(connection::run(
+            config,
+            command_rx,
+            event_tx,
+            Arc::clone(&health),
+        ));
         Self {
             inner: Arc::new(Inner {
                 commands,
                 events,
                 endpoint,
+                health,
             }),
         }
+    }
+
+    /// The link's health as of now: whether it is up, how long this
+    /// connection has been, recent drops and heartbeat misses, and the
+    /// round trip of the heartbeat ping. Cheap to read; nothing is sent
+    /// to find out.
+    pub fn link(&self) -> LinkHealth {
+        self.inner.health.snapshot()
     }
 
     pub fn endpoint(&self) -> &str {
@@ -291,12 +312,12 @@ impl Client {
     }
 }
 
-/// A request id. Unique per process is enough; the daemon only echoes it.
+/// Random, not counted per process: Paseo keys a create on its `requestId`
+/// when there is no `idempotencyKey`, and keeps the key across restarts. An
+/// id an earlier run used gets that run's agent back, or
+/// `agent_request_key_conflict`.
 pub fn new_request_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    format!("crq_{}_{n}", std::process::id())
+    format!("crq_{}", uuid::Uuid::new_v4().simple())
 }
 
 /// A stable-looking client id in Paseo's `cid_<hex>` shape.

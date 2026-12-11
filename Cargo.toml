@@ -10,7 +10,7 @@ exclude = ["vendor"]
 # coming release's version with `-internal` (builds then call themselves
 # 0.2.0-internal-<commit>, and no tag can match); the release cut sets the
 # plain version.
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/chicagobuss/crusteo"
@@ -25,6 +25,7 @@ paseo-client = { path = "crates/paseo-client" }
 fleet = { path = "crates/fleet" }
 term = { path = "crates/term" }
 usage-source = { path = "crates/usage-source" }
+http-lines = { path = "crates/http-lines" }
 sampler = { path = "crates/sampler" }
 # Burrow: a daemon that speaks the Paseo protocol.
 burrow-protocol = { path = "crates/burrow-protocol" }
@@ -76,6 +77,8 @@ image.workspace = true
 mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
 flume = "0.12"
 ureq.workspace = true
+# Find through Reef: requests that stop when dropped, answers read by line.
+http-lines.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0.11"

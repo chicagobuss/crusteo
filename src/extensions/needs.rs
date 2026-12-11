@@ -4,7 +4,8 @@
 use std::rc::Rc;
 
 use gpui_kit::gpui::{
-    AnyElement, AnyView, App, Entity, IntoElement, SharedString, StyleRefinement, Styled, Window,
+    AnyElement, AnyView, App, Entity, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StyleRefinement, Styled, Window, div,
 };
 
 use super::{Contributions, Extension, Host};
@@ -41,9 +42,16 @@ impl ToolbarItem for NeedsYouStrip {
         true
     }
     fn render(&self, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+        // Occluded whole, as an item that does not grow is: its prompts are
+        // what it draws, and none is a place to drag the window from.
         Some(
-            AnyView::from(self.needs.clone())
-                .cached(StyleRefinement::default().size_full())
+            div()
+                .size_full()
+                .occlude()
+                .child(
+                    AnyView::from(self.needs.clone())
+                        .cached(StyleRefinement::default().size_full()),
+                )
                 .into_any_element(),
         )
     }

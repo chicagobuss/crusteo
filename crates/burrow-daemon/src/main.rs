@@ -4,13 +4,13 @@
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
 use burrow_daemon::{Config, DEFAULT_LISTEN, Daemon, daemon, home, paseo_import, paseo_lock, seed};
 use burrow_provider::echo::EchoProvider;
-use burrow_provider::{Discovery, Provider, env};
+use burrow_provider::{Discovery, Provider};
 use burrow_provider_acp::AcpProvider;
 use burrow_provider_antigravity::AntigravityProvider;
 use burrow_provider_claude::ClaudeProvider;
@@ -41,7 +41,7 @@ Driving Burrow:
   another host through this host's Reef, when the fleet lets it.
 
     burrow ls                          agents, most recently updated first
-    burrow ls -a                       the closed and archived ones too
+    burrow ls -a                       the archived ones too
     burrow ls --state running          those in these states (several)
     burrow ls --label billing          those whose workspace has that label
     burrow ls --fleet                  every host's, through this host's Reef
@@ -59,9 +59,10 @@ Driving Burrow:
     burrow archive <agent>             stop it if it runs, then archive it
     burrow status                      what is running, and whether it answers
 
-  An agent mid-turn: `send` steers the prompt into its turn where the
-  provider can, else queues it behind the turn. --queue always waits behind
-  it; --interrupt cuts the turn off.
+  An agent mid-turn: a person's `send` cuts the turn off, as Paseo's CLI
+  does; an agent's steers into the turn where the provider can, else waits
+  behind it. --steer steers, --queue always waits behind the turn, and
+  --interrupt cuts it off.
 
   Paseo's CLI does everything else (new agents, permissions, terminals,
   schedules…) against Burrow as against Paseo: `paseo --host <host:port>`, or
@@ -85,7 +86,7 @@ struct Args {
     #[arg(long, env = "BURROW_LISTEN", value_delimiter = ',')]
     listen: Vec<SocketAddr>,
     /// State directory, used as given. Defaults to $BURROW_HOME, then
-    /// ~/.burrow (moved from ~/.carapace on first start).
+    /// ~/.burrow.
     #[arg(long)]
     home: Option<PathBuf>,
     /// Override the daemon identity instead of reading `<home>/server-id`.
@@ -100,9 +101,18 @@ struct Args {
     /// Extra DNS names accepted in the Host header (repeatable).
     #[arg(long = "allow-host")]
     hostnames: Vec<String>,
-    /// Extra origins accepted in the Origin header (repeatable).
+    /// Origins accepted in the Origin header (repeatable), as Paseo's
+    /// `daemon.cors.allowedOrigins`: they replace the default,
+    /// https://app.paseo.sh; `*` accepts any.
     #[arg(long = "allow-origin")]
     allowed_origins: Vec<String>,
+    /// A file whose first line is the daemon password, readable by its
+    /// owner only. Clients must then give it (or, on this host, the local
+    /// credential Burrow writes), as to a Paseo daemon with a password.
+    /// PASEO_PASSWORD, which Paseo's daemon reads, wins over it. With
+    /// neither, every client is let in.
+    #[arg(long, env = "BURROW_PASSWORD_FILE")]
+    password_file: Option<PathBuf>,
     /// Where git worktrees are made. Defaults to `<home>/worktrees`.
     #[arg(long, env = "BURROW_WORKTREES_ROOT")]
     worktrees_root: Option<PathBuf>,
@@ -169,11 +179,6 @@ struct Args {
     /// Send no push notifications to Paseo's apps.
     #[arg(long, env = "BURROW_NO_PUSH")]
     no_push: bool,
-    /// Serve the agent tools (MCP) to a client with no token, as Burrow did
-    /// before 0.2.0, for a script not yet changed to send the token in
-    /// `<home>/mcp-token`. Agents always send their own.
-    #[arg(long, env = "BURROW_MCP_TOKENLESS")]
-    mcp_tokenless: bool,
 }
 
 /// How long Burrow waits for its agents' CLIs to exit when it stops.
@@ -189,16 +194,16 @@ enum Subcommand {
         #[command(flatten)]
         target: Target,
     },
-    /// List the agents, most recently updated first. Closed and archived
-    /// ones are hidden without -a (and counted in a footer line).
+    /// List the agents, most recently updated first. Archived ones are
+    /// hidden without -a (and counted in a footer line).
     Ls {
-        /// Closed and archived agents too, whatever the state filter says.
+        /// Archived agents too, whatever the state filter says.
         #[arg(short, long)]
         all: bool,
         /// Only agents in these states, the STATE column's words (asking,
-        /// running, initializing, idle, review, error, closed, archived);
-        /// several allowed. A state asked for is shown, closed and archived
-        /// included.
+        /// running, initializing, idle, review, error, archived); several
+        /// allowed. A state asked for is shown, archived included. An agent
+        /// whose CLI is stopped is idle (`closed` asks for idle too).
         #[arg(long = "state", value_name = "STATE")]
         states: Vec<String>,
         /// Only agents on these hosts, a --fleet listing's; several allowed.
@@ -259,14 +264,16 @@ enum Subcommand {
         #[arg(long)]
         timeout: Option<u64>,
         /// If it is mid-turn, wait behind the turn even where it could be
-        /// steered. (Unset: steer where its provider can, else wait.)
+        /// steered. (Unset, as Paseo's CLI: from an agent, steer, or wait
+        /// where its provider cannot steer; from a person, interrupt.)
         #[arg(long, conflicts_with_all = ["interrupt", "steer"])]
         queue: bool,
         /// If it is mid-turn, cut the turn off and run this instead.
         #[arg(long, conflicts_with = "steer")]
         interrupt: bool,
-        /// If it is mid-turn, steer into the turn; interrupt it where the
-        /// provider cannot be steered (Paseo's steer).
+        /// If it is mid-turn, steer into the turn. From an agent it waits
+        /// where the provider cannot be steered; from a person it interrupts
+        /// the turn there (Paseo's steer).
         #[arg(long)]
         steer: bool,
         /// Who it is from, when that is not the agent's user: a script, a
@@ -376,6 +383,19 @@ enum Subcommand {
         #[command(flatten)]
         target: Target,
     },
+    /// Search the fleet's agent history through Reef (exact strings, ids, paths).
+    Search {
+        #[command(flatten)]
+        find: FindArgs,
+        /// `next_cursor` from an earlier search, for the next page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Ask a question about the fleet's agent history through Reef.
+    Ask {
+        #[command(flatten)]
+        find: FindArgs,
+    },
     /// Copy a Paseo home's agents (of every provider burrow runs), projects,
     /// workspaces and labels into the state directory, once. Stop burrow on
     /// that directory first.
@@ -384,7 +404,7 @@ enum Subcommand {
         #[arg(long, default_value_os_t = user_home().join(".paseo"))]
         from: PathBuf,
         /// State directory, used as given. Defaults to $BURROW_HOME, then
-        /// ~/.burrow (moved from ~/.carapace on first start).
+        /// ~/.burrow.
         #[arg(long)]
         home: Option<PathBuf>,
         /// Print what would be imported and write nothing.
@@ -412,6 +432,42 @@ enum Subcommand {
     },
 }
 
+/// Shared arguments for `burrow search` and `burrow ask`.
+#[derive(Debug, clap::Args)]
+struct FindArgs {
+    /// What to search for, or the question to ask.
+    query: String,
+    /// Only agents on this host, by its name in the fleet.
+    #[arg(long, visible_alias = "from-host")]
+    on: Option<String>,
+    /// Only agents in this workspace, by its title or id.
+    #[arg(long)]
+    workspace: Option<String>,
+    /// Only agents with this label.
+    #[arg(long)]
+    label: Option<String>,
+    /// Only records of this kind (prompt, reply, tool_call, todo, error, notice).
+    #[arg(long)]
+    kind: Option<String>,
+    /// Only from this time on (ISO 8601, or 90m, 12h, 3d, 2w).
+    #[arg(long)]
+    since: Option<String>,
+    /// Only up to this time (ISO 8601, or 90m, 12h, 3d, 2w).
+    #[arg(long)]
+    until: Option<String>,
+    /// Maximum number of hits to return (1..=200).
+    #[arg(long)]
+    limit: Option<u64>,
+    /// Search backend name on Reef, or `builtin`.
+    #[arg(long)]
+    backend: Option<String>,
+    /// Print the raw JSON response from Reef.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    target: Target,
+}
+
 /// Which Burrow a command talks to.
 #[derive(Debug, clap::Args)]
 struct Target {
@@ -428,6 +484,50 @@ fn user_home() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default()
+}
+
+/// The daemon password: `PASEO_PASSWORD`, trimmed, as Paseo's daemon reads
+/// it (`config.ts` `resolveAuthConfig`, where it wins over the config
+/// file's), else the first line of `file`. A file that cannot be read, is
+/// empty, or that others can read stops the start: running without the
+/// password asked for would let everyone in.
+fn daemon_password(
+    file: Option<&std::path::Path>,
+) -> anyhow::Result<Option<burrow_daemon::auth::Password>> {
+    use burrow_daemon::auth::Password;
+    if let Some(raw) = std::env::var_os("PASEO_PASSWORD") {
+        let text = raw
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("PASEO_PASSWORD is not valid UTF-8"))?;
+        if let Some(password) = Password::new(text) {
+            return Ok(Some(password));
+        }
+    }
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let text = match burrow_provider::owner_only::read(file) {
+        Ok(Some(text)) => text,
+        Ok(None) => anyhow::bail!("the password file {} does not exist", file.display()),
+        Err(err) => anyhow::bail!("the password file: {err}"),
+    };
+    let first = text.lines().next().unwrap_or_default();
+    match Password::new(first) {
+        Some(password) => Ok(Some(password)),
+        None => anyhow::bail!("the password file {} is empty", file.display()),
+    }
+}
+
+/// Whether Paseo's `config.json` in `home` sets `daemon.auth.password`.
+fn paseo_has_password(home: &std::path::Path) -> bool {
+    std::fs::read_to_string(home.join("config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|config| {
+            config["daemon"]["auth"]["password"]
+                .as_str()
+                .is_some_and(|hash| !hash.is_empty())
+        })
 }
 
 fn import_paseo(
@@ -461,13 +561,16 @@ fn import_paseo(
     Ok(())
 }
 
-/// The `host:port` a command talks to: `--host` (or PASEO_HOST), else this
-/// host's Burrow through Paseo's daemon lock, then `--listen`, then the
-/// default.
-fn endpoint(target: &Target, listen: &[SocketAddr]) -> String {
+/// The `host:port` a command talks to: `--host` (or PASEO_HOST), else the
+/// Burrow running on this state directory (its own lock), then the daemon
+/// holding Paseo's lock (a Burrow in Paseo's place), then `--listen`, then
+/// the default. Burrow's own lock comes before Paseo's: on a host that runs
+/// both, Paseo holds Paseo's.
+fn endpoint(target: &Target, listen: &[SocketAddr], state: Option<&Path>) -> String {
     let paseo_home = || paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
     let address = (target.host.clone())
         .filter(|host| !host.trim().is_empty())
+        .or_else(|| state.and_then(paseo_lock::running_burrow))
         .or_else(|| paseo_lock::running_listen(&paseo_home()))
         .or_else(|| listen.first().map(SocketAddr::to_string))
         .unwrap_or_else(|| DEFAULT_LISTEN.to_string());
@@ -478,10 +581,13 @@ fn endpoint(target: &Target, listen: &[SocketAddr]) -> String {
 /// that is not a state.
 fn ls_states(states: &[String]) -> Result<Vec<String>, String> {
     use burrow_daemon::commands::STATES;
-    let states = (states.iter())
+    // Paseo's `closed` is shown as `idle`, so it asks for `idle`.
+    let mut states = (states.iter())
         .map(|s| s.trim().to_lowercase())
+        .map(|s| if s == "closed" { "idle".to_string() } else { s })
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
+    states.dedup();
     for state in &states {
         if !STATES.contains(&state.as_str()) {
             return Err(format!(
@@ -559,7 +665,7 @@ fn prompt_text(prompt: Option<String>, file: Option<PathBuf>) -> Result<String, 
 
 /// Runs one of the commands that talk to a running Burrow, prints what it
 /// says, and exits with its code.
-async fn command(command: Subcommand, listen: &[SocketAddr]) -> ! {
+async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path>) -> ! {
     use burrow_daemon::client::Client;
     use burrow_daemon::commands::{self, Failed};
     let (name, target) = match &command {
@@ -574,17 +680,53 @@ async fn command(command: Subcommand, listen: &[SocketAddr]) -> ! {
         Subcommand::Label { target, .. } => ("label", target),
         Subcommand::Stop { target, .. } => ("stop", target),
         Subcommand::Archive { target, .. } => ("archive", target),
+        Subcommand::Search { find, .. } => ("search", &find.target),
+        Subcommand::Ask { find } => ("ask", &find.target),
         Subcommand::ImportPaseo { .. } | Subcommand::McpBridge { .. } => {
             unreachable!("not a command that talks to a running Burrow")
         }
     };
-    let endpoint = endpoint(target, listen);
+    let endpoint = endpoint(target, listen, state);
     let host = target.host.clone();
+    if host
+        .as_deref()
+        .is_some_and(burrow_daemon::client::requests_tls)
+    {
+        eprintln!(
+            "burrow {name}: TLS (`ssl=true` / `wss://`) is not supported by burrow CLI; \
+             refusing to send credentials over plaintext WebSocket"
+        );
+        std::process::exit(1);
+    }
+    // As Paseo's CLI: the address's password, PASEO_PASSWORD, else the
+    // local credential of the daemon on this host listening there.
+    let paseo_home = paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
+    let homes: Vec<(&Path, &str)> = (state.map(|home| (home, paseo_lock::BURROW_FILE)))
+        .into_iter()
+        .chain([(paseo_home.as_path(), paseo_lock::FILE)])
+        .collect();
+    let credential = burrow_daemon::client::credential_for(
+        host.as_deref(),
+        std::env::var("PASEO_PASSWORD").ok(),
+        &endpoint,
+        &homes,
+    );
     let outcome: Result<String, Failed> = async {
         if let Subcommand::Status { .. } = command {
-            return Ok(burrow_daemon::status::fetch(&endpoint).await?.render());
+            let report = burrow_daemon::status::fetch_with(&endpoint, credential.as_ref()).await?;
+            return Ok(report.render());
         }
-        let mut client = Client::connect(&endpoint).await?;
+        let mut client = Client::connect_with(&endpoint, credential.as_ref()).await?;
+        if let Subcommand::Search { find, cursor } = command {
+            let out = run_find(&mut client, "search", find, cursor).await;
+            client.close().await;
+            return out;
+        }
+        if let Subcommand::Ask { find } = command {
+            let out = run_find(&mut client, "ask", find, None).await;
+            client.close().await;
+            return out;
+        }
         let agents = commands::agents(&mut client).await?;
         let found = |key: &str| commands::find(&agents, key).cloned().map_err(Failed::from);
         // An agent acting on its own Burrow says who it is, as Paseo's CLI
@@ -647,8 +789,15 @@ async fn command(command: Subcommand, listen: &[SocketAddr]) -> ! {
                 } else {
                     commands::list(&agents, &opts, now)
                 };
-                if !missing.is_empty() && !json {
-                    out.push_str(&format!("Not listed: {}\n", missing.join("; ")));
+                // What is not listed: a line after the rows, or on stderr
+                // beside --json, whose stdout stays the agents alone.
+                if !missing.is_empty() {
+                    let line = format!("Not listed: {}", missing.join("; "));
+                    if json {
+                        eprintln!("{line}");
+                    } else {
+                        out.push_str(&(line + "\n"));
+                    }
                 }
                 Ok(out)
             }
@@ -751,10 +900,10 @@ async fn command(command: Subcommand, listen: &[SocketAddr]) -> ! {
                 let agent = found(&agent)?;
                 let prompt = prompt_text(prompt, prompt_file)?;
                 let behavior = match (queue, interrupt, steer) {
-                    (true, _, _) => "queue",
-                    (_, true, _) => "interrupt",
-                    (_, _, true) => "steer",
-                    _ => "auto",
+                    (true, _, _) => Some("queue"),
+                    (_, true, _) => Some("interrupt"),
+                    (_, _, true) => Some("steer"),
+                    _ => None,
                 };
                 let wait = (!no_wait).then(|| timeout.map(std::time::Duration::from_secs));
                 let sender = match (caller.as_deref(), from.as_deref()) {
@@ -893,6 +1042,61 @@ async fn command(command: Subcommand, listen: &[SocketAddr]) -> ! {
     }
 }
 
+async fn run_find(
+    client: &mut burrow_daemon::client::Client,
+    verb: &str,
+    args: FindArgs,
+    cursor: Option<String>,
+) -> Result<String, burrow_daemon::commands::Failed> {
+    use burrow_daemon::commands::Failed;
+    use serde_json::json;
+    let mut request = json!({ "q": args.query });
+    for (key, value) in [
+        ("host", args.on),
+        ("workspace", args.workspace),
+        ("label", args.label),
+        ("kind", args.kind),
+        ("since", args.since),
+        ("until", args.until),
+        ("backend", args.backend),
+        ("cursor", cursor),
+    ] {
+        if let Some(value) = value {
+            request[key] = value.into();
+        }
+    }
+    if let Some(limit) = args.limit {
+        request["limit"] = limit.into();
+    }
+    let within = if verb == "ask" {
+        std::time::Duration::from_secs(610)
+    } else {
+        std::time::Duration::from_secs(35)
+    };
+    let reply = client
+        .request(
+            json!({
+                "type": burrow_protocol::routing::FIND_REQUEST,
+                "verb": verb,
+                "request": request,
+            }),
+            Some(within),
+        )
+        .await?;
+    if reply["ok"] != true {
+        let error = reply["error"].as_str().unwrap_or("Find failed");
+        return Err(Failed::from(error.to_string()));
+    }
+    let result = &reply["result"];
+    if args.json {
+        let pretty =
+            serde_json::to_string_pretty(result).map_err(|e| Failed::from(e.to_string()))?;
+        Ok(pretty + "\n")
+    } else {
+        Ok(burrow_daemon::find::render(result))
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -918,16 +1122,21 @@ async fn main() -> anyhow::Result<()> {
     // The commands that talk to a running Burrow print only what they say.
     match args.command {
         None | Some(Subcommand::ImportPaseo { .. }) | Some(Subcommand::McpBridge { .. }) => {}
-        Some(other) => command(other, &args.listen).await,
+        // Only looked at: a command never moves a state directory.
+        Some(other) => {
+            let state = args.home.clone().or_else(home::existing_home);
+            command(other, &args.listen, state.as_deref()).await
+        }
     }
-    // Read before logging starts, so a deprecated name is reported after.
-    let log = env::resolve("BURROW_LOG", |key| std::env::var_os(key));
+    let log = std::env::var_os("BURROW_LOG");
     let filter = log
         .as_ref()
-        .and_then(|(value, _)| value.to_str())
+        .and_then(|value| value.to_str())
         .and_then(|value| EnvFilter::try_new(value).ok())
         // rmcp logs every tool call's handshake at info.
-        .unwrap_or_else(|| EnvFilter::new("info,rmcp=warn"));
+        .unwrap_or_else(|| EnvFilter::new("info,rmcp=warn"))
+        // tungstenite logs full text frames (including hello passwords) at trace.
+        .add_directive("tungstenite::protocol=debug".parse().expect("directive"));
     // A log line that cannot be written is dropped. tracing-subscriber would
     // otherwise report it on stderr with `eprintln!`, which panics when stderr
     // is gone too, as when Burrow was started from a terminal since closed:
@@ -938,9 +1147,6 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(std::io::stdout().is_terminal())
         .log_internal_errors(false)
         .init();
-    if let Some((_, env::Source::Legacy(old))) = &log {
-        env::warn_deprecated(old, "BURROW_LOG");
-    }
     let state_home = args.home.clone().or_else(home::default_home);
     let discoveries = discoveries(&args, state_home.as_deref());
     if let Some(Subcommand::ImportPaseo {
@@ -959,22 +1165,14 @@ async fn main() -> anyhow::Result<()> {
         commit = env!("CRUSTEO_COMMIT"),
         "burrow starting"
     );
-    // Clap reads the BURROW_ names; the CARAPACE_ ones still work for now.
+    // Clap reads `--listen` and `BURROW_LISTEN`.
     let mut listen = match args.listen {
         listen if !listen.is_empty() => listen,
-        _ => match env::var_os("BURROW_LISTEN") {
-            Some(value) => value
-                .to_str()
-                .and_then(|value| (value.split(',').map(|one| one.trim().parse().ok())).collect())
-                .with_context(|| format!("CARAPACE_LISTEN is not an address: {value:?}"))?,
-            None => vec![DEFAULT_LISTEN.parse().context("the default address")?],
-        },
+        _ => vec![DEFAULT_LISTEN.parse().context("the default address")?],
     };
     let also_listen = listen.split_off(1);
     let listen = listen[0];
-    let worktrees_root = args
-        .worktrees_root
-        .or_else(|| env::var_os("BURROW_WORKTREES_ROOT").map(PathBuf::from));
+    let worktrees_root = args.worktrees_root;
     let home = state_home;
     let server_id = match (args.server_id, &home) {
         (Some(id), _) => id,
@@ -985,6 +1183,16 @@ async fn main() -> anyhow::Result<()> {
     let hostname = args
         .hostname
         .or_else(|| gethostname::gethostname().into_string().ok());
+    let password = daemon_password(args.password_file.as_deref())?;
+    let paseo_home = paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
+    if password.is_none() && !args.no_paseo_lock && paseo_has_password(&paseo_home) {
+        anyhow::bail!(
+            "Paseo's config ({}) sets a daemon password (bcrypt hash, which Burrow cannot read). \
+             Refusing to start without a password: pass PASEO_PASSWORD or --password-file, \
+             or --no-paseo-lock if running separately from Paseo",
+            paseo_home.join("config.json").display()
+        );
+    }
     let config = Config {
         listen,
         also_listen,
@@ -996,11 +1204,12 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(daemon::default_version),
         hostnames: args.hostnames,
         allowed_origins: args.allowed_origins,
+        password,
         timing: daemon::Timing::default(),
         worktrees_root,
         push_url: (!args.no_push)
             .then(|| (args.push_url).unwrap_or_else(|| burrow_daemon::push::EXPO_PUSH_URL.into())),
-        mcp_tokenless: args.mcp_tokenless,
+        barriers: Default::default(),
     };
     let daemon = Daemon::open(config).context("opening the state directory")?;
     if args.echo_provider {
@@ -1022,11 +1231,39 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("listening on {listen}"))?;
     let paseo_lock = (!args.no_paseo_lock)
-        .then(|| {
-            let home = paseo_lock::paseo_home(std::env::var_os("PASEO_HOME"), &user_home());
-            paseo_lock::take_for(&home, &daemon, running.local_addr.port())
-        })
+        .then(|| paseo_lock::take_for(&paseo_home, &daemon, running.local_addr.port()))
         .flatten();
+    let own_lock =
+        (daemon.config.home.as_deref()).and_then(|home| paseo_lock::take_own(home, &daemon));
+    // With a password, the local credential beside each lock held, so
+    // commands on this host get in without it: Paseo's CLI reads Paseo's
+    // home, `burrow` Burrow's.
+    let credentials: Vec<burrow_daemon::auth::CredentialFile> = (daemon.config.password)
+        .as_ref()
+        .map(|_| {
+            // Never overwrite Paseo's local-credential if --home equals
+            // PASEO_HOME and we do not hold Paseo's lock.
+            let own_home = own_lock
+                .as_ref()
+                .and(daemon.config.home.as_deref())
+                .filter(|home| *home != paseo_home.as_path());
+            let homes = [
+                paseo_lock.as_ref().map(|_| paseo_home.as_path()),
+                own_home,
+            ];
+            (homes.into_iter().flatten())
+                .filter_map(|home| {
+                    let written =
+                        burrow_daemon::auth::CredentialFile::write(home, &daemon.local_credential);
+                    written
+                        .inspect_err(|err| {
+                            tracing::warn!(home = %home.display(), %err, "could not write the local credential");
+                        })
+                        .ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let restart = tokio::select! {
         _ = stopped() => false,
         _ = daemon.restart.notified() => true,
@@ -1034,7 +1271,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(restart, "shutting down");
     running.shutdown().await;
     daemon.agents.stop_all(STOP_AGENTS_WITHIN).await;
+    drop(credentials);
     drop(paseo_lock);
+    drop(own_lock);
     daemon.close().context("saving state")?;
     if restart {
         return Err(start_again());

@@ -142,8 +142,8 @@ pub struct Phone {
     pub notifications: Vec<Value>,
     pub settings: Value,
     pub pongs: usize,
-    /// Label names and colours, by label id.
-    pub labels: Value,
+    /// The tiers: each value's colour, and every place to filter by.
+    pub tiers: Value,
 }
 
 pub fn key_of(part: &Value) -> &str {
@@ -250,7 +250,7 @@ impl Phone {
             notifications: Vec::new(),
             settings: Value::Null,
             pongs: 0,
-            labels: Value::Null,
+            tiers: Value::Null,
         };
         phone
             .send(json!({"type": "hello", "v": 0, "token": token, "device": "test"}))
@@ -386,12 +386,12 @@ impl Phone {
             }
             "hosts" => {
                 self.hosts = message["hosts"].clone();
-                self.labels = message["labels"].clone();
+                self.tiers = message["tiers"].clone();
             }
             "welcome" => {
                 self.hosts = message["hosts"].clone();
                 self.settings = message["settings"].clone();
-                self.labels = message["labels"].clone();
+                self.tiers = message["tiers"].clone();
             }
             "settings" => self.settings = message["settings"].clone(),
             "notification" => self.notifications.push(message.clone()),

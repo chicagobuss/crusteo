@@ -16,17 +16,20 @@
 //!   its auth.
 //! - [`usage`]: account usage from the daemons and a usage feed, by
 //!   `usage-source`'s rules, the ones crusteo's gauges follow.
-//! - [`legacy`]: what crusteo-hub, Reef's old name, left behind.
+//! - [`search`]: Find across the fleet: `/api/search` and `/api/ask`, the
+//!   built-in index the recorder feeds, and the search backends.
+//! - [`proxy`]: `/api/proxy/<name>/`, services reached through Reef.
 
 pub mod catalog;
 pub mod config;
 pub mod fake;
-pub mod legacy;
 pub mod lists;
 pub mod proto;
+pub mod proxy;
 pub mod record;
 pub mod reef;
 pub mod relay;
+pub mod search;
 pub mod server;
 pub mod settings;
 pub mod upstream;

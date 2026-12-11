@@ -2,12 +2,10 @@
 //! churn goes through the real directory reducers, and after every step the
 //! patched lanes are compared with `LaneView::build` on the same fleet.
 
-use fleet::lanes::{
-    LabelLaneMode, Lane, LaneGrouping, LaneModel, LaneState, LaneView, band_collapse_key,
-};
+use fleet::lanes::{Lane, LaneGrouping, LaneModel, LaneState, LaneView};
+use fleet::tiers::{Style, lane_key};
 use fleet::{DirChange, Fleet, HostConfig, HostId, labels};
-use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use serde_json::{Map, Value, json};
 
 /// xorshift64*: deterministic, so a failure reproduces from its seed.
 struct Rng(u64);
@@ -27,13 +25,19 @@ impl Rng {
     fn chance(&mut self, percent: u64) -> bool {
         self.next() % 100 < percent
     }
+
+    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
+        from[self.below(from.len())]
+    }
 }
 
 const HOSTS: [&str; 3] = ["alpha", "bravo", "charlie"];
+/// Workspace labels: shown, never lanes.
 const LABELS: [&str; 5] = ["infra", "Billing", "search", "ux", "Ops"];
-/// Labels no host defines, in two spellings, so a lane's title depends on
-/// which workspace a full build meets first.
-const ADHOC: [&str; 2] = ["adhoc", "AdHoc"];
+/// Tier values, some spelled two ways and one blank, which is no tier.
+const T1: [&str; 4] = ["home", "Work", "work ", ""];
+const T2: [&str; 4] = ["search", "billing", "Billing", ""];
+const T3: [&str; 2] = ["testing", ""];
 const STATUSES: [&str; 3] = ["running", "idle", "error"];
 
 fn iso(tick: u64) -> String {
@@ -48,11 +52,7 @@ fn iso(tick: u64) -> String {
 fn workspace(rng: &mut Rng, host: usize, w: usize) -> Value {
     let mut labels: Vec<&str> = Vec::new();
     for _ in 0..rng.below(4) {
-        let label = if rng.chance(15) {
-            ADHOC[rng.below(ADHOC.len())]
-        } else {
-            LABELS[rng.below(LABELS.len())]
-        };
+        let label = rng.pick(&LABELS);
         if !labels.contains(&label) {
             labels.push(label);
         }
@@ -79,16 +79,28 @@ fn workspace(rng: &mut Rng, host: usize, w: usize) -> Value {
     })
 }
 
-/// An agent; with `labels` (reef mode's catalog ids), its own label
-/// assignment, often none (so it inherits), sometimes explicitly empty, one in
-/// a format from the future, or a deleted label's id.
-fn agent(
-    rng: &mut Rng,
-    id: &str,
-    workspace: Option<String>,
-    tick: u64,
-    labels: &[String],
-) -> Value {
+/// An agent's labels: often no tiers, else some of t1 to t3 (a deeper one
+/// sometimes without the one above it), with other labels beside them and
+/// now and then the old catalog's key, which lanes ignore.
+fn agent_labels(rng: &mut Rng) -> Map<String, Value> {
+    let mut labels = Map::new();
+    if rng.chance(30) {
+        return labels;
+    }
+    let depth = 1 + rng.below(3);
+    for (tier, values) in [&T1[..], &T2[..], &T3[..]].iter().enumerate().take(depth) {
+        labels.insert(format!("crusteo_t{}", tier + 1), json!(rng.pick(values)));
+    }
+    if rng.chance(30) {
+        labels.insert("role".into(), json!(rng.pick(&["builder", "reviewer"])));
+    }
+    if rng.chance(10) {
+        labels.insert(labels::KEY.into(), json!("v1:lbl_old"));
+    }
+    labels
+}
+
+fn agent(rng: &mut Rng, id: &str, workspace: Option<String>, tick: u64) -> Value {
     let mut agent = json!({
         "id": id,
         "title": format!("task {}", rng.below(5)),
@@ -96,6 +108,7 @@ fn agent(
         "model": "opus",
         "status": STATUSES[rng.below(STATUSES.len())],
         "updatedAt": iso(tick),
+        "labels": agent_labels(rng),
     });
     if let Some(workspace) = workspace {
         agent["workspaceId"] = json!(workspace);
@@ -103,24 +116,6 @@ fn agent(
     if rng.chance(30) {
         agent["requiresAttention"] = json!(true);
         agent["attentionReason"] = json!("finished");
-    }
-    if !labels.is_empty() {
-        let roll = rng.below(100);
-        let assignment = if roll < 35 {
-            None
-        } else if roll < 45 {
-            Some("v1:".to_string())
-        } else if roll < 50 {
-            Some("v2:anything".to_string())
-        } else {
-            let picked: Vec<&str> = (0..1 + rng.below(3))
-                .map(|_| labels[rng.below(labels.len())].as_str())
-                .collect();
-            Some(format!("v1:{}", picked.join(",")))
-        };
-        if let Some(assignment) = assignment {
-            agent["labels"] = json!({ labels::KEY: assignment });
-        }
     }
     agent
 }
@@ -130,24 +125,28 @@ struct World {
     fleet: Fleet,
     tick: u64,
     next_agent: usize,
-    /// In reef mode, the catalog's ids agents may name, a deleted one among
-    /// them; empty otherwise.
-    label_ids: Vec<String>,
 }
 
 impl World {
-    fn new(seed: u64) -> Self {
-        Self::with(seed, false)
-    }
-
-    /// With `reef`, the fleet has a catalog imported from the hosts' labels,
-    /// one label deleted, and agents carry their own assignments.
-    fn with(seed: u64, reef: bool) -> Self {
+    /// With `styled`, Reef's catalog styles some tier values, so lanes sort
+    /// by style before name.
+    fn new(seed: u64, styled: bool) -> Self {
         let mut rng = Rng(seed);
         let mut fleet = Fleet::new(HOSTS.iter().map(|name| HostConfig {
             name: name.to_string(),
             ..Default::default()
         }));
+        if styled {
+            let mut catalog = labels::Catalog::default();
+            for (order, value) in ["work", "home", "search"].into_iter().enumerate() {
+                let style = Style {
+                    color: "red".into(),
+                    order: order as u32,
+                };
+                catalog.tiers.values.insert(value.into(), style);
+            }
+            fleet.labels = Some(catalog);
+        }
         let labels: Vec<Value> = LABELS
             .iter()
             .map(|name| json!({"name": name, "color": "red"}))
@@ -160,27 +159,10 @@ impl World {
             let workspaces: Vec<Value> = (0..6).map(|w| workspace(&mut rng, h, w)).collect();
             host.directory
                 .apply_workspaces_reply(&json!({ "entries": workspaces }), true);
-        }
-        let mut label_ids = Vec::new();
-        if reef {
-            let mut catalog = labels::Catalog::default();
-            let hosts: Vec<labels::ImportHost> = (fleet.hosts.iter())
-                .map(|host| labels::ImportHost {
-                    labels: &host.directory.labels,
-                    workspaces: host.directory.workspaces.values().collect(),
-                })
-                .collect();
-            catalog.import(&hosts, |_| "violet".into());
-            label_ids = catalog.labels.iter().map(|l| l.id.to_string()).collect();
-            let ops = catalog.by_name("Ops").unwrap().id.clone();
-            catalog.delete(&ops).unwrap();
-            fleet.labels = Some(catalog);
-        }
-        for (h, host) in fleet.hosts.iter_mut().enumerate() {
             let mut agents = Vec::new();
             for _ in 0..12 {
                 let ws = (!rng.chance(10)).then(|| format!("w{h}-{}", rng.below(6)));
-                let made = agent(&mut rng, &format!("a{next_agent}"), ws, 1, &label_ids);
+                let made = agent(&mut rng, &format!("a{next_agent}"), ws, 1);
                 agents.push(json!({ "agent": made }));
                 next_agent += 1;
             }
@@ -194,7 +176,6 @@ impl World {
             fleet,
             tick: 10,
             next_agent,
-            label_ids,
         }
     }
 
@@ -211,29 +192,29 @@ impl World {
         let pick = |rng: &mut Rng| ids.get(rng.below(ids.len().max(1))).cloned();
         let roll = self.rng.below(100);
         let message = if roll < 55 && !ids.is_empty() {
-            // Status, title or attention changes in place.
+            // Status, title, attention or tiers change in place.
             let id = pick(&mut self.rng).unwrap();
             let ws = self.fleet.hosts[h].directory.agents[&id]
                 .workspace_id
                 .clone();
             let tick = self.tick;
-            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, ws, tick, &self.label_ids)}})
+            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, ws, tick)}})
         } else if roll < 62 && !ids.is_empty() {
             // A stale snapshot, which the directory ignores.
             let id = pick(&mut self.rng).unwrap();
-            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, None, 0, &self.label_ids)}})
+            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, None, 0)}})
         } else if roll < 74 {
             let id = format!("a{}", self.next_agent);
             self.next_agent += 1;
             let ws = (!self.rng.chance(15)).then(|| format!("w{h}-{}", self.rng.below(6)));
             let tick = self.tick;
-            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, ws, tick, &self.label_ids)}})
+            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, ws, tick)}})
         } else if roll < 84 && !ids.is_empty() {
             let id = pick(&mut self.rng).unwrap();
             if self.rng.chance(50) {
                 json!({"type": "agent_update", "payload": {"kind": "remove", "agentId": id}})
             } else {
-                let mut archived = agent(&mut self.rng, &id, None, self.tick, &self.label_ids);
+                let mut archived = agent(&mut self.rng, &id, None, self.tick);
                 archived["archivedAt"] = json!(iso(self.tick));
                 json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": archived}})
             }
@@ -242,7 +223,7 @@ impl World {
             let id = pick(&mut self.rng).unwrap();
             let ws = (!self.rng.chance(20)).then(|| format!("w{h}-{}", self.rng.below(6)));
             let tick = self.tick;
-            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, ws, tick, &self.label_ids)}})
+            json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent(&mut self.rng, &id, ws, tick)}})
         } else if roll < 97 {
             let w = self.rng.below(6);
             let ws = workspace(&mut self.rng, h, w);
@@ -281,66 +262,15 @@ fn unwrap(lanes: &[std::rc::Rc<Lane>]) -> Vec<Lane> {
     lanes.iter().map(|lane| (**lane).clone()).collect()
 }
 
-fn check(grouping: LaneGrouping, mode: LabelLaneMode, seed: u64, hide_background: bool) {
-    for banded in [false, true] {
-        check_in(
-            World::new(seed),
-            grouping,
-            mode,
-            seed,
-            hide_background,
-            banded,
-        );
-    }
-}
-
-/// The lane keys of two labels, search and ux, as bands; one of them
-/// collapsed.
-fn bands(world: &World) -> (BTreeSet<String>, String) {
-    let lanes = LaneView::build(&world.fleet, LaneGrouping::Label, &LaneState::default());
-    let key = |title: &str| {
-        (lanes.iter())
-            .find(|lane| lane.title == title)
-            .map_or_else(|| title.to_string(), |lane| lane.key.clone())
-    };
-    let ux = key("ux");
-    (
-        BTreeSet::from([key("search"), ux.clone()]),
-        band_collapse_key(&ux),
-    )
-}
-
-fn check_in(
-    mut world: World,
-    grouping: LaneGrouping,
-    mode: LabelLaneMode,
-    seed: u64,
-    hide_background: bool,
-    banded: bool,
-) {
-    let (bands, collapsed_band) = if banded {
-        bands(&world)
-    } else {
-        Default::default()
-    };
+fn check(mut world: World, grouping: LaneGrouping, seed: u64, hide_background: bool) {
+    let search = lane_key(&[Some("home".into()), Some("search".into())]);
+    let bill = lane_key(&[Some("work".into()), Some("billing".into())]);
     let state = LaneState {
-        label_mode: mode,
         // A user arrangement for some lanes, and one collapsed.
-        order: vec!["search".into(), "web".into()],
-        collapsed: ["infra".to_string(), collapsed_band]
-            .into_iter()
-            .filter(|key| !key.is_empty())
-            .collect(),
+        order: vec![search, "web".into()],
+        collapsed: [bill, "infra".to_string()].into_iter().collect(),
         hide_background,
-        bands,
     };
-    if banded && grouping == LaneGrouping::Label {
-        let lanes = LaneView::build(&world.fleet, grouping, &state);
-        assert!(
-            lanes.iter().any(|lane| lane.band.is_some()),
-            "{mode:?} seed {seed}: no lane under a band"
-        );
-    }
     let mut model = LaneModel::build(&world.fleet, grouping, &state);
     for step in 0..600 {
         let changes = world.step();
@@ -355,73 +285,56 @@ fn check_in(
         let expected = LaneView::build(&world.fleet, grouping, &state);
         assert!(
             unwrap(model.lanes()) == expected,
-            "{grouping:?}/{mode:?} seed {seed}: diverged at step {step} after {changes:?}"
+            "{grouping:?} seed {seed}: diverged at step {step} after {changes:?}"
         );
     }
     // Most changes patch. What rebuilds is a lane titled by whichever of its
-    // workspaces a full build meets first: undefined labels spelled two ways,
-    // and renamed workspaces in workspace lanes.
+    // workspaces a full build meets first: renamed workspaces in workspace
+    // and project lanes. Tier lanes are titled by their path, so never.
+    let most = if grouping == LaneGrouping::Label {
+        0
+    } else {
+        30
+    };
     assert!(
-        model.rebuilds() < 30,
-        "{grouping:?}/{mode:?} seed {seed}: {} rebuilds in 600 steps",
+        model.rebuilds() <= most,
+        "{grouping:?} seed {seed}: {} rebuilds in 600 steps",
         model.rebuilds()
     );
-}
-
-#[test]
-fn incremental_lanes_equal_a_full_build_in_reef_mode() {
-    // Agents carry their own labels, inherit their workspace's, or neither;
-    // a workspace follows its agents. The patch must agree with a build.
-    let world = World::with(1, true);
-    let lanes = LaneView::build(&world.fleet, LaneGrouping::Label, &LaneState::default());
-    assert!(
-        lanes.iter().any(|lane| lane.key.starts_with("lbl_")),
-        "lanes keyed by label id"
-    );
-    for seed in [1, 7, 42, 1234, 99_991] {
-        for hide in [false, true] {
-            for mode in LabelLaneMode::ALL {
-                for banded in [false, true] {
-                    check_in(
-                        World::with(seed, true),
-                        LaneGrouping::Label,
-                        mode,
-                        seed,
-                        hide,
-                        banded,
-                    );
-                }
-            }
-            // Other groupings ignore the catalog.
-            check_in(
-                World::with(seed, true),
-                LaneGrouping::Project,
-                LabelLaneMode::Labels,
-                seed,
-                hide,
-                false,
-            );
-        }
-    }
 }
 
 #[test]
 fn incremental_lanes_equal_a_full_build_under_random_churn() {
     for seed in [1, 7, 42, 1234, 99_991] {
         for hide in [false, true] {
-            for mode in LabelLaneMode::ALL {
-                check(LaneGrouping::Label, mode, seed, hide);
+            for styled in [false, true] {
+                check(World::new(seed, styled), LaneGrouping::Label, seed, hide);
             }
-            check(LaneGrouping::Project, LabelLaneMode::Labels, seed, hide);
-            check(LaneGrouping::Host, LabelLaneMode::Labels, seed, hide);
-            check(LaneGrouping::Workspace, LabelLaneMode::Labels, seed, hide);
+            check(World::new(seed, false), LaneGrouping::Project, seed, hide);
+            check(World::new(seed, false), LaneGrouping::Host, seed, hide);
+            check(World::new(seed, false), LaneGrouping::Workspace, seed, hide);
         }
     }
 }
 
 #[test]
+fn the_churn_makes_deep_partial_and_unplaced_lanes() {
+    let world = World::new(42, true);
+    let lanes = LaneView::build(&world.fleet, LaneGrouping::Label, &LaneState::default());
+    let deepest = lanes.iter().map(|lane| lane.path.len()).max();
+    assert_eq!(deepest, Some(3), "some lane has three tiers");
+    assert!(
+        lanes.iter().any(|lane| lane.path.first() == Some(&None)),
+        "a t2 without t1"
+    );
+    assert!(lanes.iter().any(|lane| lane.key == fleet::lanes::UNPLACED));
+    // Spellings that match as labels share a lane.
+    assert!(lanes.iter().all(|lane| !lane.title.contains("Work")));
+}
+
+#[test]
 fn unchanged_lanes_keep_their_identity() {
-    let mut world = World::new(5);
+    let mut world = World::new(5, false);
     let state = LaneState::default();
     let mut model = LaneModel::build(&world.fleet, LaneGrouping::Host, &state);
     let before: Vec<_> = model.lanes().to_vec();

@@ -114,6 +114,15 @@ pub enum Subscription {
     WorkspaceSetup {
         workspace_id: String,
     },
+    /// `agent.queue.sync.request` with `subscribe` (Paseo 0.19.1): one
+    /// agent's queue, from the epoch and sequence it was read at. Each
+    /// update's `prevSeq` is the sequence this subscription last had
+    /// (`createLiveRelay`, `sync/handler.ts:105-143`).
+    Queue {
+        agent_id: String,
+        epoch: String,
+        last_seq: u64,
+    },
 }
 
 /// In an `agent_attention_required` event, the connection told to show a
@@ -130,6 +139,10 @@ pub struct Subscriptions {
     /// The socket's outbound queue, for what sends its own frames
     /// (terminal streams). None outside a real connection.
     pub frames: Option<crate::connection::Frames>,
+    /// The client reads `provider_switch` timeline items
+    /// (`timeline_provider_switches`); one that does not gets none live
+    /// (Paseo's `supportsTimelineItem`, `session.ts:1686-1693` at v0.19.1).
+    pub provider_switches: bool,
 }
 
 impl Subscriptions {
@@ -155,6 +168,13 @@ impl Subscriptions {
         id
     }
 
+    /// [`open`](Self::open) under the id an older client chose itself;
+    /// one it had under that id goes.
+    pub fn open_as(&mut self, id: &str, subscription: Subscription) -> String {
+        self.by_id.insert(id.to_string(), subscription);
+        id.to_string()
+    }
+
     /// Releasing an unknown id is not an error: Paseo acks it too.
     pub fn release(&mut self, id: &str) {
         self.by_id.remove(id);
@@ -171,6 +191,12 @@ impl Subscriptions {
     /// The frames `event` produces on this socket.
     pub fn route(&mut self, event: &StoreEvent, generation: &str) -> Vec<Value> {
         let mut frames = Vec::new();
+        if let StoreEvent::Timeline { row, .. } = event
+            && row.item["type"] == "provider_switch"
+            && !self.provider_switches
+        {
+            return frames;
+        }
         for (id, subscription) in &mut self.by_id {
             let compact = self.compact_provider_snapshots;
             let connection = self.connection;
@@ -409,6 +435,27 @@ fn route_one(
             let mut payload = object(payload.clone());
             payload.insert("subscriptionId".into(), id.into());
             Some(session(kind, Value::Object(payload)))
+        }
+        (
+            Subscription::Queue {
+                agent_id,
+                epoch,
+                last_seq,
+            },
+            StoreEvent::Queue {
+                agent_id: changed,
+                change,
+            },
+        ) if changed == agent_id && change.epoch == *epoch && change.seq > *last_seq => {
+            let update = burrow_protocol::queue::Update {
+                subscription_id: id.to_string(),
+                epoch: epoch.clone(),
+                prev_seq: *last_seq,
+                seq: change.seq,
+                event: change.delta.clone(),
+            };
+            *last_seq = change.seq;
+            Some(session(burrow_protocol::queue::UPDATE, update))
         }
         (Subscription::Events { events }, StoreEvent::Providers { plain, compact })
             if events.contains("providers_snapshot_update") =>

@@ -1,9 +1,11 @@
-//! A bounded, searchable label editor. Changes are applied together so the
-//! containing card does not move while the user is still choosing.
+//! A bounded label editor. Changes are applied together so the containing
+//! card does not move while the user is still choosing.
 //!
-//! It edits a workspace's Paseo labels, or, in reef mode, the labels of the
-//! agents it is for: Reef's catalog offered, those every one of them has
-//! ticked ([`fleet::labels::workspace_default`]).
+//! For agents it edits their tiers (`crusteo_t1` to `crusteo_t3`, see
+//! [`fleet::tiers`]), which decide their lane: each tier offers the values
+//! in use at it, and a new one typed makes a new lane. For a workspace it
+//! edits the workspace's Paseo labels, which are shown but decide no lane,
+//! as its (?) says.
 
 use crate::{
     app::{Core, store::LabelChange},
@@ -12,6 +14,7 @@ use crate::{
 };
 use fleet::HostId;
 use fleet::directory::label_key;
+use fleet::tiers::Path;
 use gpui_kit::component::{
     Sizable,
     button::{Button, ButtonVariants},
@@ -25,7 +28,10 @@ use gpui_kit::gpui::{
 use gpui_kit::prelude::FluentBuilder;
 use std::collections::BTreeMap;
 
-gpui_kit::actions!(workspace_labels, [NextLabel, PreviousLabel, AddLabel]);
+gpui_kit::actions!(
+    workspace_labels,
+    [NextLabel, PreviousLabel, AddLabel, ApplyTierEdit]
+);
 
 pub fn bind_keys(cx: &mut App) {
     use gpui_kit::gpui::KeyBinding;
@@ -35,10 +41,17 @@ pub fn bind_keys(cx: &mut App) {
         // Handled here: the search field passes Enter on, and the popover
         // around the picker takes it as "close".
         KeyBinding::new("enter", AddLabel, Some("WorkspaceLabels > Input")),
+        KeyBinding::new("enter", ApplyTierEdit, Some("TierLabels > Input")),
     ]);
 }
 
 const DEFAULT_LABEL_COLOR: &str = "violet";
+
+/// The tiers the editor offers.
+const TIERS: usize = 3;
+
+/// Values offered under the tier being typed in, at most.
+const SUGGESTIONS: usize = 8;
 
 #[derive(Clone)]
 struct Choice {
@@ -46,58 +59,19 @@ struct Choice {
     color: String,
     assigned: bool,
     initial: bool,
-    /// Lanes shows it as a band; bands are listed first.
-    band: bool,
 }
 
 #[derive(Default)]
 struct Choices(BTreeMap<String, Choice>);
 
 impl Choices {
-    fn load(core: &Core, host: &HostId, workspace: &str, agents: &[String], cx: &App) -> Self {
+    /// A workspace's Paseo labels, among every label a host defines. Each
+    /// host keeps its own labels, but a name is one label across the fleet:
+    /// offer them all, as this workspace's host names and colours them where
+    /// it has them. Picking one another host made creates it here.
+    fn load(core: &Core, host: &HostId, workspace: &str, cx: &App) -> Self {
         let mut choices = Self::default();
         let store = core.store.read(cx);
-        let bands = &core.nav.read(cx).lane_bands;
-        if let Some(catalog) = &store.fleet.labels
-            && !agents.is_empty()
-        {
-            for label in &catalog.labels {
-                choices.0.entry(label_key(&label.name)).or_insert(Choice {
-                    name: label.name.clone(),
-                    color: label.color.clone(),
-                    assigned: false,
-                    initial: false,
-                    band: bands.contains(&label.id.to_string()),
-                });
-            }
-            let found = store.fleet.host(host);
-            let directory = found.map(|host| &host.directory);
-            let workspace = directory.and_then(|d| d.workspaces.get(workspace));
-            let agents = (directory.into_iter())
-                .flat_map(|d| agents.iter().filter_map(|id| d.agents.get(id)));
-            let shared = match workspace {
-                Some(workspace) => fleet::labels::workspace_default(agents, workspace, catalog),
-                None => {
-                    let mut agents = agents;
-                    (agents.next()).map_or_else(Vec::new, |agent| {
-                        fleet::labels::effective(agent, None, catalog)
-                    })
-                }
-            };
-            for id in shared {
-                if let Some(label) = catalog.get(&id)
-                    && let Some(choice) = choices.0.get_mut(&label_key(&label.name))
-                {
-                    choice.assigned = true;
-                    choice.initial = true;
-                }
-            }
-            return choices;
-        }
-        // Each host keeps its own labels, but Lanes treats a name as one
-        // label across the fleet: offer them all, as this workspace's host
-        // names and colours them where it has them. Picking one another host
-        // made creates it here.
         let hosts = store
             .fleet
             .host(host)
@@ -105,27 +79,21 @@ impl Choices {
             .chain(store.fleet.hosts.iter().filter(|other| other.id() != host));
         for other in hosts {
             for label in &other.directory.labels {
-                let key = label_key(&label.name);
-                let band = bands.contains(&key);
-                choices.0.entry(key).or_insert(Choice {
+                choices.0.entry(label_key(&label.name)).or_insert(Choice {
                     name: label.name.clone(),
                     color: label.color.clone(),
                     assigned: false,
                     initial: false,
-                    band,
                 });
             }
         }
         if let Some(workspace) = store.fleet.workspace(host, workspace) {
             for name in &workspace.labels {
-                let key = label_key(name);
-                let band = bands.contains(&key);
-                let choice = choices.0.entry(key).or_insert(Choice {
+                let choice = choices.0.entry(label_key(name)).or_insert(Choice {
                     name: name.clone(),
                     color: DEFAULT_LABEL_COLOR.into(),
                     assigned: false,
                     initial: false,
-                    band,
                 });
                 choice.assigned = true;
                 choice.initial = true;
@@ -134,18 +102,14 @@ impl Choices {
         choices
     }
 
-    /// The choices whose name has `query` in it: bands first, then the
-    /// rest, each by name.
+    /// The choices whose name has `query` in it, by name.
     fn matching(&self, query: &str) -> Vec<(String, Choice)> {
         let query = label_key(query);
-        let mut rows: Vec<(String, Choice)> = self
-            .0
+        self.0
             .iter()
             .filter(|(key, _)| key.contains(&query))
             .map(|(key, choice)| (key.clone(), choice.clone()))
-            .collect();
-        rows.sort_by_key(|(_, choice)| !choice.band);
-        rows
+            .collect()
     }
 
     fn add(&mut self, name: &str) -> bool {
@@ -161,7 +125,6 @@ impl Choices {
                 color: DEFAULT_LABEL_COLOR.into(),
                 assigned: false,
                 initial: false,
-                band: false,
             })
             .assigned = true;
         true
@@ -180,26 +143,77 @@ impl Choices {
     }
 }
 
+/// The path typed into the tier fields: each value matched as lanes match
+/// it, an empty one no tier, none trailing.
+fn typed_path(values: &[String]) -> Path {
+    let mut path: Path = values
+        .iter()
+        .map(|value| Some(label_key(value)).filter(|v| !v.is_empty()))
+        .collect();
+    while path.last() == Some(&None) {
+        path.pop();
+    }
+    path
+}
+
+/// What to offer under tier `tier` (from 0) while `typed` is in it: the
+/// values `known` has there that contain it, in lane order, `typed` itself
+/// left out.
+fn suggestions(known: &[Path], tier: usize, typed: &str) -> Vec<String> {
+    let typed = label_key(typed);
+    let mut values: Vec<String> = Vec::new();
+    for path in known {
+        if let Some(Some(value)) = path.get(tier)
+            && value.contains(&typed)
+            && *value != typed
+            && !values.contains(value)
+        {
+            values.push(value.clone());
+        }
+    }
+    values.truncate(SUGGESTIONS);
+    values
+}
+
 pub struct ApplyLabels(pub Vec<LabelChange>);
+
+/// The tiers the agents it is for move to.
+pub struct ApplyTiers(pub Path);
+
+/// What a workspace's labels are, said where they are edited.
+pub const WORKSPACE_LABELS_NOTE: &str = "These are the labels Paseo's own app shows on a \
+    workspace. In crusteo they don't decide lanes: each agent's lane does. To move agents, \
+    use “Move … to another lane” in the workspace's menu.";
 
 pub struct LabelPicker {
     core: Core,
     host: HostId,
     workspace: String,
-    /// In reef mode, the agents whose own labels it edits; none edits the
-    /// workspace's.
+    /// The agents whose tiers it edits; none edits the workspace's labels.
     agents: Vec<String>,
     input: Entity<InputState>,
+    /// One field per tier, t1 first.
+    tiers: Vec<Entity<InputState>>,
+    /// The tier field last focused, whose values are offered.
+    active: usize,
+    /// The agents' path when it opened.
+    initial: Path,
     bounds: Bounds<Pixels>,
     choices: Choices,
     highlighted: Option<usize>,
     open: bool,
     scroll: ScrollHandle,
+    /// The note on what workspace labels are here, shown from its (?).
+    explained: bool,
 }
 impl EventEmitter<ApplyLabels> for LabelPicker {}
+impl EventEmitter<ApplyTiers> for LabelPicker {}
 impl Focusable for LabelPicker {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.read(cx).focus_handle(cx)
+        match self.tiers.first().filter(|_| self.edits_tiers()) {
+            Some(first) => first.read(cx).focus_handle(cx),
+            None => self.input.read(cx).focus_handle(cx),
+        }
     }
 }
 
@@ -221,18 +235,47 @@ impl LabelPicker {
             }
         })
         .detach();
+        let mut tiers = Vec::with_capacity(TIERS);
+        for tier in 0..TIERS {
+            let field = cx.new(|cx| {
+                let placeholder = match tier {
+                    0 => "t1: home, work, …",
+                    1 => "t2: the lane",
+                    _ => "t3: a lane within it",
+                };
+                InputState::new(window, cx).placeholder(placeholder)
+            });
+            cx.subscribe(&field, move |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Focus => {
+                    this.active = tier;
+                    cx.notify();
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            })
+            .detach();
+            tiers.push(field);
+        }
         Self {
-            choices: Choices::load(&core, host, workspace, &agents, cx),
+            choices: Choices::default(),
             core,
             host: host.clone(),
             workspace: workspace.into(),
             agents,
             input,
+            tiers,
+            active: 0,
+            initial: Path::new(),
             bounds: Bounds::default(),
             highlighted: None,
             open: false,
             scroll: ScrollHandle::new(),
+            explained: false,
         }
+    }
+
+    fn edits_tiers(&self) -> bool {
+        !self.agents.is_empty()
     }
 
     pub fn is_open(&self) -> bool {
@@ -245,14 +288,73 @@ impl LabelPicker {
         }
         self.open = open;
         if open {
-            self.choices = Choices::load(&self.core, &self.host, &self.workspace, &self.agents, cx);
             self.highlighted = None;
-            self.input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.focus(window, cx);
-            });
+            if self.edits_tiers() {
+                self.load_tiers(window, cx);
+            } else {
+                self.choices = Choices::load(&self.core, &self.host, &self.workspace, cx);
+                self.input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.focus(window, cx);
+                });
+            }
         }
         cx.notify();
+    }
+
+    /// The fields as the agents have their tiers: the first agent's (a
+    /// box's agents in one lane share them).
+    fn load_tiers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fleet = &self.core.store.read(cx).fleet;
+        self.initial = (self.agents.first())
+            .and_then(|agent| fleet.agent(&self.host, agent))
+            .map(|agent| fleet::tiers::path(&agent.labels))
+            .unwrap_or_default();
+        let values: Vec<String> = (0..TIERS)
+            .map(|tier| {
+                self.initial
+                    .get(tier)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default()
+            })
+            .collect();
+        for (field, value) in self.tiers.iter().zip(values) {
+            field.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
+        // The first empty tier, to carry on from; else the deepest.
+        let at = (self.initial.iter().position(Option::is_none))
+            .unwrap_or(self.initial.len())
+            .min(TIERS - 1);
+        self.active = at;
+        self.tiers[at].update(cx, |field, cx| field.focus(window, cx));
+    }
+
+    /// The path the tier fields say.
+    fn path(&self, cx: &App) -> Path {
+        let values: Vec<String> = (self.tiers.iter())
+            .map(|field| field.read(cx).value().to_string())
+            .collect();
+        typed_path(&values)
+    }
+
+    /// Sets tier `tier` to `value` and goes on to the next one.
+    fn pick(&mut self, tier: usize, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tiers[tier].update(cx, |field, cx| {
+            field.set_value(value.to_string(), window, cx)
+        });
+        let next = (tier + 1).min(TIERS - 1);
+        self.active = next;
+        self.tiers[next].update(cx, |field, cx| field.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Takes every tier off: the agents go to Unplaced.
+    fn unplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for field in &self.tiers {
+            field.update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        self.apply_tiers(window, cx);
     }
 
     /// The popover host supplies its card bounds during prepaint; changed
@@ -303,35 +405,118 @@ impl LabelPicker {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits_tiers() {
+            return self.apply_tiers(window, cx);
+        }
         let changes = self.choices.changes();
         self.set_open(false, window, cx);
         if !changes.is_empty() {
             cx.emit(ApplyLabels(changes));
         }
     }
+
+    fn apply_tiers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = self.path(cx);
+        self.set_open(false, window, cx);
+        if path != self.initial {
+            cx.emit(ApplyTiers(path));
+        }
+    }
+
+    fn render_tiers(&mut self, cx: &mut Context<Self>) -> Vec<gpui_kit::gpui::AnyElement> {
+        let p = palette();
+        let fleet = &self.core.store.read(cx).fleet;
+        let known = fleet::tiers::known_paths(fleet);
+        let path = self.path(cx);
+        let lane = match path.is_empty() {
+            true => "unplaced".to_string(),
+            false => fleet::tiers::title(&path),
+        };
+        let typed = self.tiers[self.active].read(cx).value().to_string();
+        let offered = suggestions(&known, self.active, &typed);
+        let mut rows = vec![
+            div()
+                .flex_shrink_0()
+                .text_size(size::sm())
+                .text_color(p.muted)
+                .child(match self.agents.len() {
+                    1 => "This agent's lane",
+                    _ => "These agents' lane",
+                })
+                .into_any_element(),
+            div()
+                .flex_shrink_0()
+                .truncate()
+                .text_color(p.foreground)
+                .child(lane)
+                .into_any_element(),
+        ];
+        for (tier, field) in self.tiers.iter().enumerate() {
+            rows.push(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_shrink_0()
+                            .text_size(size::sm())
+                            .text_color(p.extra_muted)
+                            .child(format!("t{}", tier + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(Input::new(field).small()),
+                    )
+                    .into_any_element(),
+            );
+            if tier != self.active || offered.is_empty() {
+                continue;
+            }
+            rows.push(
+                div()
+                    .flex_shrink_0()
+                    .pl(px(24.))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(offered.iter().map(|value| {
+                        let value = value.clone();
+                        div()
+                            .id(SharedString::from(format!("tier-{tier}-{value}")))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(p.surface1)
+                            .hover(|d| d.bg(p.surface2))
+                            .cursor_pointer()
+                            .text_size(size::sm())
+                            .child(value.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pick(tier, &value, window, cx)
+                            }))
+                    }))
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
 }
 
 impl Render for LabelPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let query = self.input.read(cx).value().to_string();
-        let rows = self.choices.matching(&query);
-        let new_name = query.trim().to_string();
-        let can_create =
-            !new_name.is_empty() && !self.choices.0.contains_key(&label_key(&new_name));
-        let reef_mode = self.core.store.read(cx).fleet.labels.is_some() && !self.agents.is_empty();
-        let title = match (reef_mode, self.agents.len()) {
-            (false, _) => "Workspace labels",
-            (true, 1) => "This agent's labels",
-            (true, _) => "These agents' labels",
-        };
         let bounds = self.bounds;
         let width = (bounds.size.width - px(4.)).max(px(1.)).min(px(320.));
         let height = (bounds.size.height - px(4.))
             .max(px(1.))
             .min(px(360.))
             .min(window.viewport_size().height - px(24.));
-        div()
+        let frame = div()
             .id("label-editor")
             .w(width)
             .max_h(height)
@@ -341,18 +526,105 @@ impl Render for LabelPicker {
             .restrict_scroll_to_axis()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(6.));
+        let buttons = |unplace: bool, cx: &mut Context<Self>| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .gap(px(6.))
+                .when(unplace, |d| {
+                    d.child(
+                        Button::new("unplace")
+                            .label("Unplace")
+                            .ghost()
+                            .small()
+                            .tooltip("Take every tier off: unplaced")
+                            .on_click(cx.listener(|this, _, window, cx| this.unplace(window, cx))),
+                    )
+                    .child(div().flex_1())
+                })
+                .child(
+                    Button::new("cancel-labels")
+                        .label("Cancel")
+                        .ghost()
+                        .small()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.set_open(false, window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("apply-labels")
+                        .label("Apply")
+                        .primary()
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
+                )
+        };
+        if self.edits_tiers() {
+            let rows = self.render_tiers(cx);
+            let unplace = !self.initial.is_empty();
+            return frame
+                .key_context("TierLabels")
+                .on_action(
+                    cx.listener(|this, _: &ApplyTierEdit, window, cx| this.apply_tiers(window, cx)),
+                )
+                .children(rows)
+                .child(buttons(unplace, cx));
+        }
+        let query = self.input.read(cx).value().to_string();
+        let rows = self.choices.matching(&query);
+        let new_name = query.trim().to_string();
+        let can_create =
+            !new_name.is_empty() && !self.choices.0.contains_key(&label_key(&new_name));
+        frame
             .key_context("WorkspaceLabels")
             .on_action(cx.listener(|this, _: &NextLabel, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &PreviousLabel, _, cx| this.step(false, cx)))
             .on_action(cx.listener(|this, _: &AddLabel, window, cx| this.add_query(window, cx)))
+            // What these are, on a click or tap of its (?), so a touch
+            // screen without hover shows it too.
             .child(
                 div()
                     .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
                     .text_size(size::sm())
                     .text_color(p.muted)
-                    .child(title),
+                    .child("Workspace labels")
+                    .child(
+                        div()
+                            .id("workspace-labels-help")
+                            .flex()
+                            .items_center()
+                            .rounded(px(3.))
+                            .cursor_pointer()
+                            .hover(|help| help.bg(p.surface3))
+                            .child(ui::icon(
+                                "circle-question-mark",
+                                12.,
+                                if self.explained {
+                                    p.foreground
+                                } else {
+                                    p.muted
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.explained = !this.explained;
+                                cx.notify();
+                            })),
+                    ),
             )
+            .when(self.explained, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(size::sm())
+                        .text_color(p.foreground)
+                        .child(WORKSPACE_LABELS_NOTE),
+                )
+            })
             .child(div().flex_shrink_0().child(Input::new(&self.input).small()))
             .when(can_create, |d| {
                 d.child(
@@ -383,9 +655,6 @@ impl Render for LabelPicker {
                     .children(rows.iter().enumerate().map(|(index, (key, choice))| {
                         let (key, choice) = (key.clone(), choice.clone());
                         let assigned = choice.assigned;
-                        // A line under the last band, above the other labels.
-                        let last_band =
-                            choice.band && rows.get(index + 1).is_some_and(|(_, next)| !next.band);
                         div()
                             .id(SharedString::from(format!("label-{key}")))
                             .min_h(px(30.))
@@ -400,9 +669,7 @@ impl Render for LabelPicker {
                             .gap(px(8.))
                             .when(self.highlighted == Some(index), |d| d.bg(p.surface2))
                             .hover(|d| d.bg(p.surface2))
-                            .when(last_band, |d| d.border_b_1().border_color(p.border))
                             .child(div().flex_1().min_w(px(0.)).child(choice.name))
-                            .when(choice.band, |d| d.child(ui::icon("layers", 12., p.muted)))
                             .child(
                                 div()
                                     .w(px(14.))
@@ -417,29 +684,7 @@ impl Render for LabelPicker {
                             }))
                     })),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_end()
-                    .gap(px(6.))
-                    .child(
-                        Button::new("cancel-labels")
-                            .label("Cancel")
-                            .ghost()
-                            .small()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.set_open(false, window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("apply-labels")
-                            .label("Apply")
-                            .primary()
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
-                    ),
-            )
+            .child(buttons(false, cx))
     }
 }
 
@@ -448,36 +693,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bands_list_first_and_search_keeps_them_first() {
-        let mut choices = Choices::default();
-        for (name, band) in [
-            ("agents", false),
-            ("fleet", true),
-            ("costs", false),
-            ("personal", true),
-        ] {
-            choices.0.insert(
-                name.into(),
-                Choice {
-                    name: name.into(),
-                    color: "red".into(),
-                    assigned: false,
-                    initial: false,
-                    band,
-                },
-            );
-        }
-        let names = |rows: Vec<(String, Choice)>| -> Vec<String> {
-            rows.into_iter().map(|(key, _)| key).collect()
+    fn typed_tiers_match_as_lanes_do_and_drop_trailing_blanks() {
+        let typed =
+            |values: &[&str]| typed_path(&values.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            typed(&[" Home ", "Query  Plans", ""]),
+            vec![Some("home".to_string()), Some("query plans".to_string())]
+        );
+        assert_eq!(
+            typed(&["", "search", " "]),
+            vec![None, Some("search".to_string())]
+        );
+        assert_eq!(typed(&["", "", ""]), Path::new());
+    }
+
+    #[test]
+    fn each_tier_offers_the_values_in_use_there_in_lane_order() {
+        let p = |parts: &[&str]| -> Path {
+            parts
+                .iter()
+                .map(|s| (!s.is_empty()).then(|| s.to_string()))
+                .collect()
         };
-        assert_eq!(
-            names(choices.matching("")),
-            ["fleet", "personal", "agents", "costs"]
-        );
-        assert_eq!(
-            names(choices.matching("s")),
-            ["personal", "agents", "costs"]
-        );
+        let known = vec![
+            p(&["home", "search"]),
+            p(&["home", "search", "testing"]),
+            p(&["home", "fun"]),
+            p(&["work", "billing"]),
+        ];
+        assert_eq!(suggestions(&known, 0, ""), ["home", "work"]);
+        assert_eq!(suggestions(&known, 1, ""), ["search", "fun", "billing"]);
+        assert_eq!(suggestions(&known, 1, "IN"), ["billing"]);
+        // What is typed already is not offered again.
+        assert!(suggestions(&known, 0, "home").is_empty());
+        assert_eq!(suggestions(&known, 2, ""), ["testing"]);
     }
 
     #[test]
@@ -490,7 +739,6 @@ mod tests {
                 color: "teal".into(),
                 assigned: true,
                 initial: true,
-                band: false,
             },
         );
         assert_eq!(choices.matching(" TOOL ").len(), 1);

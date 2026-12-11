@@ -13,7 +13,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::gpui::{
     AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use gpui_kit::prelude::FluentBuilder;
 use serde_json::Value;
@@ -35,6 +35,9 @@ pub struct QuestionForm {
     others: Vec<Option<Entity<InputState>>>,
     /// The answer was sent; the card stays until the daemon resolves it.
     sent: bool,
+    /// While an answer is out: the views holding this card do not always
+    /// redraw it, and a refusal must reach it to let the card be used again.
+    awaiting: Option<Subscription>,
 }
 
 impl QuestionForm {
@@ -89,6 +92,7 @@ impl QuestionForm {
             others,
             request,
             sent: false,
+            awaiting: None,
         }
     }
 
@@ -127,6 +131,7 @@ impl QuestionForm {
 
     fn respond(&mut self, response: Value, cx: &mut Context<Self>) {
         self.sent = true;
+        self.awaiting = Some(cx.observe(&self.core.store, |_, _, cx| cx.notify()));
         let (host, agent, permission) = (
             self.host.clone(),
             self.agent.clone(),
@@ -142,6 +147,16 @@ impl QuestionForm {
 impl Render for QuestionForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        // An answer the daemon refused (a question it no longer has, say,
+        // after it restarted) is said so, and the card can be used again,
+        // instead of fading and quietly coming back.
+        let refused = (self.core.store.read(cx))
+            .answer_refused(&self.host, &self.permission)
+            .map(str::to_string);
+        if refused.is_some() {
+            self.sent = false;
+            self.awaiting = None;
+        }
         let texts = self.other_texts(cx);
         let ready = !self.sent
             && (self.questions.iter().enumerate())
@@ -169,7 +184,18 @@ impl Render for QuestionForm {
                     } else {
                         "Questions"
                     }),
-            );
+            )
+            .when_some(refused, |card, reason| {
+                card.child(
+                    div()
+                        .text_size(size::sm())
+                        .text_color(p.status_danger)
+                        .child(format!(
+                            "The agent did not get your answer: {reason}. \
+                             Answer again, or Dismiss the question."
+                        )),
+                )
+            });
         for (index, question) in self.questions.iter().enumerate() {
             let mut block = div()
                 .flex()

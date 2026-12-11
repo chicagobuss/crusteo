@@ -306,6 +306,14 @@ impl ToolbarItem for AttentionCounts {
     fn render(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let p = palette();
         let counts = self.counts(cx);
+        // In reef mode lanes take their colours from Reef's label catalog;
+        // until it comes they draw the ones their names pick. Say so, still
+        // rather than spinning (`src/ui.rs`), while Reef is being reached.
+        let loading_colors = {
+            let store = self.core.store.read(cx);
+            store.fleet.labels.is_none()
+                && (store.reef.as_ref()).is_some_and(|reef| reef.error.is_none())
+        };
         let nav = self.core.nav.read(cx);
         let (singled, listed) = (
             nav.state_highlight,
@@ -319,6 +327,27 @@ impl ToolbarItem for AttentionCounts {
                 .flex()
                 .items_center()
                 .gap(px(4.))
+                .when(loading_colors, |row| {
+                    row.child(
+                        div()
+                            .id("loading-colors")
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .text_size(sz::sm())
+                            .text_color(p.muted)
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    "Lane colors come from Reef; until they arrive, \
+                                     lanes show the colors their names pick.",
+                                )
+                                .build(window, cx)
+                            })
+                            .child(ui::icon("loader-circle", 12., p.muted))
+                            .child("Loading…"),
+                    )
+                })
                 .children(
                     counts
                         .iter()

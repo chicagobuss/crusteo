@@ -207,6 +207,12 @@ fn window_menu(
 ) -> gpui_kit::component::menu::PopupMenu {
     let retained = row.retained;
     let binding = row.binding.as_ref().map(|window| window.key.as_str());
+    // The title bar shows only the provider's mark: say whose meter it is.
+    let title = match &row.account {
+        Some(account) => format!("{} · {account}", provider_name(&row.pool.provider)),
+        None => provider_name(&row.pool.provider).to_string(),
+    };
+    menu = menu.item(table_item(move || menu_title(&title)));
     menu = menu.item(table_item(column_heads));
     for (ix, group) in row.groups.iter().enumerate() {
         if !group.name.is_empty() {
@@ -249,6 +255,15 @@ fn table_item(render: impl Fn() -> AnyElement + 'static) -> PopupMenuItem {
 /// A cell of `width` with its text to the right.
 fn right_cell(width: f32, text: impl Into<SharedString>) -> gpui_kit::gpui::Div {
     div().w(px(width)).flex().justify_end().child(text.into())
+}
+
+fn menu_title(title: &str) -> AnyElement {
+    div()
+        .text_size(sz::sm())
+        .text_color(palette().foreground)
+        .font_weight(gpui_kit::gpui::FontWeight::SEMIBOLD)
+        .child(title.to_string())
+        .into_any_element()
 }
 
 fn column_heads() -> AnyElement {
@@ -393,6 +408,17 @@ fn use_chip(
                 .separator()
                 .item(launch)
         })
+}
+
+/// Whose subscription a meter is, as its dropdown names it.
+fn provider_name(provider: &str) -> &str {
+    match provider {
+        "claude" => "Claude",
+        "codex" => "OpenAI Codex",
+        "gemini" => "Gemini",
+        "cursor" => "Cursor",
+        other => other,
+    }
 }
 
 fn provider_icon(provider: &str) -> &'static str {

@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 use crate::agent_requests::ClientShape;
 use crate::daemon::Daemon;
 use crate::handlers;
+use crate::server::HeaderAuth;
 use crate::subscriptions::Subscriptions;
 
 type Socket = WebSocketStream<TcpStream>;
@@ -150,6 +151,7 @@ pub async fn run(
     socket: Socket,
     peer: SocketAddr,
     shutdown: watch::Receiver<bool>,
+    header: HeaderAuth,
 ) {
     let (sink, mut stream) = socket.split();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -162,12 +164,33 @@ pub async fn run(
     };
 
     let timing = daemon.config.timing;
-    let end = match await_hello(&mut stream, &mut out, timing.hello_timeout).await {
+    // A wrong bearer token is closed before any hello (Paseo's
+    // `attachAuthenticatedSocket`); a right one stands for the hello's
+    // password.
+    let admission = match header {
+        HeaderAuth::Refused => Err(End::Close(close::INCORRECT_PASSWORD)),
+        HeaderAuth::Admitted => Ok(Admission::Admitted),
+        HeaderAuth::None => Ok(Admission::Ask {
+            password: daemon.config.password.as_ref(),
+            local: &daemon.local_credential,
+        }),
+    };
+    let hello = match admission {
+        Ok(admission) => await_hello(&mut stream, &mut out, timing.hello_timeout, admission).await,
+        Err(end) => {
+            warn!(%peer, "refused a connection with a wrong password in its headers");
+            Err(end)
+        }
+    };
+    let end = match hello {
         Ok(hello) => {
             info!(%peer, client_id = hello.client_id(), "client connected");
             let shape = ClientShape {
                 compact_provider_snapshots: hello.has(capability::COMPACT_PROVIDER_SNAPSHOTS),
                 chunked_terminal_replay: hello.has(capability::TERMINAL_CHUNKED_REPLAY),
+                owned_subscriptions: hello.has(capability::OWNED_SUBSCRIPTIONS),
+                active_turn_behaviors: hello.has(capability::AGENT_ACTIVE_TURN_BEHAVIORS),
+                provider_switches: hello.has(capability::TIMELINE_PROVIDER_SWITCHES),
             };
             session(&daemon, &mut stream, &mut out, shape, shutdown).await
         }
@@ -192,11 +215,24 @@ pub async fn run(
     }
 }
 
+/// How a hello is admitted.
+enum Admission<'a> {
+    /// The upgrade carried the password.
+    Admitted,
+    /// By its `auth`: the daemon's password, when it has one, or its local
+    /// credential ([`crate::auth::admit`]).
+    Ask {
+        password: Option<&'a crate::auth::Password>,
+        local: &'a str,
+    },
+}
+
 /// Waits for the first frame, which must be a valid hello, and admits it.
 async fn await_hello(
     stream: &mut SplitStream<Socket>,
     out: &mut Outbox,
     hello_timeout: std::time::Duration,
+    admission: Admission<'_>,
 ) -> Result<Hello, End> {
     let deadline = Instant::now() + hello_timeout;
     let hello = loop {
@@ -217,6 +253,10 @@ async fn await_hello(
             Some(Ok(_)) => continue, // control frames
         }
     };
+    // An `auth` of another shape fails Paseo's hello schema.
+    if !crate::auth::auth_well_formed(hello.auth.as_ref()) {
+        return Err(End::Close(close::INVALID_HELLO));
+    }
     // Paseo's order: protocol version, then auth, then the clientId.
     if hello.protocol_version < 1 {
         if hello.wants_rejection_frame() {
@@ -224,7 +264,18 @@ async fn await_hello(
         }
         return Err(End::Close(close::INCOMPATIBLE_PROTOCOL));
     }
-    // Auth: phase 0 has none and binds to loopback by default (see docs/design.md).
+    if let Admission::Ask { password, local } = admission
+        && let Err(reason) = crate::auth::admit(password, local, hello.auth.as_ref())
+    {
+        // `rejectHello`: the frame to a client that reads it, then the close.
+        if hello.wants_rejection_frame() {
+            out.send(&hello_rejected(reason));
+        }
+        return Err(End::Close(match reason {
+            RejectReason::PasswordRequired => close::PASSWORD_REQUIRED,
+            _ => close::INCORRECT_PASSWORD,
+        }));
+    }
     if hello.client_id().is_empty() {
         return Err(End::Close(close::INVALID_HELLO));
     }
@@ -243,6 +294,7 @@ impl Drop for Gone<'_> {
         self.0.clients.gone(self.1);
         self.0.router.gone(self.1);
         self.0.terminals.gone(self.1);
+        self.0.diffs.gone(self.1);
     }
 }
 
@@ -259,6 +311,7 @@ async fn session(
     let mut changes = daemon.changes();
     let generation = daemon.read(|store| store.generation.clone());
     let mut subs = Subscriptions::for_client(shape.compact_provider_snapshots);
+    subs.provider_switches = shape.provider_switches;
     subs.frames = Some(Frames {
         tx: out.tx.clone(),
         queued: out.queued.clone(),

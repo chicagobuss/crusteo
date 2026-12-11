@@ -2,7 +2,7 @@
 //! small UI preferences. Everything lives under the data dir as JSON.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fleet::HostConfig;
 use serde::{Deserialize, Serialize};
@@ -38,63 +38,133 @@ fn read<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
 }
 
 pub fn write<T: Serialize>(name: &str, value: &T) {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = data_dir();
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
-    if let Ok(bytes) = serde_json::to_vec_pretty(value) {
-        let tmp = dir.join(format!("{name}.tmp"));
-        if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(tmp, dir.join(name));
-        }
+    let Ok(bytes) = serde_json::to_vec_pretty(value) else {
+        return;
+    };
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-}
-
-/// The Reef this desktop takes its hosts from (`reef.json` in the data dir),
-/// if any; see [`crate::app::reef`].
-pub fn reef_link() -> Option<crate::app::reef::ReefLink> {
-    read::<crate::app::reef::ReefLink>("reef.json").filter(|link| !link.url.trim().is_empty())
-}
-
-/// Where hosts are kept: `hosts.json`, or in reef mode the last list Reef
-/// gave, so a start without Reef still has hosts.
-fn hosts_file() -> &'static str {
-    if reef_link().is_some() {
-        "reef-hosts.json"
-    } else {
-        "hosts.json"
+    let written = opts
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()));
+    if written.is_ok() {
+        let _ = fs::rename(&tmp, dir.join(name));
     }
+    let _ = fs::remove_file(&tmp);
 }
 
-/// Saved hosts. First launch seeds them from the bundled `hosts.json`;
-/// after that the file in the data dir is the source of truth.
-/// `CRUSTEO_HOSTS` points at an alternative file (handy for testing). In
-/// reef mode they are the last list Reef gave, none before the first.
+/// The Reef this desktop takes everything from (`reef.json` in the data
+/// dir), if there is one: reef mode; see [`crate::app::reef`]. No file is
+/// standalone mode. A file that does not read, names no Reef, or still has
+/// a setting this version dropped is an error to show: the desktop stays in
+/// reef mode with no hosts, rather than quietly running standalone.
+pub fn reef_link() -> Result<Option<crate::app::reef::ReefLink>, String> {
+    let bytes = match fs::read(data_dir().join("reef.json")) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("reef.json could not be read: {err}")),
+    };
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let link: crate::app::reef::ReefLink =
+        serde_json::from_slice(json).map_err(|err| format!("reef.json does not read: {err}"))?;
+    if link.url.trim().is_empty() {
+        return Err("reef.json names no Reef: give its url".into());
+    }
+    Ok(Some(link))
+}
+
+/// Whether this desktop is in reef mode: `reef.json` is there, readable or
+/// not.
+fn reef_mode() -> bool {
+    data_dir().join("reef.json").exists()
+}
+
+/// Saved hosts, in standalone mode. First launch seeds them from the
+/// bundled `hosts.json`; after that the file in the data dir is the source
+/// of truth. `CRUSTEO_HOSTS` points at an alternative file (handy for
+/// testing). In reef mode there are none until Reef gives its list.
 pub fn load_hosts() -> Vec<HostConfig> {
+    if reef_mode() {
+        return Vec::new();
+    }
     if let Some(path) = std::env::var_os("CRUSTEO_HOSTS")
         && let Ok(bytes) = fs::read(&path)
         && let Ok(hosts) = serde_json::from_slice::<Vec<HostConfig>>(&bytes)
     {
         return hosts;
     }
-    if reef_link().is_some() {
-        return read::<Vec<HostConfig>>(hosts_file()).unwrap_or_default();
-    }
-    if let Some(mut hosts) = read::<Vec<HostConfig>>("hosts.json") {
-        // Saved before hosts had ids: each takes its name as its id, once.
-        if fleet::assign_ids(&mut hosts) {
-            write("hosts.json", &hosts);
+    let seed = match saved_hosts(&data_dir()) {
+        Ok(Some(mut hosts)) => {
+            // Saved before hosts had ids: each takes its name as its id, once.
+            if fleet::assign_ids(&mut hosts) {
+                write("hosts.json", &hosts);
+            }
+            return hosts;
         }
-        return hosts;
-    }
+        Ok(None) => true,
+        Err(problem) => {
+            eprintln!("crusteo: {problem}");
+            false
+        }
+    };
     let mut hosts: Vec<HostConfig> = serde_json::from_str(DEFAULT_HOSTS).unwrap_or_default();
     fleet::assign_ids(&mut hosts);
-    write("hosts.json", &hosts);
+    if seed {
+        write("hosts.json", &hosts);
+    }
     hosts
 }
 
+/// The hosts saved in `dir`; none when there is no file. A file that does
+/// not read (a typo from an edit by hand, a file cut short) is moved aside
+/// and counts as none: the hosts saved next would otherwise replace it, and
+/// every host and password in it with it. An error when it could not be
+/// moved, and is still there.
+fn saved_hosts(dir: &Path) -> Result<Option<Vec<HostConfig>>, String> {
+    let path = dir.join("hosts.json");
+    let problem = match fs::read(&path) {
+        Ok(bytes) => {
+            let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            match serde_json::from_slice(json) {
+                Ok(hosts) => return Ok(Some(hosts)),
+                Err(err) => err.to_string(),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => err.to_string(),
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis());
+    let aside = dir.join(format!("hosts.json.unreadable-{stamp}"));
+    let unreadable = format!("{} does not read ({problem})", path.display());
+    fs::rename(&path, &aside)
+        .map_err(|err| format!("{unreadable}, and could not be kept aside: {err}"))?;
+    eprintln!(
+        "crusteo: {unreadable}; kept as {}, starting from the default hosts",
+        aside.display()
+    );
+    Ok(None)
+}
+
+/// Saves the hosts, in standalone mode; in reef mode they are Reef's.
 pub fn save_hosts(hosts: &[HostConfig]) {
-    write(hosts_file(), &hosts.to_vec());
+    if !reef_mode() {
+        write("hosts.json", &hosts.to_vec());
+    }
 }
 
 pub fn client_id() -> String {
@@ -134,14 +204,10 @@ pub struct UiState {
     pub hidden_agents: std::collections::BTreeMap<String, Vec<String>>,
     /// Lanes grouping: `label`, `project`, `host`, or `workspace`.
     pub lane_grouping: String,
-    /// Label-derived lanes: labels, combinations, or both. Empty defaults to labels.
-    pub lane_label_mode: String,
     /// Column keys in the user's order.
     pub lane_order: Vec<String>,
     /// Column keys the user collapsed to a strip.
     pub lane_collapsed: Vec<String>,
-    /// Lane keys of labels shown as bands.
-    pub lane_bands: Vec<String>,
     /// Lanes column width the user picked; `None` means the default.
     pub lane_width: Option<f32>,
     /// Lanes columns shrink, down to a floor, so all of them fit in view.
@@ -197,6 +263,9 @@ pub struct UiState {
     pub column_widths: std::collections::BTreeMap<String, f32>,
     /// Layouts other than Lanes whose columns shrink to fit in view.
     pub column_fit: Vec<String>,
+    /// Pixels between columns in Lanes, Board and Fleet; None is the
+    /// default.
+    pub column_gap: Option<f32>,
     /// How the last new workspace in each project was made, by
     /// `host:project`, so the next one starts the same way.
     pub workspace_choices: std::collections::BTreeMap<String, fleet::creation::Remembered>,
@@ -275,6 +344,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hosts_that_do_not_read_are_kept_aside_for_the_next_save_not_to_replace() {
+        let dir = std::env::temp_dir().join(format!(
+            "crusteo-config-{}",
+            paseo_client::generate_client_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(saved_hosts(&dir), Ok(None), "no file yet");
+
+        let path = dir.join("hosts.json");
+        let good = r#"[{"name": "example-host", "endpoint": "127.0.0.1:6767"}]"#;
+        fs::write(&path, good).unwrap();
+        let hosts = saved_hosts(&dir).unwrap().unwrap();
+        assert_eq!(hosts[0].name, "example-host");
+
+        // A comma left out by hand.
+        let typo = r#"[{"name": "example-host" "endpoint": "127.0.0.1:6767"}]"#;
+        fs::write(&path, typo).unwrap();
+        assert_eq!(saved_hosts(&dir), Ok(None));
+        assert!(!path.exists(), "nothing for the next save to write over");
+        let kept: Vec<PathBuf> = (fs::read_dir(&dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), typo);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn window_border_is_off_by_default_and_survives_restart() {
         use crate::app::nav::parse_hex;
         let old: UiState = serde_json::from_str("{}").unwrap();
@@ -294,26 +391,12 @@ mod tests {
     }
 
     #[test]
-    fn label_lane_mode_defaults_to_labels_and_each_choice_survives_restart() {
-        use fleet::lanes::LabelLaneMode;
-        let old: UiState = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            LabelLaneMode::parse(&old.lane_label_mode),
-            LabelLaneMode::Labels
-        );
-        assert_eq!(
-            LabelLaneMode::parse("unknown future choice"),
-            LabelLaneMode::Labels
-        );
-        for mode in LabelLaneMode::ALL {
-            let state = UiState {
-                lane_label_mode: mode.as_str().into(),
-                ..old.clone()
-            };
-            let restored: UiState =
-                serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
-            assert_eq!(LabelLaneMode::parse(&restored.lane_label_mode), mode);
-        }
+    fn state_saved_with_label_modes_and_bands_still_loads() {
+        let old: UiState = serde_json::from_str(
+            r#"{"lane_label_mode":"both","lane_bands":["lbl_1"],"lane_order":["a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.lane_order, ["a"]);
     }
 
     #[test]

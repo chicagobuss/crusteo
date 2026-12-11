@@ -124,6 +124,42 @@ pub async fn recheck(daemon: &Arc<Daemon>, only: Option<&[String]>, probe: bool)
     recheck_announcing(daemon, only, probe, false).await;
 }
 
+/// How soon an unavailable provider may be probed again on demand.
+pub const RECHECK_UNAVAILABLE_AFTER: Duration = Duration::from_secs(30);
+/// How long an on-demand probe is waited for: an ACP probe's own limit.
+const RECHECK_WAIT: Duration = Duration::from_secs(35);
+
+/// A provider that is unavailable (its CLI signed out when it was probed,
+/// say, and signed in since) is probed again when something needs it:
+/// creating an agent, or inspecting the provider. At most every
+/// [`RECHECK_UNAVAILABLE_AFTER`] per provider, and waited for, so the answer
+/// is about the CLI as it is now, not as it was at the last hourly probe.
+pub async fn recheck_if_unavailable(daemon: &Arc<Daemon>, id: &str) {
+    let unavailable =
+        |daemon: &Daemon| (daemon.agents.provider(id)).is_some_and(|p| p.unavailable().is_some());
+    if !unavailable(daemon) {
+        return;
+    }
+    {
+        let mut rechecked = (daemon.agents.rechecked.lock()).unwrap_or_else(|p| p.into_inner());
+        let now = std::time::Instant::now();
+        if (rechecked.get(id)).is_some_and(|at| now.duration_since(*at) < RECHECK_UNAVAILABLE_AFTER)
+        {
+            return;
+        }
+        rechecked.insert(id.to_string(), now);
+    }
+    info!(provider = id, "unavailable; probing it again");
+    recheck(daemon, Some(&[id.to_string()]), true).await;
+    // A provider found again probes in the background.
+    let _ = tokio::time::timeout(RECHECK_WAIT, async {
+        while daemon.agents.provider(id).is_some_and(|p| p.loading()) {
+            tokio::time::sleep(LOADING_POLL).await;
+        }
+    })
+    .await;
+}
+
 /// `refresh_providers_snapshot_request`: probes the providers named, or
 /// all, and pushes the snapshot once they are done, changed or not.
 pub async fn refresh(daemon: &Arc<Daemon>, only: Option<&[String]>) {

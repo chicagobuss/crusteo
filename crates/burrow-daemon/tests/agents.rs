@@ -255,7 +255,8 @@ async fn a_message_from_another_agent_says_who_sent_it() {
                "text": "Check the <ledger>"})
     );
     // The conversation model shows who it came from, not a prompt of the
-    // user's; the agent was handed the envelope, escaped as Paseo escapes it.
+    // user's; the agent was handed the text and Paseo 0.19's marker, its
+    // attributes escaped as Paseo escapes them.
     let mut history = Timeline::default();
     history.apply_page(&page);
     assert_eq!(
@@ -263,9 +264,9 @@ async fn a_message_from_another_agent_says_who_sent_it() {
         [
             "tool:agent_message:completed".to_string(),
             format!(
-                "assistant:echo: <paseo-system version=\"1\" kind=\"agent-message\" \
-                 source-agent-id=\"{sender}\" message-id=\"m-from\" \
-                 source-agent-title=\"Plan &amp; ship\">\nCheck the &lt;ledger&gt;\n</paseo-system>"
+                "assistant:echo: Check the <ledger>\n\n<paseo-message kind=\"agent-message\" \
+                 message-id=\"m-from\" source-agent-id=\"{sender}\" \
+                 source-agent-title=\"Plan &amp; ship\" length=\"18\"/>"
             )
         ]
     );
@@ -565,8 +566,8 @@ async fn waiting_for_an_agent_answers_as_paseo_does() {
     assert_eq!(unknown["status"], "error", "{unknown}");
     assert!(unknown["final"].is_null());
 
-    // Paseo 0.13's `sessionMode`: the mode changes before the prompt, and
-    // one the agent cannot take refuses the send.
+    // Paseo's `sessionMode`: the agent is in the mode when the prompt's
+    // turn begins, and one the agent cannot take refuses the send.
     h.request(
         json!({"type": "agent_permission_response", "agentId": agent,
         "requestId": asked["final"]["pendingPermissions"][0]["id"],
@@ -1649,7 +1650,8 @@ async fn an_agents_cli_knows_who_it_is_and_where_its_daemon_is() {
     let cwd = h.cwd.to_string_lossy().to_string();
     let reply = h
         .request(json!({"type": "create_agent_request", "labels": {},
-            "config": {"provider": "recording", "cwd": cwd, "env": {"TASK": "x", "PASEO_AGENT_ID": "spoofed"}}}))
+            "env": {"TASK": "x", "PASEO_AGENT_ID": "spoofed"},
+            "config": {"provider": "recording", "cwd": cwd}}))
         .await;
     let agent = reply["agent"]["id"].as_str().expect("created").to_string();
     let spec = specs
@@ -1681,6 +1683,13 @@ async fn an_agents_cli_knows_who_it_is_and_where_its_daemon_is() {
         .read(|store| store.provider_config(&agent).cloned())
         .unwrap();
     assert_eq!(stored["env"]["TASK"], "x");
+
+    // Where `burrow run --env` before 0.3.0 put it.
+    h.request(json!({"type": "create_agent_request", "labels": {},
+        "config": {"provider": "recording", "cwd": cwd, "env": {"TASK": "old"}}}))
+        .await;
+    let spec = specs.lock().unwrap().last().cloned().unwrap();
+    assert!(spec.env.iter().any(|(k, v)| k == "TASK" && v == "old"));
     h.stop().await;
 }
 
@@ -1760,6 +1769,80 @@ async fn the_daemon_says_what_it_is_and_what_its_providers_offer() {
     h.stop().await;
 }
 
+/// Paseo's app and CLI ask a host without `providerOptionControls` for its
+/// feature toggles before a create that carries saved provider options, and
+/// fail the create if the request fails. Burrow lists none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_provider_options_list_as_no_features() {
+    let h = harness().await;
+    let features = h
+        .request(json!({"type": "list_provider_features_request",
+                        "draftConfig": {"provider": "echo", "cwd": "/tmp",
+                                        "providerOptions": {"fast": true}}}))
+        .await;
+    assert_eq!(features["provider"], "echo", "{features}");
+    assert_eq!(features["features"], json!([]), "{features}");
+    assert!(features["error"].is_null(), "{features}");
+    assert!(features["fetchedAt"].is_string(), "{features}");
+    h.stop().await;
+}
+
+/// A key shaped like a whole agent id names only that agent, as in Paseo:
+/// when none has it, it is not found, even when it is another agent's name.
+/// A shorter prefix and an exact name still resolve, and so does a padded id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_uuid_miss_is_not_a_prefix_or_a_title() {
+    let h = harness().await;
+    let named = h.create().await;
+    let missing = "0badc0de-0000-4000-8000-000000000000";
+    let renamed = h
+        .request(json!({"type": "update_agent_request", "agentId": named, "name": missing}))
+        .await;
+    assert!(renamed["error"].is_null(), "{renamed}");
+    let fetch = |key: &str| h.request(json!({"type": "fetch_agent_request", "agentId": key}));
+    let miss = fetch(missing).await;
+    assert!(miss["agent"].is_null(), "a whole id is not a name: {miss}");
+    let upper = fetch(&named.to_uppercase()).await;
+    assert!(upper["agent"].is_null(), "only the exact id: {upper}");
+    assert_eq!(fetch(&named[..8]).await["agent"]["id"], named.as_str());
+    assert_eq!(
+        fetch(&format!("  {named} ")).await["agent"]["id"],
+        named.as_str()
+    );
+    assert!(
+        fetch("   ").await["agent"].is_null(),
+        "a blank key names nobody"
+    );
+    h.stop().await;
+}
+
+/// Writing an agent's labels or title versions its snapshot (`updatedAt`
+/// moves, so clients take the new one) but is not activity: its
+/// `lastActivityAt`, which clients show as how long ago it last did
+/// something, stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_label_or_title_write_is_not_activity() {
+    let h = harness().await;
+    let id = h.create().await;
+    let fetch = || h.request(json!({"type": "fetch_agent_request", "agentId": id}));
+    let before = fetch().await["agent"].clone();
+    let active = before["lastActivityAt"].clone();
+    assert!(active.is_string(), "a new agent has one: {before}");
+    let written = h
+        .request(json!({"type": "update_agent_request", "agentId": id,
+                        "name": "renamed", "labels": {"crusteo_t1": "home"}}))
+        .await;
+    assert!(written["error"].is_null(), "{written}");
+    let after = fetch().await["agent"].clone();
+    assert_eq!(after["labels"]["crusteo_t1"], "home", "{after}");
+    assert!(
+        after["updatedAt"].as_str() > before["updatedAt"].as_str(),
+        "the snapshot's version moves: {before} → {after}"
+    );
+    assert_eq!(after["lastActivityAt"], active, "{after}");
+    h.stop().await;
+}
+
 /// A provider whose CLI its vendor no longer serves.
 struct Refused;
 
@@ -1816,4 +1899,153 @@ async fn a_provider_that_cannot_run_is_not_offered() {
         "{reply}"
     );
     assert!(reply["agent"].is_null(), "{reply}");
+}
+
+/// A daemon killed while an agent's permission was pending (its home copied
+/// as it stood, as an out-of-memory kill leaves it) starts with no pending
+/// permission: the CLI that asked is gone, so nothing could answer it, and
+/// the agent would read as asking for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permission_left_by_a_killed_daemon_is_dropped_at_start() {
+    let home = scratch("killed-home");
+    let server_id = burrow_daemon::ids::server_id();
+    let h = harness_at(Some(&home), scratch("killed-cwd"), &server_id).await;
+    let agent = h.create().await;
+    h.send(&agent, "tool ls -la", "m-1", None).await;
+    h.until("permission request", |m| {
+        m["type"] == "agent_permission_request"
+    })
+    .await;
+    let record = home.join("agents").join(format!("{agent}.json"));
+    let saved = |path: &Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .is_some_and(|v| {
+                v["pendingPermissions"]
+                    .as_array()
+                    .is_some_and(|p| !p.is_empty())
+            })
+    };
+    timeout(WAIT, async {
+        while !saved(&record) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pending permission is saved");
+    // The home as the kill left it, before the clean stop below lets go.
+    let crashed = scratch("killed-copy");
+    for dir in ["agents", "timelines"] {
+        std::fs::create_dir_all(crashed.join(dir)).unwrap();
+        for entry in std::fs::read_dir(home.join(dir)).unwrap().flatten() {
+            std::fs::copy(entry.path(), crashed.join(dir).join(entry.file_name())).unwrap();
+        }
+    }
+    assert!(saved(&crashed.join("agents").join(format!("{agent}.json"))));
+    h.stop().await;
+
+    let h = harness_at(Some(&crashed), scratch("killed-cwd2"), &server_id).await;
+    let fetched = h
+        .request(json!({"type": "fetch_agent_request", "agentId": agent}))
+        .await;
+    assert_eq!(fetched["agent"]["status"], "closed", "{fetched}");
+    assert_eq!(
+        fetched["agent"]["pendingPermissions"],
+        json!([]),
+        "{fetched}"
+    );
+    h.stop().await;
+}
+
+/// An answer to a permission the daemon does not have (it restarted since
+/// the question was asked, say) is refused with an error carrying the
+/// request's id, so a client that sent it as a request learns it, as the
+/// desktop's question card does, rather than waiting on a card that never
+/// resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_to_a_permission_it_does_not_have_is_refused() {
+    let h = harness().await;
+    let agent = h.create().await;
+    let refused = h
+        .client
+        .request(
+            json!({"type": "agent_permission_response", "agentId": agent,
+                        "requestId": "permission-gone",
+                        "response": {"behavior": "deny", "message": "Dismissed by user"}}),
+        )
+        .await;
+    match refused {
+        Err(Error::Rpc { message, .. }) => {
+            assert!(message.contains("permission-gone"), "{message}")
+        }
+        other => panic!("refused as an rpc_error, got {other:?}"),
+    }
+    h.stop().await;
+}
+
+/// A CLI that is signed out when it is probed, as found by discovery: the
+/// echo provider under its own id, unavailable unless `signed_in` was set
+/// when it was found.
+struct SignedOut {
+    echo: EchoProvider,
+    signed_in: bool,
+}
+
+impl burrow_provider::Provider for SignedOut {
+    fn info(&self) -> burrow_provider::ProviderInfo {
+        burrow_provider::ProviderInfo {
+            id: "signed-out".into(),
+            label: "Signed out".into(),
+            ..self.echo.info()
+        }
+    }
+
+    fn start(
+        &self,
+        spec: burrow_provider::SessionSpec,
+    ) -> Result<burrow_provider::Session, burrow_provider::ProviderError> {
+        self.echo.start(spec)
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        (!self.signed_in).then(|| "Authentication required".into())
+    }
+}
+
+/// A provider unavailable at startup (its CLI signed out) and fine since
+/// (signed in) is probed again when an agent is made on it, instead of the
+/// create failing until the next hourly probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_provider_is_probed_again_when_an_agent_is_made_on_it() {
+    let h = harness().await;
+    let signed_in = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = signed_in.clone();
+    let discovery = burrow_provider::Discovery {
+        id: "signed-out".into(),
+        program: None,
+        stamp: Box::new(|| Some("1.0".into())),
+        find: Box::new(move || {
+            Some(Arc::new(SignedOut {
+                echo: EchoProvider::default(),
+                signed_in: flag.load(std::sync::atomic::Ordering::SeqCst),
+            }) as Arc<dyn burrow_provider::Provider>)
+        }),
+    };
+    burrow_daemon::discovery::start(&h.daemon, vec![discovery]).await;
+    h.daemon.agents.until_discovered().await;
+    let provider = h.daemon.agents.provider("signed-out").expect("found");
+    assert_eq!(
+        provider.unavailable().as_deref(),
+        Some("Authentication required")
+    );
+
+    signed_in.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reply = h
+        .request(json!({"type": "agent.create.request", "labels": {},
+            "config": {"provider": "signed-out", "cwd": h.cwd.to_string_lossy()}}))
+        .await;
+    assert!(reply["error"].is_null(), "probed again, so made: {reply}");
+    assert!(reply["agent"]["id"].is_string(), "{reply}");
+    h.stop().await;
 }

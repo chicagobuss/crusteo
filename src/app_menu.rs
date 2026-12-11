@@ -108,6 +108,7 @@ pub fn set_menus(commands: &[crate::extensions::Command], cx: &mut App) {
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
             MenuItem::action("Find on Board", crate::layouts::lanes::FindOnBoard),
+            MenuItem::action("Ask…", crate::layouts::lanes::AskOnBoard),
         ]),
         Menu::new("View").items([
             MenuItem::action("Command Center", CommandCenter),

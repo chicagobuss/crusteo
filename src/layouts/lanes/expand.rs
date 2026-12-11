@@ -4,7 +4,7 @@
 use fleet::HostId;
 use std::rc::Rc;
 
-use fleet::lanes::{Lane, lane_label_ids};
+use fleet::lanes::{Lane, lane_path};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::gpui::{
     AnyElement, App, AppContext, ClickEvent, Context, CursorStyle, Entity, InteractiveElement,
@@ -591,8 +591,6 @@ impl Lanes {
         }
     }
 
-    /// Blinks the open card's outline for as long as Settings says, after
-    /// a notification opened it.
     pub(super) fn flash_card(&mut self, host: &HostId, agent: &str, cx: &mut Context<Self>) {
         let seconds = self.core.nav.read(cx).notification_flash;
         if seconds == 0 {
@@ -670,8 +668,8 @@ impl Lanes {
     }
 
     /// Opens New agent started from `lane`: its workspaces offered first,
-    /// its labels on the agent (reef mode) or on a new workspace (else), so
-    /// what is made lands in the lane. The agent made opens there.
+    /// and the lane's tiers on the agent, so it lands in the lane. The agent
+    /// made opens there.
     fn open_new_agent(
         &mut self,
         lane: &Lane,
@@ -679,22 +677,12 @@ impl Lanes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fleet = &self.core.store.read(cx).fleet;
-        let labels = lane_label_ids(lane, fleet);
-        let workspace_labels = fleet.labels.is_none().then(|| {
-            let (lane, store) = (lane.clone(), self.core.store.clone());
-            let labels: new_agent::WorkspaceLabels = Rc::new(move |host: &HostId, cx: &App| {
-                lane_labels(&lane, host, &store.read(cx).fleet)
-            });
-            labels
-        });
         let start = new_agent::Start {
             place: Some(place),
             preferred: (lane.workspaces.iter())
                 .map(|ws| (ws.host.clone(), ws.workspace_id.clone()))
                 .collect(),
-            labels,
-            workspace_labels,
+            tiers: lane_path(lane).unwrap_or_default(),
             provider: None,
         };
         let (board, key) = (cx.entity().downgrade(), lane.key.clone());

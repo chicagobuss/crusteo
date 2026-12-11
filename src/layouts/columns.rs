@@ -25,7 +25,6 @@ use crate::app::Core;
 use crate::app::nav::{COLUMN_WIDTH_MAX, COLUMN_WIDTH_MIN};
 use crate::theme::{palette, size};
 
-pub const COLUMN_GAP: f32 = 12.;
 pub const COLUMNS_PADDING: f32 = 16.;
 /// The narrowest Fit columns makes a column; past that, the board scrolls.
 pub const FIT_MIN_WIDTH: f32 = 160.;
@@ -436,6 +435,11 @@ impl ColumnWidth {
         self.core.nav.read(cx).column_fit(self.layout)
     }
 
+    /// The gap between columns, as Settings has it.
+    pub fn gap(&self, cx: &gpui_kit::gpui::App) -> Pixels {
+        px(self.core.nav.read(cx).column_gap)
+    }
+
     /// Cmd/Ctrl+wheel makes every column wider or narrower, like zooming.
     /// True when the event was a resize.
     pub fn wheel<V: 'static>(
@@ -558,19 +562,21 @@ impl ColumnWidth {
 
 /// An ordinary column's width: `chosen`, or with `fit`, narrower so that
 /// `ordinary` such columns and `fixed` worth of other columns, `columns` in
-/// all, fit in `visible` (never below [`FIT_MIN_WIDTH`]; past that, scroll).
+/// all, `gap` apart, fit in `visible` (never below [`FIT_MIN_WIDTH`]; past
+/// that, scroll).
 pub fn fit_width(
     chosen: Pixels,
     fit: bool,
     ordinary: usize,
     columns: usize,
     fixed: Pixels,
+    gap: Pixels,
     visible: Pixels,
 ) -> Pixels {
     if !fit || ordinary == 0 {
         return chosen;
     }
-    let gaps = px(COLUMN_GAP) * columns.saturating_sub(1) as f32;
+    let gaps = gap * columns.saturating_sub(1) as f32;
     let room = visible - px(COLUMNS_PADDING * 2.) - gaps - fixed;
     let fit = room / ordinary as f32;
     if fit > chosen {
@@ -614,18 +620,35 @@ mod tests {
 
     #[test]
     fn fitting_narrows_columns_to_the_view_but_never_past_the_floor() {
-        let chosen = px(300.);
+        let (chosen, gap) = (px(300.), px(12.));
         // Room enough: the chosen width.
-        assert_eq!(fit_width(chosen, true, 2, 2, px(0.), px(2000.)), chosen);
+        assert_eq!(
+            fit_width(chosen, true, 2, 2, px(0.), gap, px(2000.)),
+            chosen
+        );
         // Not fitting: the chosen width however little room.
-        assert_eq!(fit_width(chosen, false, 5, 5, px(0.), px(500.)), chosen);
+        assert_eq!(
+            fit_width(chosen, false, 5, 5, px(0.), gap, px(500.)),
+            chosen
+        );
         // 5 columns in 1000: 1000 - 32 padding - 48 gaps = 920 / 5.
-        assert_eq!(fit_width(chosen, true, 5, 5, px(0.), px(1000.)), px(184.));
+        assert_eq!(
+            fit_width(chosen, true, 5, 5, px(0.), gap, px(1000.)),
+            px(184.)
+        );
+        // Narrower gaps leave the columns more: 1000 - 32 - 24 = 944 / 5.
+        assert_eq!(
+            fit_width(chosen, true, 5, 5, px(0.), px(6.), px(1000.)),
+            px(188.8)
+        );
         // Wider columns take their share first.
         assert_eq!(
-            fit_width(chosen, true, 4, 5, px(400.), px(1000.)),
+            fit_width(chosen, true, 4, 5, px(400.), gap, px(1000.)),
             px(FIT_MIN_WIDTH)
         );
-        assert_eq!(fit_width(chosen, true, 0, 1, px(400.), px(100.)), chosen);
+        assert_eq!(
+            fit_width(chosen, true, 0, 1, px(400.), gap, px(100.)),
+            chosen
+        );
     }
 }

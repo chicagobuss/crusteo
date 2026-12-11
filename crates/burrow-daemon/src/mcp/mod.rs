@@ -4,7 +4,12 @@
 //!
 //! - **The catalogue is Paseo's own**, captured from Paseo 0.14.0's
 //!   `tools/list` (`paseo-tools-*.json`, Apache-2.0, Copyright Mohamed
-//!   Boudra): names, titles, descriptions and input schemas are served as
+//!   Boudra), `send_agent_prompt`'s descriptions and behaviours taken again
+//!   from 0.19.1's `tools/paseo-tools.ts:1393-1423`, `:2099-2117`. Its
+//!   other changes since 0.14 are to inputs Burrow does not take yet
+//!   (`archive_workspace`'s `force`, `create_agent`'s `background` and
+//!   `systemPrompt`, `create_workspace`'s `metadata`), so those tools stay
+//!   as captured. Names, titles, descriptions and input schemas are served as
 //!   they are, so agents see what they would under Paseo. Agents get the
 //!   agent-scoped catalogue, other clients the top-level one. Tools Burrow
 //!   cannot do (terminals, workspace scripts, voice) are left out.
@@ -17,9 +22,7 @@
 //!   can write.) A client that is not an agent, which gets the top-level
 //!   tools, sends the token Burrow keeps in `<home>/mcp-token`
 //!   ([`TOKEN_FILE`]), readable by the user alone; a request with no token,
-//!   or one Burrow did not issue, is refused. (Before 0.2.0 a request with
-//!   none was a top-level client, so any program on the host could create
-//!   and prompt agents; `Config::mcp_tokenless` brings that back.)
+//!   or one Burrow did not issue, is refused.
 //! - **Results** carry `structuredContent` and, for the model, a text with
 //!   the counts and ids of its lists and then the JSON, as Paseo's
 //!   `addModelVisibleStructuredContent` writes it.
@@ -32,14 +35,18 @@ pub mod tools;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::task::{Context, Poll};
 
 use burrow_provider::{McpServer, StdioCommand};
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, SubscriptionFilter,
+    Tool,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -74,16 +81,10 @@ fn served(catalogue: &str) -> Vec<Tool> {
         .collect()
 }
 
-/// Where Burrow's tools do more than Paseo's, so say so: `send_agent_prompt`
-/// can queue behind a running turn, and does by default for an agent whose
-/// provider cannot be steered, rather than interrupting it.
+/// Where Burrow's tools do more than Paseo's, so say so. `send_agent_prompt`
+/// is Paseo 0.19.1's as it is: its steer default, queue fallback and
+/// answer at admission are Burrow's too.
 pub fn burrows_own(mut tool: Value) -> Value {
-    if tool["name"] == "send_agent_prompt" {
-        tool["description"] = SEND_DESCRIPTION.into();
-        let behavior = &mut tool["inputSchema"]["properties"]["activeTurnBehavior"];
-        behavior["description"] = BEHAVIOR_DESCRIPTION.into();
-        behavior["enum"] = serde_json::json!(["auto", "interrupt", "queue", "steer"]);
-    }
     if tool["name"] == "list_agents" {
         tool["description"] = LIST_AGENTS_DESCRIPTION.into();
         tool["inputSchema"]["properties"]["verbose"] = serde_json::json!({
@@ -99,18 +100,24 @@ pub fn burrows_own(mut tool: Value) -> Value {
             "description": FLEET_DESCRIPTION,
             "type": "boolean",
         });
+        // Paseo caps one daemon's list at 200; a fleet's can be longer, and
+        // a list cut short says to pass a larger limit, so allow one.
+        tool["inputSchema"]["properties"]["limit"]["maximum"] = LIST_LIMIT_MAX.into();
+        tool["inputSchema"]["properties"]["limit"]["description"] = LIMIT_DESCRIPTION.into();
     }
     tool
 }
 
-const LIST_AGENTS_DESCRIPTION: &str = "List recent agents as compact metadata: each with shortId, host (on a fleet list), title, status, attention (the reason it needs it), model as provider/model, workspaceLabels, its own human labels (paseo.* and crusteo.* keys are hidden) and updated as a short age; null and empty fields are left out. verbose: true returns the full snapshots, with each agent's id. Address an agent by its shortId, or its name, anywhere an agent id is taken: send_agent_prompt, get_agent_status, get_agent_activity, cancel_agent and respond_to_permission take it, wherever the agent runs.";
+/// The largest `limit` `list_agents` advertises: a whole fleet's.
+const LIST_LIMIT_MAX: u64 = 5_000;
+
+const LIMIT_DESCRIPTION: &str = "The most agents to list (default 50). The answer's total says how many matched; a list cut short carries a note.";
+
+const LIST_AGENTS_DESCRIPTION: &str = "List recent agents as compact metadata: each with shortId, host (on a fleet list), title, status (idle for an agent whose CLI is stopped: it resumes on its next prompt; archived for an archived one), attention (the reason it needs it), model as provider/model, workspaceLabels, its own human labels (paseo.* and crusteo.* keys are hidden) and updated as a short age; null and empty fields are left out. verbose: true returns the full snapshots, with each agent's id. Address an agent by its shortId, or its name, anywhere an agent id is taken: send_agent_prompt, get_agent_status, get_agent_activity, cancel_agent and respond_to_permission take it, wherever the agent runs.";
 
 const FLEET_DESCRIPTION: &str = "List every host's agents, through this host's Reef, each with its host; every directory unless cwd is given. Needs messaging between hosts turned on in the Reef.";
 
 const WORKSPACE_LABELS_DESCRIPTION: &str = "Only agents whose workspace has every one of these labels (names as the app shows them, any case). Without cwd, looks in every directory rather than the caller's. Each agent listed carries its workspaceLabels.";
-
-const SEND_DESCRIPTION: &str = "Send a task. Agent callers get a receipt saying what happened: a new turn started, the prompt was steered into the running turn, or it is queued behind that turn (with its place in line). Completion reports include the target\u{2019}s last response by default. Paseo supplies caller identity.";
-const BEHAVIOR_DESCRIPTION: &str = "What to do when the agent is mid-turn: \"auto\" joins the turn where its provider can take a message mid-turn and otherwise queues behind it; \"steer\" joins it, falling back to interrupt when unavailable; \"queue\" waits behind it; \"interrupt\" replaces it. Defaults to auto for agent callers and interrupt otherwise.";
 
 /// An agent's activity as `get_agent_activity` shows it, one line or more
 /// per timeline item: what `burrow logs` prints too.
@@ -118,7 +125,22 @@ pub fn activity_lines(items: &[&fleet::timeline::Item], cwd: &str) -> Vec<String
     tools::curate(items, cwd)
 }
 
-/// The catalogue a caller sees.
+/// What a caller is offered now: Paseo's catalogue, then Find's tools
+/// ([`crate::find`]) while a routing-enabled Reef offers Find (`fleet_ask`
+/// only when it offers Ask).
+pub fn listed(daemon: &Daemon, agent: bool) -> Vec<Tool> {
+    let mut tools = catalogue(agent).to_vec();
+    if crate::find::offered(daemon) {
+        let find = crate::find::tools(crate::find::ask_offered(daemon));
+        tools.extend(
+            find.into_iter()
+                .filter_map(|tool| serde_json::from_value(tool).ok()),
+        );
+    }
+    tools
+}
+
+/// Paseo's catalogue as a caller sees it.
 pub fn catalogue(agent: bool) -> &'static [Tool] {
     if agent {
         &AGENT_TOOLS
@@ -306,7 +328,7 @@ pub fn servers_for(daemon: &Daemon, agent_id: &str) -> Vec<McpServer> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Caller {
     /// A client of its own, given the top-level tools: one that sent the
-    /// token in [`TOKEN_FILE`], or any at all with `mcp_tokenless`.
+    /// token in [`TOKEN_FILE`].
     TopLevel,
     Agent(String),
     /// No token, and a Burrow that wants one.
@@ -348,7 +370,6 @@ fn turned_away(caller: &Caller) -> Option<ErrorData> {
 /// Who a request is from, given the `Authorization` header it came with.
 fn identify(daemon: &Daemon, headers: &http::HeaderMap) -> Caller {
     match bearer(headers) {
-        None if daemon.config.mcp_tokenless => Caller::TopLevel,
         None => Caller::NoToken,
         Some(token) => match daemon.mcp.agent(token) {
             Some(agent) => Caller::Agent(agent),
@@ -361,8 +382,45 @@ fn identify(daemon: &Daemon, headers: &http::HeaderMap) -> Caller {
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         // Paseo's server names itself so.
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("agent-mcp", "2.0.0"))
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new("agent-mcp", "2.0.0"))
+    }
+
+    fn accepted_subscription_filter(
+        &self,
+        requested: &SubscriptionFilter,
+    ) -> Option<SubscriptionFilter> {
+        let mut filter = SubscriptionFilter::new();
+        if requested.tools_list_changed == Some(true) {
+            filter.tools_list_changed = Some(true);
+        }
+        Some(filter)
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        if context.accepted().tools_list_changed != Some(true) {
+            context.cancelled().await;
+            return Ok(());
+        }
+        let mut changes = self.daemon.router.subscribe_find_changes();
+        loop {
+            tokio::select! {
+                _ = context.cancelled() => return Ok(()),
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                    if context.sink().notify_tool_list_changed().await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     async fn list_tools(
@@ -374,7 +432,9 @@ impl ServerHandler for Handler {
         if let Some(error) = turned_away(&caller) {
             return Err(error);
         }
-        let listed = serde_json::json!({"tools": catalogue(matches!(caller, Caller::Agent(_)))});
+        let listed = serde_json::json!({
+            "tools": listed(&self.daemon, matches!(caller, Caller::Agent(_)))
+        });
         serde_json::from_value(listed).map_err(|e| ErrorData::internal_error(e.to_string(), None))
     }
 
@@ -392,7 +452,20 @@ impl ServerHandler for Handler {
             _ => None,
         };
         let name = request.name.to_string();
-        if !catalogue(caller.is_some()).iter().any(|t| t.name == name) {
+        if matches!(
+            name.as_str(),
+            crate::find::SEARCH_TOOL | crate::find::ASK_TOOL
+        ) && !crate::find::offered(&self.daemon)
+        {
+            return Ok(result(Err(
+                "Find needs Reef with routing on; none is connected right now".into(),
+            ))
+            .into());
+        }
+        if !listed(&self.daemon, caller.is_some())
+            .iter()
+            .any(|t| t.name == name)
+        {
             return Ok(result(Err(format!("Paseo tool not found: {name}"))).into());
         }
         let arguments = Value::Object(request.arguments.unwrap_or_default());
@@ -417,12 +490,12 @@ fn result(outcome: Result<Value, String>) -> CallToolResult {
 
 /// Paseo's `formatStructuredContentForModel`: `<key>_count=N` (and
 /// `<key>_ids=…` when every item has an id) for each list, then the JSON.
-/// A list of agents is the tokens itself, so its JSON is not
-/// pretty-printed, and its ids line is the short ids when the list carries
-/// them.
+/// Agent and Find hit lists stay compact instead of pretty-printed, and an
+/// agents list carries short ids when present.
 fn model_text(value: &Value) -> String {
-    let agents_list = value.get("agents").is_some_and(Value::is_array);
-    let json = match agents_list {
+    let compact = value.get("agents").is_some_and(Value::is_array)
+        || value.get("hits").is_some_and(Value::is_array);
+    let json = match compact {
         true => serde_json::to_string(value).unwrap_or_default(),
         false => serde_json::to_string_pretty(value).unwrap_or_default(),
     };
@@ -466,9 +539,6 @@ pub async fn serve(
     let _ = (daemon.mcp.top_level).set(load_top_level_token(daemon.config.home.as_deref()));
     let _ = daemon.mcp.url.set(format!("http://{address}/mcp"));
     info!(%address, "agent tools (MCP) on http://{address}/mcp");
-    if daemon.config.mcp_tokenless {
-        warn!("agent tools (MCP) serve a client with no token: --mcp-tokenless is on");
-    }
     let mut config = StreamableHttpServerConfig::default();
     // One request, one answer: tool calls carry no session.
     config.legacy_session_mode = false;
@@ -492,13 +562,27 @@ pub async fn serve(
             let Ok((stream, _)) = accepted else {
                 continue;
             };
-            let (daemon, service) = (daemon.clone(), service.clone());
+            let (daemon, service, shutdown) = (daemon.clone(), service.clone(), shutdown.clone());
             tokio::spawn(async move {
                 let handle = hyper::service::service_fn(move |mut request| {
                     let caller = identify(&daemon, request.headers());
-                    request.extensions_mut().insert(caller);
+                    request.extensions_mut().insert(caller.clone());
+                    let daemon = daemon.clone();
                     let mut service = service.clone();
-                    async move { tower_service::Service::call(&mut service, request).await }
+                    let shutdown = shutdown.clone();
+                    async move {
+                        if request.method() == http::Method::GET {
+                            return Ok(sse_notifications(
+                                &daemon,
+                                &caller,
+                                request.headers(),
+                                shutdown,
+                            ));
+                        }
+                        tower_service::Service::call(&mut service, request)
+                            .await
+                            .map(|response| response.map(McpBody::Inner))
+                    }
                 });
                 let io = hyper_util::rt::TokioIo::new(stream);
                 if let Err(err) = hyper::server::conn::http1::Builder::new()
@@ -510,6 +594,162 @@ pub async fn serve(
             });
         }
     }))
+}
+
+struct SseBody(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl Body for SseBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.0.poll_recv(cx) {
+            Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+enum McpBody<B> {
+    Inner(B),
+    Sse(SseBody),
+    Text(Option<Bytes>),
+}
+
+impl<B> Body for McpBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            McpBody::Inner(body) => Pin::new(body).poll_frame(cx),
+            McpBody::Sse(sse) => Pin::new(sse).poll_frame(cx).map_err(|never| match never {}),
+            McpBody::Text(text) => Poll::Ready(text.take().map(|bytes| Ok(Frame::data(bytes)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            McpBody::Inner(body) => body.is_end_stream(),
+            McpBody::Sse(_) => false,
+            McpBody::Text(text) => text.is_none(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            McpBody::Inner(body) => body.size_hint(),
+            McpBody::Sse(_) => SizeHint::default(),
+            McpBody::Text(Some(bytes)) => SizeHint::with_exact(bytes.len() as u64),
+            McpBody::Text(None) => SizeHint::with_exact(0),
+        }
+    }
+}
+
+fn loopback_host(headers: &http::HeaderMap) -> bool {
+    let Some(raw) = headers.get(http::header::HOST) else {
+        return true;
+    };
+    let Ok(host) = raw.to_str() else {
+        return false;
+    };
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+            _ => host,
+        }
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+fn text_response<B>(status: http::StatusCode, body: Bytes) -> http::Response<McpBody<B>> {
+    http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain")
+        .body(McpBody::Text(Some(body)))
+        .expect("valid response")
+}
+
+/// Streams `notifications/tools/list_changed` over SSE on `GET /mcp` whenever
+/// Find availability changes.
+fn sse_notifications<B>(
+    daemon: &Daemon,
+    caller: &Caller,
+    headers: &http::HeaderMap,
+    mut shutdown: watch::Receiver<bool>,
+) -> http::Response<McpBody<B>> {
+    if !loopback_host(headers) {
+        return text_response(
+            http::StatusCode::FORBIDDEN,
+            Bytes::from_static(b"Forbidden: Host not allowed"),
+        );
+    }
+    if let Some(error) = turned_away(caller) {
+        return text_response(
+            http::StatusCode::UNAUTHORIZED,
+            Bytes::from(error.message.to_string()),
+        );
+    }
+    let accepts_sse = headers
+        .get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
+    if !accepts_sse {
+        return text_response(
+            http::StatusCode::NOT_ACCEPTABLE,
+            Bytes::from_static(b"Not Acceptable: Client must accept text/event-stream"),
+        );
+    }
+    let mut changes = daemon.router.subscribe_find_changes();
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let _ = tx.try_send(Bytes::from_static(b": connected\n\n"));
+    tokio::spawn(async move {
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(15));
+        keepalive.tick().await;
+        loop {
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let msg = Bytes::from_static(
+                        b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+                    );
+                    if tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if tx.send(Bytes::from_static(b": keep-alive\n\n")).await.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown.changed() => break,
+                _ = tx.closed() => break,
+            }
+        }
+    });
+    http::Response::builder()
+        .status(http::StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "text/event-stream")
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .body(McpBody::Sse(SseBody(rx)))
+        .expect("valid response")
 }
 
 fn bearer(headers: &http::HeaderMap) -> Option<&str> {
@@ -590,15 +830,9 @@ mod tests {
     }
 
     #[test]
-    fn a_caller_is_its_token_and_one_with_none_needs_the_setting_to_be_a_client() {
+    fn a_caller_is_its_token_and_one_with_none_is_turned_away() {
         let strict = Daemon::new(crate::Config::ephemeral());
-        let open = Daemon::new(crate::Config {
-            mcp_tokenless: true,
-            ..crate::Config::ephemeral()
-        });
-        for daemon in [&strict, &open] {
-            let _ = daemon.mcp.top_level.set("t".repeat(64));
-        }
+        let _ = strict.mcp.top_level.set("t".repeat(64));
         let agent = strict.mcp.token("agt_1");
         let top = "t".repeat(64);
         let who =
@@ -628,10 +862,6 @@ mod tests {
             Caller::Refused
         );
         assert_ne!(strict.mcp.token("agt_1"), agent);
-        // Set to take a client with none, it is one; a wrong token still is not.
-        assert_eq!(who(&open, None), Caller::TopLevel);
-        assert_eq!(who(&open, Some("Bearer made-up".into())), Caller::Refused);
-        assert_eq!(who(&open, Some(format!("Bearer {top}"))), Caller::TopLevel);
         // Who may use the tools, and what the others are told.
         assert!(turned_away(&Caller::TopLevel).is_none());
         assert!(turned_away(&Caller::Agent("a".into())).is_none());
@@ -659,6 +889,13 @@ mod tests {
         assert_eq!(
             model_text(&serde_json::json!({"success": true})),
             "{\n  \"success\": true\n}"
+        );
+        let hits_text = model_text(&serde_json::json!({
+            "hits": [{"agent_id": "agt_1", "snippet": "hello"}]
+        }));
+        assert!(
+            hits_text.starts_with("hits_count=1\n\n{\"hits\":[{"),
+            "{hits_text}"
         );
     }
 }

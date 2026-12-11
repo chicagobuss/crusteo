@@ -41,8 +41,12 @@ pub struct Config {
     pub version: String,
     /// DNS names accepted in the `Host` header, besides localhost and IP literals.
     pub hostnames: Vec<String>,
-    /// Origins accepted besides none and same-origin.
+    /// Origins accepted besides none, same-origin and Paseo's own (its
+    /// `daemon.cors.allowedOrigins`); `*` accepts any.
     pub allowed_origins: Vec<String>,
+    /// The daemon password, when one is set: clients then give it, or this
+    /// run's local credential ([`crate::auth`]). `None` lets every client in.
+    pub password: Option<crate::auth::Password>,
     pub timing: Timing,
     /// Where Burrow's git worktrees go. Defaults to `<home>/worktrees`,
     /// or a temporary directory without a home.
@@ -50,11 +54,9 @@ pub struct Config {
     /// Where push notifications to Paseo's apps go (Expo's push service,
     /// [`crate::push::EXPO_PUSH_URL`]); `None` sends none.
     pub push_url: Option<String>,
-    /// Serve the agent tools to a client with no token, as a Burrow before
-    /// 0.2.0 did. Off: such a client is refused, and the one that may call
-    /// them as itself, rather than as an agent, sends the token Burrow keeps
-    /// in `<home>/mcp-token` ([`crate::mcp::TOKEN_FILE`]).
-    pub mcp_tokenless: bool,
+    /// Pause points a test can arm (`turn-end`, `session-exit`); inert
+    /// otherwise.
+    pub barriers: burrow_protocol::barrier::Barriers,
 }
 
 /// Protocol timers. Paseo's values by default; tests shorten them.
@@ -72,6 +74,23 @@ pub struct Timing {
     pub idle_release: Option<Duration>,
     /// How often idle agents are looked for.
     pub idle_check: Duration,
+    /// An agent's inbox sends what was queued for it this long after the
+    /// latest arrival, so messages that come together start one turn; 1 s
+    /// (Paseo 0.18 uses 2 s, `delivery.ts` `QUIET_MS`; the shorter window is
+    /// the owner's decision of 2026-11-30). It is also how often a queue
+    /// whose window closed while a turn ran looks again.
+    pub inbox_quiet: Duration,
+    /// Steady arrivals cannot keep that window open longer than this; 10 s,
+    /// as Paseo (`MAX_COLLECTING_MS`).
+    pub inbox_cap: Duration,
+    /// How long a steer may go unanswered by the agent's CLI while its
+    /// turn runs on, before the daemon gives up on it and tells its sender;
+    /// 15 s, as an interrupt gets.
+    pub steer_grace: Duration,
+    /// How long a finish notice follows a child that keeps having work
+    /// pending, before a last `finished` ends it; 24 h, as Paseo 0.19.1
+    /// (`DEFAULT_FOLLOW_LIMIT_MS`).
+    pub follow_limit: Duration,
 }
 
 impl Default for Timing {
@@ -83,12 +102,31 @@ impl Default for Timing {
             listen_retry: Duration::from_secs(5),
             idle_release: Some(Duration::from_secs(60 * 60)),
             idle_check: Duration::from_secs(5 * 60),
+            inbox_quiet: Duration::from_secs(1),
+            inbox_cap: Duration::from_secs(10),
+            steer_grace: Duration::from_secs(15),
+            follow_limit: burrow_protocol::notices::FOLLOW_LIMIT,
+        }
+    }
+}
+
+impl Timing {
+    /// The timers of a daemon under test: Paseo's, but an inbox's quiet
+    /// window is 25 ms (and at most 250 ms), so a queued message starts its
+    /// turn at once as far as a test can tell. A test of the window itself
+    /// sets its own.
+    pub fn for_tests() -> Self {
+        Self {
+            inbox_quiet: Duration::from_millis(25),
+            inbox_cap: Duration::from_millis(250),
+            ..Self::default()
         }
     }
 }
 
 impl Config {
-    /// A config for tests and embedding: ephemeral port, no home.
+    /// A config for tests and embedding: ephemeral port, no home, and
+    /// [`Timing::for_tests`].
     pub fn ephemeral() -> Self {
         Self {
             listen: "127.0.0.1:0".parse().expect("literal address"),
@@ -99,10 +137,11 @@ impl Config {
             version: default_version(),
             hostnames: Vec::new(),
             allowed_origins: Vec::new(),
-            timing: Timing::default(),
+            password: None,
+            timing: Timing::for_tests(),
             worktrees_root: None,
             push_url: None,
-            mcp_tokenless: false,
+            barriers: Default::default(),
         }
     }
 
@@ -196,12 +235,28 @@ pub struct Daemon {
     pub router: crate::router::Router,
     /// Workspace terminals: their PTYs and who watches them.
     pub terminals: crate::terminals::Terminals,
+    /// Working-tree diff subscriptions (`subscribe_checkout_diff_request`).
+    pub diffs: crate::checkout_diff::Diffs,
     /// Set by `restart_server_request`: the program stops as on SIGTERM,
     /// then starts itself again.
     pub restart: tokio::sync::Notify,
+    /// This run's local credential: a hello that carries it is let in as
+    /// one with the password ([`crate::auth`]).
+    pub local_credential: String,
 }
 
 impl Daemon {
+    /// A pause point for tests ([`Config::barriers`]): returns at once
+    /// unless a test armed `point`. Then it waits there, handing this
+    /// runtime thread's other tasks to another thread first, so none of them
+    /// waits with it (multi-threaded runtimes only, as tests that arm use).
+    pub(crate) fn pause(&self, point: &str) {
+        let barriers = &self.config.barriers;
+        if barriers.armed(point) {
+            tokio::task::block_in_place(|| barriers.hit(point));
+        }
+    }
+
     /// A daemon whose state lives only in memory, whatever `config.home` says.
     pub fn new(config: Config) -> Arc<Self> {
         Self::with_store(config, Store::new(), None)
@@ -213,9 +268,18 @@ impl Daemon {
         let Some(home) = config.home.clone() else {
             return Ok(Self::new(config));
         };
-        let (persist, writer, loaded) = Persist::open(&home)?;
+        let (persist, writer, mut loaded) = Persist::open(&home)?;
+        let queues = std::mem::take(&mut loaded.queues);
         let store = Store::open(persist, loaded);
-        Ok(Self::with_store(config, store, Some(writer)))
+        let daemon = Self::with_store(config, store, Some(writer));
+        // What waited for the agents when the daemon last stopped: back in
+        // their inboxes before anything is admitted. Their pumps start with
+        // the server.
+        // A provider switch a stop cut short is finished or dropped first,
+        // so the queues go to the provider the chat is on.
+        crate::agents::recover_switches(&daemon);
+        crate::agents::restore_queues(&daemon, queues);
+        Ok(daemon)
     }
 
     fn with_store(config: Config, mut store: Store, writer: Option<Writer>) -> Arc<Self> {
@@ -225,12 +289,15 @@ impl Daemon {
         let schedules = crate::schedules::Schedules::open(config.home.as_deref());
         let finish = crate::mcp::finish::Finish::open(config.home.as_deref());
         store.server_id = config.server_id.clone();
+        let agents = Agents::with_inbox(config.timing.inbox_quiet, config.timing.inbox_cap)
+            .saved_by(store.persist().cloned())
+            .published_to(events.clone());
         Arc::new(Self {
             config,
             store: Mutex::new(store),
             events,
             writer: Mutex::new(writer),
-            agents: Agents::default(),
+            agents,
             attachments,
             creations: Mutex::new(HashMap::new()),
             setups: Mutex::new(HashMap::new()),
@@ -243,7 +310,9 @@ impl Daemon {
             finish,
             router: crate::router::Router::default(),
             terminals: crate::terminals::Terminals::default(),
+            diffs: crate::checkout_diff::Diffs::default(),
             restart: tokio::sync::Notify::new(),
+            local_credential: crate::auth::new_credential(),
         })
     }
 
@@ -267,6 +336,7 @@ impl Daemon {
         // advertised); a restart in place would otherwise leave their
         // shells running with no one to read them.
         self.terminals.kill_all();
+        self.diffs.shutdown();
         let writer = self
             .writer
             .lock()

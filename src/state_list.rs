@@ -29,12 +29,13 @@ use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::gpui::{
     AnyElement, App, ClickEvent, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, ScrollStrategy, StatefulInteractiveElement, Styled,
-    Subscription, UniformListScrollHandle, Window, div, point, px, uniform_list,
+    Subscription, Task, UniformListScrollHandle, Window, div, point, px, uniform_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::app::Core;
 use crate::app::store::time_ago;
+use crate::extensions::Excerpt;
 use crate::theme::{palette, size as sz};
 use crate::ui;
 
@@ -125,8 +126,8 @@ pub struct StateList {
     /// Rows before the grep, for "12 of 136".
     total: usize,
     /// The row the keyboard is on in a docked History: Up and Down in the
-    /// Grep box move it, Enter opens it. None for the top row, which is
-    /// where it goes back to as the grep changes or its agent leaves.
+    /// Grep box move it, Enter opens it. None until a key moves it, so a
+    /// frame that reorders the rows cannot move the highlight by itself.
     selected: Option<Key>,
     /// Whether the Grep box has the cursor, as of the last draw: the
     /// keyboard's row is ringed only then.
@@ -135,6 +136,15 @@ pub struct StateList {
     /// from its staying open.
     was_docked: bool,
     _grep_focus: Vec<Subscription>,
+    /// What find sources (Reef, extensions) found for the grep in older
+    /// conversations, by source, latest answer each.
+    found: Vec<(gpui_kit::gpui::SharedString, Vec<Excerpt>)>,
+    /// The first of those for each agent: its row says where it matched.
+    matched: HashMap<Key, Excerpt>,
+    /// Find sources asked for the current grep; dropping them stops them.
+    asking: Vec<Task<()>>,
+    /// Grep edits so far, so a search waits for typing to pause.
+    typed: u64,
 }
 
 impl StateList {
@@ -152,8 +162,9 @@ impl StateList {
             Some(
                 cx.subscribe_in(&grep, window, |this, _, event: &InputEvent, _, cx| {
                     if let InputEvent::Change = event {
-                        // A new grep starts the keyboard at its top row.
+                        // A new grep has no highlight until a key moves it.
                         this.selected = None;
+                        this.grep_changed(cx);
                         this.rebuild(cx);
                     }
                 }),
@@ -182,24 +193,17 @@ impl StateList {
         list
     }
 
-    /// The row the keyboard is on: its agent's, else the top one.
+    /// The row the keyboard is on: its agent's, and none until a key chose one.
     fn selected_ix(&self) -> Option<usize> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let found = self.selected.as_ref().and_then(|(host, agent)| {
-            (self.rows.iter()).position(|row| &row.host == host && &row.agent_id == agent)
-        });
-        Some(found.unwrap_or(0))
+        row_highlight(self.selected.as_ref(), &self.rows)
     }
 
     /// Up (-1) or Down (+1) from the Grep box: the keyboard's row moves,
     /// stopping at either end, and is scrolled into view.
     fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
-        let Some(ix) = self.selected_ix() else {
+        let Some(to) = highlight_step(self.selected_ix(), self.rows.len(), by) else {
             return;
         };
-        let to = (ix as isize + by).clamp(0, self.rows.len() as isize - 1) as usize;
         let row = &self.rows[to];
         self.selected = Some((row.host.clone(), row.agent_id.clone()));
         self.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
@@ -241,6 +245,7 @@ impl StateList {
             grep.update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.selected = None;
+        self.grep_changed(cx);
         self.rebuild(cx);
     }
 
@@ -307,6 +312,69 @@ impl StateList {
             keyboard: false,
             was_docked: false,
             _grep_focus: Vec::new(),
+            found: Vec::new(),
+            matched: HashMap::new(),
+            asking: Vec::new(),
+            typed: 0,
+        }
+    }
+
+    /// The grep changed: what sources found for the last one goes, and they
+    /// are asked again once typing pauses.
+    fn grep_changed(&mut self, cx: &mut Context<Self>) {
+        self.asking.clear();
+        self.found.clear();
+        self.typed += 1;
+        let typed = self.typed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::layouts::lanes::FIND_PAUSE)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.typed == typed {
+                    this.search_sources(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks find sources for the grep in conversations not loaded: an
+    /// agent they find is marked where it matched, and one the grep left out
+    /// is added below. Late answers move no row the keyboard is on.
+    fn search_sources(&mut self, cx: &mut Context<Self>) {
+        let query = (self.grep.as_ref())
+            .map(|grep| grep.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if query.chars().count() < 2 || query.starts_with('?') || !self.asking.is_empty() {
+            return;
+        }
+        let typed = self.typed;
+        for source in crate::app::find::sources(&self.core, cx) {
+            let name = source.name();
+            let mut answers = source.search(&query);
+            self.asking.push(cx.spawn(async move |this, cx| {
+                while let Some(answer) = answers.next().await {
+                    let Ok(found) = answer else {
+                        continue;
+                    };
+                    let name = name.clone();
+                    let current = this.update(cx, |this, cx| {
+                        if this.typed != typed {
+                            return false;
+                        }
+                        match this.found.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, excerpts)) => *excerpts = found.excerpts,
+                            None => this.found.push((name, found.excerpts)),
+                        }
+                        this.rebuild(cx);
+                        true
+                    });
+                    if !matches!(current, Ok(true)) {
+                        return;
+                    }
+                }
+            }));
         }
     }
 
@@ -401,13 +469,49 @@ impl StateList {
         let total = rows.len();
         if self.docked {
             let terms = self.grep_terms(cx);
+            // Where find sources found each agent, the first place each.
+            let mut matched: HashMap<Key, Excerpt> = HashMap::new();
+            let mut several: Vec<Excerpt> = Vec::new();
+            for excerpt in self.found.iter().flat_map(|(_, found)| found) {
+                match citation(&rows, excerpt) {
+                    Citation::Row(row) => {
+                        let key = (row.host.clone(), row.agent_id.clone());
+                        matched.entry(key).or_insert_with(|| excerpt.clone());
+                    }
+                    // The id is on more than one host and the source named
+                    // none. It is listed on its own, not under the first host.
+                    Citation::Several
+                        if !several.iter().any(|seen| seen.agent == excerpt.agent) =>
+                    {
+                        several.push(excerpt.clone());
+                    }
+                    Citation::Several | Citation::None => {}
+                }
+            }
+            // Agents only the sources found go below the grep's own, in the
+            // order found.
+            let mut only_found: Vec<StateRow> = Vec::new();
             if !terms.is_empty() {
+                for excerpt in self.found.iter().flat_map(|(_, found)| found) {
+                    let Citation::Row(row) = citation(&rows, excerpt) else {
+                        continue;
+                    };
+                    if !self.matches(row, &terms) && !only_found.iter().any(|seen| seen == row) {
+                        only_found.push(row.clone());
+                    }
+                }
                 rows.retain(|row| self.matches(row, &terms));
+            }
+            if matched != self.matched {
+                self.matched = matched;
+                cx.notify();
             }
             self.sorted_by = self.core.nav.read(cx).history_sort;
             if self.sorted_by != Sort::Recent {
                 fleet::state_list::sort(&mut rows, self.sorted_by);
             }
+            rows.extend(only_found);
+            rows.extend(several.iter().map(unlinked_citation));
         }
         if total != self.total {
             self.total = total;
@@ -518,6 +622,11 @@ impl StateList {
             None if reading => ("…".to_string(), p.extra_muted),
             None if state == Bucket::Failed => ("Error".to_string(), p.status_danger),
             None => ("No reply yet".to_string(), p.extra_muted),
+        };
+        // Found in an older conversation: where, in place of what it is about.
+        let (about, about_color) = match self.matched.get(&key) {
+            Some(excerpt) => (matched_line(excerpt), p.accent),
+            None => (about, about_color),
         };
         let model = row.model_label();
         let host = (self.host_names.get(&row.host)).map_or(row.host.as_str(), String::as_str);
@@ -683,11 +792,12 @@ impl StateList {
                     },
                     "up" => this.move_selection(-1, cx),
                     "down" => this.move_selection(1, cx),
-                    "enter" => {
-                        if let Some(ix) = this.selected_ix() {
-                            this.open_row(ix, cx);
-                        }
-                    }
+                    // Enter opens the keyboard's row; with no row, it looks in
+                    // older conversations at once, not waiting out the pause.
+                    "enter" => match this.selected_ix() {
+                        Some(ix) => this.open_row(ix, cx),
+                        None => this.search_sources(cx),
+                    },
                     _ => return,
                 }
                 cx.stop_propagation();
@@ -832,6 +942,81 @@ impl StateList {
     }
 }
 
+/// Where a hostless citation lands. `Several` when the agent id is on more
+/// than one host: it is not the first of them.
+enum Citation<'a> {
+    Row(&'a StateRow),
+    Several,
+    None,
+}
+
+fn citation<'a>(rows: &'a [StateRow], excerpt: &Excerpt) -> Citation<'a> {
+    if excerpt.host.is_none() {
+        let mut hosts: Vec<&HostId> = Vec::new();
+        for row in rows.iter().filter(|row| row.agent_id == excerpt.agent) {
+            if !hosts.contains(&&row.host) {
+                hosts.push(&row.host);
+            }
+        }
+        if hosts.len() > 1 {
+            return Citation::Several;
+        }
+    }
+    match rows.iter().find(|row| {
+        row.agent_id == excerpt.agent && excerpt.host.as_ref().is_none_or(|host| host == &row.host)
+    }) {
+        Some(row) => Citation::Row(row),
+        None => Citation::None,
+    }
+}
+
+/// A citation that names no host, shown on its own. Enter does not open it:
+/// it has no workspace, so it is not a link to a guessed host.
+fn unlinked_citation(excerpt: &Excerpt) -> StateRow {
+    StateRow {
+        host: HostId::default(),
+        agent_id: excerpt.agent.clone(),
+        state: Bucket::Attention,
+        workspace_id: None,
+        title: excerpt
+            .title
+            .clone()
+            .unwrap_or_else(|| excerpt.agent.clone()),
+        place: "more than one host".into(),
+        provider: String::new(),
+        model: None,
+        changed_at: None,
+        background: false,
+        detail: Some(matched_line(excerpt)),
+        reply: None,
+        labels: Vec::new(),
+        created_at: None,
+        prompted_at: None,
+    }
+}
+
+/// Where a find source found an agent, as its row says it: "matched in a
+/// reply 3d ago: …the release checklist…".
+fn matched_line(excerpt: &Excerpt) -> String {
+    let kind = excerpt.kind.as_deref().map(|kind| match kind {
+        "tool_call" => "tool call".to_string(),
+        other => other.replace('_', " "),
+    });
+    let ago = excerpt.at.as_deref().map(time_ago);
+    let place = match (kind, ago) {
+        (Some(kind), Some(ago)) => format!("matched in a {kind} {ago}"),
+        (Some(kind), None) => format!("matched in a {kind}"),
+        (None, Some(ago)) => format!("matched {ago}"),
+        (None, None) => "matched".to_string(),
+    };
+    let text = fleet::preview::first_line(excerpt.text.trim());
+    if text.is_empty() {
+        place
+    } else {
+        format!("{place}: {text}")
+    }
+}
+
 /// Whether History is docked.
 fn core_docked(core: &Core, cx: &App) -> bool {
     core.nav.read(cx).history_docked
@@ -900,9 +1085,39 @@ impl Render for StateList {
     }
 }
 
+/// Where the keyboard's row is. None when nothing has been chosen, even
+/// when rows exist: the first row is not an implicit choice.
+fn row_highlight(selected: Option<&(HostId, String)>, rows: &[StateRow]) -> Option<usize> {
+    let (host, agent) = selected?;
+    rows.iter()
+        .position(|row| &row.host == host && &row.agent_id == agent)
+}
+
+/// The row Up or Down lands on. With nothing chosen, Down takes the first
+/// and Up the last; a chosen row stops at either end.
+fn highlight_step(current: Option<usize>, len: usize, by: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len as isize - 1;
+    let ix = match current {
+        Some(ix) => ix as isize + by,
+        None if by < 0 => last,
+        None => 0,
+    };
+    Some(ix.clamp(0, last) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row_on(host: &str, agent: &str) -> StateRow {
+        StateRow {
+            host: HostId::new(host),
+            ..row(agent)
+        }
+    }
 
     fn row(agent: &str) -> StateRow {
         StateRow {
@@ -964,5 +1179,54 @@ mod tests {
             read_at: Instant::now(),
         };
         assert!(!needs_read(Some(&empty), later.as_ref()));
+    }
+
+    #[test]
+    fn the_highlight_stays_on_its_agent_as_rows_reorder() {
+        let rows: Vec<StateRow> = ["a", "b", "c"].map(row).into();
+        let key = (HostId::new("h"), "b".into());
+        assert_eq!(row_highlight(Some(&key), &rows), Some(1));
+        let reordered: Vec<StateRow> = ["c", "a", "b"].map(row).into();
+        assert_eq!(row_highlight(Some(&key), &reordered), Some(2));
+        assert_eq!(row_highlight(None, &reordered), None);
+        let gone: Vec<StateRow> = ["a", "c"].map(row).into();
+        assert_eq!(row_highlight(Some(&key), &gone), None);
+    }
+
+    #[test]
+    fn the_first_move_from_no_highlight_lands_on_an_end() {
+        assert_eq!(highlight_step(None, 4, 1), Some(0));
+        assert_eq!(highlight_step(None, 4, -1), Some(3));
+        assert_eq!(highlight_step(Some(1), 4, 1), Some(2));
+        assert_eq!(highlight_step(Some(0), 4, -1), Some(0));
+        assert_eq!(highlight_step(None, 0, 1), None);
+    }
+
+    #[test]
+    fn a_hostless_citation_on_two_hosts_is_not_given_one() {
+        let rows = vec![row_on("host-a", "agent-1"), row_on("host-b", "agent-1")];
+        let excerpt = Excerpt {
+            host: None,
+            agent: "agent-1".into(),
+            text: "needle".into(),
+            title: Some("One".into()),
+            ..Excerpt::default()
+        };
+        assert!(matches!(citation(&rows, &excerpt), Citation::Several));
+        let shown = unlinked_citation(&excerpt);
+        assert!(shown.host.is_empty());
+        assert!(shown.workspace_id.is_none());
+        assert_eq!(shown.place, "more than one host");
+        let one = vec![row_on("host-a", "agent-1")];
+        assert!(
+            matches!(citation(&one, &excerpt), Citation::Row(row) if row.host.as_str() == "host-a")
+        );
+        let known = Excerpt {
+            host: Some(HostId::new("host-b")),
+            ..excerpt
+        };
+        assert!(
+            matches!(citation(&rows, &known), Citation::Row(row) if row.host.as_str() == "host-b")
+        );
     }
 }

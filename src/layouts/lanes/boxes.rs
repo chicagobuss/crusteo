@@ -277,19 +277,15 @@ impl Lanes {
             .fleet
             .host(host)
             .is_some_and(|host| host.has("workspaceLabels"));
-        let reef_mode = self.core.store.read(cx).fleet.labels.is_some();
-        let tip = match reef_mode {
-            true => "Relabel this workspace's agents in this lane",
-            false => "Relabel this workspace: all its agents move together",
-        };
+        // The workspace's own labels, which the host must support. Moving
+        // its agents to another lane is in its menu; that picker opens
+        // under this button too.
         let tag = Button::new(eid_parts("lane-box-relabel-button", &parts))
             .icon(Icon::empty().path("icons/tag.svg"))
             .ghost()
             .xsmall()
-            .tooltip(tip)
-            .disabled(
-                !(supported || reef_mode && agent.is_some()) || self.relabel_pending.is_some(),
-            );
+            .tooltip("Workspace labels")
+            .disabled(!supported || self.relabel_pending.is_some());
         let open_picker = self
             .box_picker
             .as_ref()
@@ -325,13 +321,13 @@ impl Lanes {
             None => {
                 let (lane_key, host, workspace) =
                     (lane.key.clone(), host.clone(), workspace.to_string());
-                let agent = agent.map(str::to_string);
                 tag.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.open_box_picker(
                         &lane_key,
                         &host,
-                        agent.as_deref(),
+                        None,
+                        relabel::Picking::Workspace,
                         &workspace,
                         window,
                         cx,

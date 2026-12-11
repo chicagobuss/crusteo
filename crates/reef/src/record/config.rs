@@ -130,6 +130,10 @@ pub enum SinkKind {
         #[serde(default)]
         token_env: Option<String>,
     },
+    /// Find's built-in index (`search.json`), which Reef adds itself; never
+    /// one `record.json` names.
+    #[serde(skip)]
+    Index(crate::search::IndexSink),
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]

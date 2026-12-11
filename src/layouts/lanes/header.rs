@@ -3,7 +3,7 @@
 use fleet::HostId;
 use std::rc::Rc;
 
-use fleet::lanes::{BACKGROUND, Lane, LaneKind, UNLABELLED};
+use fleet::lanes::{Lane, LaneKind};
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -42,17 +42,13 @@ impl HeaderFit {
     const GRIP: f32 = 14.;
     /// The colour dot or its picker.
     const DOT: f32 = 20.;
-    const COMBINATION_ICON: f32 = 12.;
     const DIGIT: f32 = 7.;
 
-    fn for_width(width: f32, combination: bool, digits: usize) -> Self {
+    fn for_width(width: f32, digits: usize) -> Self {
         // The column's border and padding, then what is always there.
         let mut room = width - 2. - 2. * HEADER_PADDING;
         // The gap either side of the spacer after the title and new agent.
         room -= Self::DOT + HEADER_ROW_GAP + Self::TITLE_MIN + 2. * HEADER_ROW_GAP + Self::GRIP;
-        if combination {
-            room -= Self::COMBINATION_ICON + HEADER_ROW_GAP;
-        }
         // Each in turn, while there is room; once one does not fit, neither
         // do those after it.
         let mut take = |cost: f32| {
@@ -189,7 +185,7 @@ fn header_hosts(lane: &Lane, room: f32, fleet: &fleet::Fleet) -> AnyElement {
 
 pub(super) fn color_dot(lane: &Lane) -> AnyElement {
     let p = palette();
-    let color = if lane.key == UNLABELLED || lane.key == BACKGROUND {
+    let color = if matches!(lane.kind, LaneKind::Unplaced | LaneKind::Background) {
         p.extra_muted
     } else if let Some(name) = lane.color.as_deref()
         && let Some((fill, _)) = theme::identity_named(name)
@@ -199,6 +195,17 @@ pub(super) fn color_dot(lane: &Lane) -> AnyElement {
         rgb(theme::identity_for(&lane.title).0)
     };
     dot(color)
+}
+
+/// What a lane's header calls it: the tiers after the `named` ones the bars
+/// over it show, or its last tier when they show them all. Its tooltip, tab
+/// and Find keep the whole path.
+pub(super) fn heading(lane: &Lane, named: usize) -> String {
+    if lane.kind != LaneKind::Label || named == 0 || lane.path.is_empty() {
+        return lane.title.clone();
+    }
+    let from = named.min(lane.path.len() - 1);
+    fleet::tiers::title(&lane.path[from..])
 }
 
 /// Whether a background workspace's header in `lane` says "background":
@@ -228,7 +235,7 @@ impl Lanes {
         let counts = lane.bucket_counts();
         let key = lane.key.clone();
         let count = lane.cards.len().to_string();
-        let fit = HeaderFit::for_width(width.as_f32(), lane.is_combination(), count.len());
+        let fit = HeaderFit::for_width(width.as_f32(), count.len());
         // The order is read when clicked, so a header need not redraw each
         // time another lane moves.
         let move_first = {
@@ -369,17 +376,6 @@ impl Lanes {
                     .items_center()
                     .gap(px(HEADER_ROW_GAP))
                     .child(self.lane_dot(lane, width, style))
-                    .when(lane.is_combination(), |row| {
-                        row.child(
-                            div()
-                                .id(eid("lane-combination", &lane.key))
-                                .flex_shrink_0()
-                                .child(ui::icon("layers", 12., p.extra_muted))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Exact label combination").build(window, cx)
-                                }),
-                        )
-                    })
                     // New agent follows the name; a long name truncates
                     // before it rather than pushing it out.
                     .child(
@@ -393,7 +389,7 @@ impl Lanes {
                             .text_color(p.foreground)
                             .hover(|title| title.bg(p.surface3))
                             .tooltip(lane_title_tooltip(&self.core, lane))
-                            .child(lane.title.clone()),
+                            .child(heading(lane, style.named)),
                     )
                     .when(fit.add, |row| row.child(add))
                     .child(div().flex_1())
@@ -489,7 +485,7 @@ mod header_fit_tests {
 
     #[test]
     fn header_controls_go_in_order_as_a_lane_narrows() {
-        let at = |width: f32| HeaderFit::for_width(width, false, 1);
+        let at = |width: f32| HeaderFit::for_width(width, 1);
         let all = HeaderFit {
             count: true,
             add: true,

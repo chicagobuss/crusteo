@@ -1,4 +1,4 @@
-//! Creating, deleting and relabelling agents from a phone, end to end:
+//! Creating, deleting and placing agents from a phone, end to end:
 //! the form's choices, and each action sending exactly the daemon requests
 //! crusteo sends for it, and nothing off Reef's list.
 
@@ -43,8 +43,8 @@ fn writes(daemon: &FakeDaemon) -> Vec<String> {
         .collect()
 }
 
-/// Everything the daemon got was on Reef's list, or an agent's labels and
-/// nothing more, and it refused nothing.
+/// Everything the daemon got was on Reef's list, or an agent's labels or
+/// tiers and nothing more, and it refused nothing.
 fn only_listed(daemon: &FakeDaemon) {
     for kind in daemon.requests() {
         assert!(
@@ -56,27 +56,19 @@ fn only_listed(daemon: &FakeDaemon) {
     }
     for write in daemon.writes() {
         if write["type"] == "update_agent_request" {
-            assert!(reef::upstream::labels_write(&write), "{write}");
+            assert!(
+                reef::upstream::labels_write(&write) || reef::upstream::tiers_write(&write),
+                "{write}"
+            );
         }
     }
     assert!(daemon.refused().is_empty(), "{:?}", daemon.refused());
 }
 
-/// The label ids an agent's labels value names, read back by name from a
-/// phone's colours (by id → name and colour).
-fn label_names(phone: &Phone, value: &Value) -> Vec<String> {
-    let text = value.as_str().unwrap_or_default();
-    let list = text
-        .strip_prefix("v1:")
-        .unwrap_or_else(|| panic!("{value}"));
-    (list.split(',').filter(|id| !id.is_empty()))
-        .map(|id| {
-            let label = &phone.labels[id];
-            label["name"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{id} in {}", phone.labels))
-                .to_string()
-        })
+/// The places a phone has been told of, by name.
+fn places(phone: &Phone) -> Vec<String> {
+    (phone.tiers["places"].as_array().into_iter().flatten())
+        .map(|place| place["label"].as_str().unwrap().to_string())
         .collect()
 }
 
@@ -182,13 +174,13 @@ async fn the_form_reads_the_providers_again_once_the_host_says_they_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn creating_sends_one_create_request_carrying_the_agents_labels() {
+async fn creating_sends_one_create_request_carrying_the_agents_tiers() {
     let (daemon, mut phone) = fleet().await;
     let answer = act(
         &mut phone,
         json!({"action": "create", "host": "example-a", "provider": "claude",
                "model": "claude-sonnet-5", "mode": "plan", "workspace": "wks_a_3",
-               "labels": ["docs", "Billing"], "text": "Write the changelog.",
+               "tiers": ["Docs", " release  notes "], "text": "Write the changelog.",
                "message_id": "msg-new"}),
     )
     .await;
@@ -196,30 +188,24 @@ async fn creating_sends_one_create_request_carrying_the_agents_labels() {
     let agent = answer["agent"].as_str().unwrap().to_string();
     assert_eq!(answer["host"], "example-a");
     assert_eq!(answer["key"], format!("example-a/{agent}"));
-    assert!(answer.get("labels_error").is_none(), "{answer}");
     assert_eq!(writes(&daemon), ["agent.create.request"]);
     let sent = &daemon.writes()[0];
-    let labels = sent["labels"][fleet::labels::KEY].clone();
     assert_eq!(
         *sent,
         json!({"type": "agent.create.request", "workspaceId": "wks_a_3",
                "config": {"provider": "claude", "cwd": "/home/dev/code/docs",
                           "model": "claude-sonnet-5", "modeId": "plan", "thinkingOptionId": "low"},
-               "labels": {fleet::labels::KEY: labels}, "initialPrompt": "Write the changelog.",
+               "labels": {"crusteo_t1": "Docs", "crusteo_t2": "release notes"},
+               "initialPrompt": "Write the changelog.",
                "clientMessageId": "msg-new", "requestId": sent["requestId"]})
     );
-    // A label the catalog has is that label, matched as crusteo matches
-    // names; a new one is made, in the colour its name picks.
+    // Its place is one a phone can filter by now, with its colour.
     phone
-        .until("the new label's colour", |p| {
-            p.labels.as_object().is_some_and(|l| l.len() == 4)
+        .until("its place", |p| {
+            places(p).contains(&"docs › release notes".to_string())
         })
         .await;
-    assert_eq!(label_names(&phone, &labels), ["docs", "billing"]);
-    let docs = (phone.labels.as_object().unwrap().values())
-        .find(|l| l["name"] == "docs")
-        .unwrap();
-    assert_eq!(docs["color"], reef::lists::label_color("docs", None));
+    assert!(phone.tiers["values"]["docs"]["color"].is_string());
     // The workspace keeps its own.
     assert_eq!(daemon.workspace("wks_a_3").unwrap()["labels"], json!([]));
 
@@ -242,8 +228,8 @@ async fn creating_sends_one_create_request_carrying_the_agents_labels() {
         })
         .await;
     phone
-        .until("its labels", |p| {
-            p.view("c").fields["agent"]["labels"] == json!(["docs", "billing"])
+        .until("its tiers", |p| {
+            p.view("c").fields["agent"]["tiers"] == json!(["docs", "release notes"])
         })
         .await;
     assert!(phone.errors.is_empty(), "{:?}", phone.errors);
@@ -318,6 +304,9 @@ async fn a_create_the_reef_cannot_serve_sends_nothing() {
         (json!({"workspace": null}), "bad_request"),
         (json!({"labels": "billing"}), "bad_request"),
         (json!({"labels": ["   "]}), "bad_request"),
+        (json!({"tiers": "billing"}), "bad_request"),
+        (json!({"tiers": [3]}), "bad_request"),
+        (json!({"tiers": ["x".repeat(65)]}), "bad_request"),
     ] {
         let answer = act(&mut phone, create(extra.clone())).await;
         assert_eq!(answer["ok"], false, "{extra}: {answer}");
@@ -373,7 +362,7 @@ async fn deleting_sends_one_delete_request_and_the_agent_goes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn relabelling_sets_the_agents_own_labels_and_leaves_its_workspace_alone() {
+async fn placing_sets_the_agents_tiers_and_touches_nothing_else() {
     let (daemon, mut phone) = fleet().await;
     phone
         .send(json!({"type": "subscribe", "id": "all", "view": "agents"}))
@@ -381,84 +370,76 @@ async fn relabelling_sets_the_agents_own_labels_and_leaves_its_workspace_alone()
     phone
         .until("the agents", |p| p.keys("all").len() == 5)
         .await;
-    // The orchestrator shares its workspace, and so its billing label,
-    // with another agent; it alone should have infra and a new one.
+    let place = |agent: &str, tiers: Value| json!({"action": "set_tiers", "host": "example-a", "agent": agent, "tiers": tiers});
+    // The orchestrator shares its workspace with another agent; it alone
+    // moves.
     let answer = act(
         &mut phone,
-        json!({"action": "relabel", "host": "example-a", "agent": "agt_a_orch",
-               "labels": ["infra", " Ops   team "]}),
+        place("agt_a_orch", json!(["infra", " Ops   team "])),
     )
     .await;
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(writes(&daemon), ["update_agent_request"]);
     let sent = &daemon.writes()[0];
-    let labels = sent["labels"][fleet::labels::KEY].clone();
     assert_eq!(
         *sent,
         json!({"type": "update_agent_request", "agentId": "agt_a_orch",
-               "labels": {fleet::labels::KEY: labels}, "requestId": sent["requestId"]})
+               "labels": {"crusteo_t1": "infra", "crusteo_t2": "Ops team"},
+               "requestId": sent["requestId"]})
     );
-    phone
-        .until("the new label's colour", |p| {
-            p.labels.as_object().is_some_and(|l| l.len() == 4)
-        })
-        .await;
-    assert_eq!(label_names(&phone, &labels), ["infra", "Ops team"]);
     assert_eq!(
         daemon.workspace("wks_a_1").unwrap()["labels"],
         json!(["billing"])
     );
-    assert_eq!(
-        daemon.agent("agt_a_orch").unwrap()["labels"][fleet::labels::KEY],
-        labels
-    );
-    // Its row shows them; its neighbour still has the workspace's.
+    // Its row shows its tiers; its neighbour has none.
     phone
-        .until("the new labels on its row", |p| {
+        .until("the new tiers on its row", |p| {
             let rows = &p.view("all").parts;
             let row = |key: &str| {
                 rows.iter()
                     .find(|r| r["key"] == key)
-                    .map(|r| r["labels"].clone())
+                    .map(|r| r["tiers"].clone())
             };
-            row("example-a/agt_a_orch") == Some(json!(["infra", "Ops team"]))
-                && row("example-a/agt_a_asks") == Some(json!(["billing"]))
+            row("example-a/agt_a_orch") == Some(json!(["infra", "ops team"]))
+                && row("example-a/agt_a_asks") == Some(Value::Null)
         })
         .await;
+    phone
+        .until("its place", |p| places(p) == ["infra", "infra › ops team"])
+        .await;
 
-    // The same set again, in other words and order: nothing to do.
+    // The same place again, in other words: nothing to do.
     let same = act(
         &mut phone,
-        json!({"action": "relabel", "host": "example-a", "agent": "agt_a_orch",
-               "labels": ["ops team", "INFRA"]}),
+        place("agt_a_orch", json!(["INFRA", "ops team"])),
     )
     .await;
     assert_eq!(same["ok"], true, "{same}");
     assert_eq!(writes(&daemon).len(), 1);
 
-    // None at all is a choice too: no labels, not the workspace's.
-    let none = act(
-        &mut phone,
-        json!({"action": "relabel", "host": "example-a", "agent": "agt_a_asks", "labels": []}),
-    )
-    .await;
-    assert_eq!(none["ok"], true, "{none}");
+    // Up a tier: t2 is cleared, as Paseo cannot remove a label.
+    let up = act(&mut phone, place("agt_a_orch", json!(["infra", null]))).await;
+    assert_eq!(up["ok"], true, "{up}");
     assert_eq!(
         daemon.writes()[1]["labels"],
-        json!({fleet::labels::KEY: "v1:"})
+        json!({"crusteo_t1": "infra", "crusteo_t2": ""})
     );
     phone
-        .until("no labels on its row", |p| {
+        .until("it up a tier", |p| {
             (p.view("all").parts.iter())
-                .any(|r| r["key"] == "example-a/agt_a_asks" && r.get("labels").is_none())
+                .any(|r| r["key"] == "example-a/agt_a_orch" && r["tiers"] == json!(["infra"]))
         })
         .await;
 
     for (bad, code) in [
         (json!({"agent": "agt_a_asks"}), "bad_request"),
-        (json!({"agent": "agt_gone", "labels": ["x"]}), "not_found"),
+        (
+            json!({"agent": "agt_a_asks", "tiers": "infra"}),
+            "bad_request",
+        ),
+        (json!({"agent": "agt_gone", "tiers": ["x"]}), "not_found"),
     ] {
-        let mut action = json!({"action": "relabel", "host": "example-a"});
+        let mut action = json!({"action": "set_tiers", "host": "example-a"});
         for (k, v) in bad.as_object().unwrap() {
             action[k] = v.clone();
         }

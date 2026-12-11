@@ -3,16 +3,18 @@
 
 use fleet::HostId;
 
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::gpui::{
-    AnyElement, App, ClickEvent, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
+use gpui_kit::component::{
+    Icon, Sizable,
+    button::{Button, ButtonVariants},
 };
-
-use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::gpui::{
+    Anchor, AnyElement, App, IntoElement, ParentElement, Pixels, SharedString, StyleRefinement,
+    Styled, div, px, rgb,
+};
 
 use crate::app::Core;
 use crate::theme::{self, palette, size};
+use crate::widgets::agent_details;
 
 use super::*;
 
@@ -51,8 +53,8 @@ pub(super) fn short_path(path: &str) -> String {
 }
 
 /// `agent`'s colour, as an index into LANE_COLORS: the one pinned for it,
-/// else (with coloured lanes on) its first label's lane colour, as Lanes
-/// draws that lane. None for an agent with neither.
+/// else (with coloured lanes on) its tier lane's colour, as Lanes draws
+/// that lane. None for an agent with neither.
 pub fn agent_swatch(core: &Core, host: &HostId, agent: &str, cx: &App) -> Option<usize> {
     let nav = core.nav.read(cx);
     if let Some(index) = nav.agent_color(host, agent) {
@@ -62,28 +64,11 @@ pub fn agent_swatch(core: &Core, host: &HostId, agent: &str, cx: &App) -> Option
         return None;
     }
     let fleet = &core.store.read(cx).fleet;
-    let record = fleet.agent(host, agent)?;
-    let workspace = (record.workspace_id.as_deref()).and_then(|id| fleet.workspace(host, id));
-    let (key, named) = match &fleet.labels {
-        Some(catalog) => {
-            let id = fleet::labels::effective(record, workspace, catalog)
-                .into_iter()
-                .next()?;
-            let label = catalog.get(&id)?;
-            (id.to_string(), Some(label.color.clone()))
-        }
-        None => {
-            let name = workspace?.labels.first()?;
-            let key = fleet::directory::label_key(name);
-            let named = (fleet.host(host)?.directory.labels.iter())
-                .find(|def| fleet::directory::label_key(&def.name) == key)
-                .map(|def| def.color.clone());
-            (key, named)
-        }
-    };
+    let path = fleet::tiers::path(&fleet.agent(host, agent)?.labels);
+    let named = fleet::tiers::lane_color(fleet, &path)?;
     Some(colors::index(
-        &key,
-        named.as_deref(),
+        &fleet::tiers::lane_key(&path),
+        Some(&named),
         &nav.lane_color_choices,
     ))
 }
@@ -108,7 +93,7 @@ pub fn agent_folder(
 }
 
 /// A path with the home folder as `~`, not shortened otherwise.
-pub(super) fn tilde(path: &str) -> String {
+pub fn tilde(path: &str) -> String {
     let home = ["/home/", "/Users/", r"C:\Users\"]
         .iter()
         .find_map(|prefix| {
@@ -121,7 +106,7 @@ pub(super) fn tilde(path: &str) -> String {
 
 /// What hovering a place label says, each part named: the workspace in full
 /// (the label may cut it short), the agent's working directory and branch,
-/// and that a click copies the directory. With neither, the host.
+/// and that a click shows the rest. With neither, the host.
 fn place_hint(
     workspace: Option<&str>,
     folder: Option<&(String, Option<String>)>,
@@ -136,59 +121,92 @@ fn place_hint(
         if let Some(branch) = branch {
             lines.push(format!("Branch: {branch}"));
         }
-        lines.push("Click to copy the working directory".into());
     }
     if lines.is_empty() {
         lines.push(host_name.to_string());
     }
+    lines.push("Click for its details".into());
     lines.join("\n")
 }
 
 /// Where an agent runs, "workspace · host", muted and at most `max` wide. A
 /// long workspace name is cut short, never the host. Hovering names the
 /// workspace in full and the agent's working directory and branch; a click
-/// copies the directory.
+/// opens the agent's details, hanging from `anchor`. `id` is unique to
+/// where it is drawn, as one agent can show in more than one lane.
+#[allow(clippy::too_many_arguments)]
 pub fn place_label(
+    id: SharedString,
     core: &Core,
     host: &HostId,
     agent: &str,
     (workspace, host_name): (Option<String>, String),
     max: Pixels,
+    anchor: Anchor,
     cx: &App,
 ) -> AnyElement {
     let p = palette();
     let folder = agent_folder(core, host, agent, cx);
     let hint = place_hint(workspace.as_deref(), folder.as_ref(), &host_name);
-    let store = core.store.clone();
     let host_part = match workspace {
         Some(_) => format!("\u{a0}· {host_name}"),
         None => host_name,
     };
-    div()
-        .id(SharedString::from(format!("place-{host}-{agent}")))
+    let trigger = Button::new(id.clone())
+        .ghost()
+        .xsmall()
         .min_w(px(0.))
         .max_w(max)
-        .flex()
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_size(size::sm())
+        .flex_shrink(1.)
         .text_color(p.muted)
-        .when(folder.is_some(), |label| {
-            label
-                .cursor_pointer()
-                .hover(move |style| style.text_color(p.foreground))
-        })
-        .children(workspace.map(|workspace| div().min_w(px(0.)).truncate().child(workspace)))
-        .child(div().flex_shrink_0().child(host_part))
-        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-        .on_click(move |_: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-            if let Some((folder, _)) = &folder {
-                cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(folder.clone()));
-                store.update(cx, |store, cx| store.toast(format!("Copied {folder}"), cx));
-            }
-        })
-        .into_any_element()
+        .tooltip(hint)
+        .child(
+            div()
+                .min_w(px(0.))
+                .flex()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(size::sm())
+                .children(
+                    workspace.map(|workspace| div().min_w(px(0.)).truncate().child(workspace)),
+                )
+                .child(div().flex_shrink_0().child(host_part)),
+        );
+    agent_details::popover(
+        SharedString::from(format!("{id}-details")),
+        core,
+        host,
+        agent,
+        anchor,
+        trigger,
+    )
+    .trigger_style(
+        StyleRefinement::default()
+            .min_w(px(0.))
+            .max_w(max)
+            .flex_shrink(1.),
+    )
+    .into_any_element()
+}
+
+/// An info button that opens `agent`'s details, for a card whose bar has no
+/// place label to click (one inside its workspace's box).
+pub fn details_button(id: SharedString, core: &Core, host: &HostId, agent: &str) -> AnyElement {
+    let trigger = Button::new(id.clone())
+        .icon(Icon::empty().path("icons/info.svg"))
+        .ghost()
+        .xsmall()
+        .tooltip("Agent details")
+        .accessibility_label("Agent details");
+    agent_details::popover(
+        SharedString::from(format!("{id}-details")),
+        core,
+        host,
+        agent,
+        Anchor::TopRight,
+        trigger,
+    )
+    .into_any_element()
 }
 
 /// A bar tinted with LANE_COLORS[`index`] over `surface`, as a lane header is.
@@ -243,17 +261,20 @@ mod path_tests {
                 "buildbox"
             ),
             "Paseo workspace: shop-checkout-and-a-long-name\nWorking directory: ~/code\n\
-             Branch: fix-retry\nClick to copy the working directory"
+             Branch: fix-retry\nClick for its details"
         );
         let no_branch = ("/srv/app".to_string(), None);
         assert_eq!(
             super::place_hint(None, Some(&no_branch), "buildbox"),
-            "Working directory: /srv/app\nClick to copy the working directory"
+            "Working directory: /srv/app\nClick for its details"
         );
         assert_eq!(
             super::place_hint(Some("shop"), None, "buildbox"),
-            "Paseo workspace: shop"
+            "Paseo workspace: shop\nClick for its details"
         );
-        assert_eq!(super::place_hint(None, None, "buildbox"), "buildbox");
+        assert_eq!(
+            super::place_hint(None, None, "buildbox"),
+            "buildbox\nClick for its details"
+        );
     }
 }

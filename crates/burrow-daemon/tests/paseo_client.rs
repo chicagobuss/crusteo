@@ -159,7 +159,7 @@ async fn crusteo_client_connects_and_bootstraps() {
 
     // Something burrow does not implement yet.
     let refused = client
-        .request(json!({"type": "checkout_status_request", "cwd": "/tmp"}))
+        .request(json!({"type": "checkout.worktrees.list.request", "cwd": "/tmp"}))
         .await;
     assert!(
         matches!(&refused, Err(Error::Rpc { code: Some(code), .. }) if code == "unknown_schema"),

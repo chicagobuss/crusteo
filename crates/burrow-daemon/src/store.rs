@@ -284,6 +284,12 @@ pub enum StoreEvent {
         plain: Value,
         compact: Value,
     },
+    /// An agent's queue changed (`agent.queue.update`), as its cell
+    /// published it under its own lock, in its own sequence.
+    Queue {
+        agent_id: String,
+        change: crate::agents::QueueChange,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -441,6 +447,12 @@ impl Store {
                 snapshot.status = AgentStatus::Closed;
                 snapshot.active_turn = None;
             }
+            // A permission or question was asked by a CLI that is gone: one
+            // a daemon that stopped cleanly let go of it, but one that was
+            // killed (out of memory, say) saved it pending. Nothing can
+            // answer it now; kept, the agent would read as asking for good,
+            // and an answer would find no request.
+            snapshot.pending_permissions.clear();
             let id = snapshot.id.clone();
             store.agents.upsert(&id, snapshot);
         }
@@ -457,6 +469,15 @@ impl Store {
 
     pub fn set_provider_config(&mut self, agent_id: &str, config: Value) {
         self.provider_configs.insert(agent_id.to_string(), config);
+    }
+
+    /// [`set_provider_config`](Self::set_provider_config), saved with the
+    /// agent's record now, its snapshot as it is (nothing is published).
+    pub fn save_provider_config(&mut self, agent_id: &str, config: Value) {
+        self.set_provider_config(agent_id, config);
+        if let Some(agent) = self.agent(agent_id).cloned() {
+            self.save_agent(&agent);
+        }
     }
 
     fn save_projects(&self) {
@@ -846,12 +867,16 @@ impl Store {
     }
 
     /// Makes an agent's timeline resident: read from disk, or started empty.
+    /// One that cannot be read is started empty too, its file kept aside.
     pub fn ensure_timeline(&mut self, agent_id: &str) -> Option<&Timeline> {
         self.agent(agent_id)?;
         if !self.timelines.contains_key(agent_id) {
             let loaded = match &self.persist {
                 Some(persist) => persist.load_timeline(agent_id).unwrap_or_else(|err| {
-                    tracing::warn!(agent_id, %err, "unreadable timeline; starting a new epoch");
+                    tracing::warn!(
+                        agent_id, %err,
+                        "unreadable timeline; keeping it aside and starting a new epoch"
+                    );
                     None
                 }),
                 None => None,
@@ -879,9 +904,22 @@ impl Store {
         timestamp: String,
     ) -> Option<StoreEvent> {
         let provider = self.agent(agent_id)?.provider.clone();
+        self.append_timeline_of(agent_id, &provider, item, turn_id, timestamp)
+    }
+
+    /// [`append_timeline`](Self::append_timeline), the row written by
+    /// `provider`: a provider switch's marker is the new provider's.
+    pub fn append_timeline_of(
+        &mut self,
+        agent_id: &str,
+        provider: &str,
+        item: Value,
+        turn_id: Option<String>,
+        timestamp: String,
+    ) -> Option<StoreEvent> {
         self.ensure_timeline(agent_id)?;
         let timeline = self.timelines.get_mut(agent_id)?;
-        let row = timeline.append(&provider, item, turn_id, timestamp);
+        let row = timeline.append(provider, item, turn_id, timestamp);
         if let Some(persist) = &self.persist {
             persist.rows(agent_id, vec![row.clone()]);
         }
@@ -893,10 +931,20 @@ impl Store {
     }
 
     /// `fetch_agent_request` lookup: a full id, a unique id prefix, or an
-    /// exact title, among active agents first, then archived ones.
+    /// exact title, among active agents first, then archived ones. A key
+    /// shaped like a whole agent id names only that agent: when no agent has
+    /// it, nothing matches, as in Paseo (`resolveAgentIdentifier`), rather
+    /// than a prefix or a title.
     pub fn find_agent(&self, key: &str) -> Option<&AgentSnapshot> {
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
         if let Some(agent) = self.agent(key) {
             return Some(agent);
+        }
+        if is_full_agent_id(key) {
+            return None;
         }
         let all = || {
             self.agents
@@ -910,6 +958,17 @@ impl Store {
         }
         all().find(|agent| agent.title.as_deref() == Some(key))
     }
+}
+
+/// Whether `key` has the shape of a whole agent id, Paseo's
+/// `FULL_AGENT_ID_PATTERN`: hex in groups of 8-4-4-4-12, either case.
+pub fn is_full_agent_id(key: &str) -> bool {
+    let groups: Vec<&str> = key.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// `deriveAgentStateBucket`.

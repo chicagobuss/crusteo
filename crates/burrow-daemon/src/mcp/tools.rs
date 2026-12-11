@@ -75,38 +75,15 @@ const HOST_TOOLS: &[&str] = &[
 
 const NOTIFY_GUIDANCE: &str = "You will get notified when the prompted agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives.";
 
-/// Registers `caller`'s finish notice for a prompt it sent, once the
-/// prompt's own turn is under way: a queued one first waits behind the turn
-/// it was queued behind, whose end is not the caller's news. When a stop
-/// drops it instead, the caller is told that.
-async fn notify_when_started(daemon: Arc<Daemon>, caller: String, sent: agents::Delivered) {
-    let mut turn = sent.turn_id.clone();
-    if matches!(sent.delivery, agents::Delivery::Queued { .. }) {
-        match agents::wait_started(&daemon, &sent.agent_id, &sent.message_id, None).await {
-            agents::Waited::Started { turn: started } => turn = started,
-            agents::Waited::TimedOut => return,
-            agents::Waited::Dropped => {
-                let body = format!(
-                    "Your queued message to agent {} was dropped: the agent was stopped, closed or restarted before it got to it.",
-                    sent.agent_id
-                );
-                let told =
-                    agents::send_notice(&daemon, &caller, &sent.agent_id, "closed", &body).await;
-                if let Err(error) = told {
-                    tracing::warn!(caller, %error, "a dropped message's notice was not delivered");
-                }
-                return;
-            }
-        }
-    }
-    finish::register(&daemon, &caller, &sent.agent_id, turn);
-}
-
 type Outcome = Result<Value, String>;
 
 /// Runs tool `name` for `caller` (an agent's id, or none for a top-level
 /// client).
 pub async fn call(daemon: &Arc<Daemon>, caller: Option<&str>, name: &str, args: Value) -> Outcome {
+    // Find's, through the Reef; its `host` is a filter, not where it runs.
+    if matches!(name, crate::find::SEARCH_TOOL | crate::find::ASK_TOOL) {
+        return crate::find::tool(daemon, name, &args).await;
+    }
     let cx = Cx { daemon, caller };
     // Another host's, by its server id: run there, through the Reef. One
     // that names this host runs here, as if none were given.
@@ -183,13 +160,13 @@ async fn here(cx: Cx<'_>, name: &str, args: Value) -> Outcome {
         "update_agent" => {
             let args: UpdateAgentArgs = parse(args)?;
             agents::until_provider_of(daemon, &args.agent_id).await;
-            cx.update_agent(args)
+            cx.update_agent(args).await
         }
         "rename_workspace" => cx.rename_workspace(parse(args)?),
         "set_agent_mode" => {
             let SetMode { agent_id, mode_id } = parse(args)?;
             agents::until_provider_of(daemon, &agent_id).await;
-            agents::configure(daemon, &agent_id, Setting::Mode(mode_id.clone()))?;
+            agents::configure(daemon, &agent_id, Setting::Mode(mode_id.clone()), None).await?;
             Ok(json!({"success": true, "newMode": mode_id}))
         }
         "list_pending_permissions" => Ok(cx.pending_permissions()),
@@ -213,7 +190,13 @@ async fn here(cx: Cx<'_>, name: &str, args: Value) -> Outcome {
         "list_models" => cx.list_models(parse(args)?),
         // Burrow has no agent profiles (Paseo's `agentProfiles` setting).
         "list_profiles" => Ok(json!({"profiles": []})),
-        "inspect_provider" => cx.inspect_provider(parse(args)?),
+        "inspect_provider" => {
+            let args: InspectProviderArgs = parse(args)?;
+            if let Ok((provider, _)) = provider_model(&args.provider) {
+                crate::discovery::recheck_if_unavailable(daemon, &provider).await;
+            }
+            cx.inspect_provider(args)
+        }
         "create_schedule" => cx.create_schedule(parse(args)?),
         "create_heartbeat" => cx.create_heartbeat(parse(args)?),
         "delete_heartbeat" => {
@@ -904,7 +887,14 @@ impl Cx<'_> {
             fields.remove("serverId");
         }
         args["verbose"] = true.into();
-        let listed = fleet_agents(self.daemon, args).await?;
+        let mut listed = fleet_agents(self.daemon, args).await?;
+        // A fleet list cut to its limit says so, as a host's does.
+        if let Some(more) = crate::commands::cut_short(&listed) {
+            listed["note"] = format!(
+                "{more} more agents in the fleet: pass a larger limit, or narrow by workspaceLabels or statuses."
+            )
+            .into();
+        }
         Ok(if verbose { listed } else { compacted(listed) })
     }
 
@@ -1124,7 +1114,7 @@ impl Cx<'_> {
             workspace_id,
             labels,
             initial_prompt: Some(prompt),
-            client_message_id: None,
+            client_message_id: Some(uuid::Uuid::new_v4().to_string()),
             images: Vec::new(),
             system_prompt: None,
             env: BTreeMap::new(),
@@ -1134,11 +1124,39 @@ impl Cx<'_> {
             mode_from_caller: true,
             unattended: false,
         };
-        let agent = agents::create(self.daemon, request).await?;
-        if let (true, Some(caller)) = (notify, self.caller) {
-            finish::register(self.daemon, caller, &agent.id, None);
-        }
-        let guidance = if notify {
+        // The caller's subscription to its child, saved once the child
+        // exists and before its first prompt goes, pending until it went;
+        // it stops reporting once the child is detached from the caller
+        // (Paseo's creation, `create.ts:198-221` at v0.19.1; Codex's M6b
+        // review 17).
+        // Accepted from where the child's CLI took the first prompt up.
+        let daemon = self.daemon;
+        let first = request.client_message_id.clone().unwrap_or_default();
+        let made = |child: &str| match (notify, self.caller) {
+            (true, Some(caller)) => {
+                let registered = finish::register(daemon, (caller, child, None), None, true, true);
+                registered.map(|registration| Some((registration, child.to_string())))
+            }
+            _ => Ok(None),
+        };
+        type Made = Option<(finish::Registration, String)>;
+        // Whether the first prompt went, so a notice is promised only then
+        // (Paseo's `initialPromptStarted`, `paseo-tools.ts:1809-1813`;
+        // Codex's M6c review 28).
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let sent = |registration: Made, went: bool| {
+            started.store(went, std::sync::atomic::Ordering::SeqCst);
+            match (registration, went) {
+                (Some((registration, child)), true) => {
+                    registration.accept_on_dispatch(daemon, &child, &first);
+                }
+                (Some((registration, _)), false) => registration.reject(daemon),
+                (None, _) => {}
+            }
+        };
+        let agent = agents::create_then(self.daemon, request, made, sent).await?;
+        let started = started.load(std::sync::atomic::Ordering::SeqCst);
+        let guidance = if notify && self.caller.is_some() && started {
             "You will get notified when the created agent finishes, errors, or needs permission. Do not poll for status; continue with other work until the notification arrives."
         } else {
             "Creation acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs."
@@ -1161,17 +1179,21 @@ impl Cx<'_> {
         if !exists {
             return self.route_prompt(&args, None).await;
         }
-        if let Some(mode) = &args.session_mode {
+        // A mode the agent cannot take fails the call, before anything is
+        // sent (an interrupt is sent in the background). One it can is the
+        // prompt's: the agent is in it when the prompt's turn begins.
+        let mode = args.session_mode.clone().filter(|mode| !mode.is_empty());
+        if let Some(mode) = &mode {
             agents::until_provider_of(self.daemon, &args.agent_id).await;
-            agents::configure(self.daemon, &args.agent_id, Setting::Mode(mode.clone()))?;
+            agents::check_mode(self.daemon, &args.agent_id, mode)?;
         }
-        let busy = agents::Busy::parse(args.active_turn_behavior.as_deref(), self.caller.is_some());
-        let behavior = match busy {
-            agents::Busy::Auto => "auto",
-            agents::Busy::Steer => "steer",
-            agents::Busy::Queue => "queue",
-            agents::Busy::Interrupt => "interrupt",
-        };
+        let asked = args.active_turn_behavior.as_deref();
+        let busy = agents::Busy::parse(asked, self.caller.is_some())?;
+        // Other clients steer or interrupt (`ActiveTurnBehaviorSchema`).
+        if self.caller.is_none() && busy == agents::Busy::Queue {
+            return Err("activeTurnBehavior must be steer or interrupt".into());
+        }
+        let behavior = busy.name();
         let notify = self.caller.is_some() && args.notify_on_finish.unwrap_or(true);
         let status = |cx: &Self| {
             cx.daemon
@@ -1189,23 +1211,31 @@ impl Cx<'_> {
                 &args.prompt,
                 None,
                 Vec::new(),
-                Some(behavior),
+                agents::Asks {
+                    behavior: Some(behavior),
+                    mode: mode.as_deref(),
+                    ..agents::Asks::default()
+                },
                 None,
             )
             .await?;
+            // Still waiting: the queued receipt (`formatQueuedResponse`,
+            // `paseo-tools.ts:2154-2171` at v0.19.1).
+            if let (agents::Delivery::Queued, Some(receipt)) = (&sent.delivery, &sent.receipt) {
+                return Ok(json!({
+                    "success": true, "deliveryStatus": "queued", "messageId": sent.message_id,
+                    "activeTurnBehavior": receipt.behavior, "status": status(self),
+                    "guidance": receipt.guidance,
+                }));
+            }
             let disposition = match sent.delivery {
                 agents::Delivery::Steered => "steered",
-                agents::Delivery::Queued { .. } => "queued",
                 _ => "turn_started",
             };
-            let mut receipt = json!({
+            return Ok(json!({
                 "success": true, "disposition": disposition, "status": status(self),
                 "guidance": "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.",
-            });
-            if let agents::Delivery::Queued { position } = sent.delivery {
-                receipt["queuePosition"] = position.into();
-            }
-            return Ok(receipt);
+            }));
         };
         let target = self.target(&args.agent_id);
         let message_id = uuid::Uuid::new_v4().to_string();
@@ -1216,98 +1246,71 @@ impl Cx<'_> {
             args.prompt.clone(),
             message_id.clone(),
         );
-        // An earlier prompt's notice waits for the turn this one cuts off or
-        // steers into: drop it first, or the cut-off turn's end tells the
-        // caller "finished". A queued prompt leaves it: that turn ends first.
-        let cuts_in = matches!(busy, agents::Busy::Interrupt | agents::Busy::Steer);
+        // The caller's subscription to the child, saved before the prompt is
+        // sent and pending until the child takes the prompt up; then it
+        // replaces the pair's earlier ones (`paseo-tools.ts:2134-2156` at
+        // v0.19.1).
         let child = self
             .daemon
             .read(|store| store.find_agent(&args.agent_id).map(|a| a.id.clone()));
-        if let (true, true, Some(child)) = (notify, cuts_in, &child) {
-            finish::forget(self.daemon, &caller, child);
-        }
-        let deliver = async move {
-            let sent = agents::send(
-                &daemon,
-                &agent,
-                &prompt,
-                Some(id),
-                Vec::new(),
-                Some(behavior),
-                Some(&caller),
-            )
-            .await;
-            if let Ok(sent) = &sent
-                && notify
-            {
-                tokio::spawn(notify_when_started(daemon.clone(), caller, sent.clone()));
-            }
-            sent
+        let watched = child.filter(|_| notify);
+        let registration = match &watched {
+            Some(child) => Some((
+                finish::register(self.daemon, (&caller, child, None), Some(&id), false, true)?,
+                child.clone(),
+            )),
+            None => None,
         };
-        // Replacing a turn waits for it to end, and the caller may be the
-        // agent whose turn it is: that one is delivered in the background,
-        // and a calling agent that wants the notice told if it fails, since
-        // its receipt said pending.
-        if busy == agents::Busy::Interrupt {
-            // The notice names the agent by its id, which a name or prefix
-            // given here is not.
-            let agent = (target["agentId"].as_str()).unwrap_or(&args.agent_id);
-            let (daemon, caller, agent) = (
-                self.daemon.clone(),
-                self.caller.map(str::to_string),
-                agent.to_string(),
-            );
-            tokio::spawn(async move {
-                if let Err(error) = deliver.await {
-                    tracing::warn!(%error, "a tool's message was not delivered");
-                    // Told only when it asked to hear how this ends, as for
-                    // a prompt that is delivered.
-                    if notify && let Some(caller) = caller {
-                        finish::undelivered(&daemon, &caller, &agent, &error).await;
-                    }
-                }
-            });
-            let mut guidance = format!(
-                "Replacing {}'s running turn, if any, with this prompt.",
-                target["title"].as_str().unwrap_or("the agent")
-            );
-            if notify {
-                guidance = format!("{guidance} {NOTIFY_GUIDANCE}");
+        // Answered at admission, once the message is saved, as Paseo 0.19.1
+        // answers an agent (`paseo-tools.ts:2173-2192`): the response says
+        // what the message will do, and its guidance how to change that.
+        // The interrupt and the turn it starts follow in the background.
+        let sent = agents::send(
+            &daemon,
+            &agent,
+            &prompt,
+            Some(id.clone()),
+            Vec::new(),
+            agents::Asks {
+                behavior: Some(behavior),
+                mode: mode.as_deref(),
+                at_admission: true,
+                ..agents::Asks::default()
+            },
+            Some(&caller),
+        )
+        .await;
+        let sent = match (sent, registration) {
+            (Ok(sent), Some((registration, child))) => {
+                registration.accept_on_dispatch(self.daemon, &child, &id);
+                sent
             }
-            return Ok(json!({
-                "success": true, "deliveryStatus": "pending", "disposition": "interrupting",
-                "messageId": message_id, "target": target, "status": status(self),
-                "guidance": guidance,
-            }));
-        }
-        let sent = deliver.await?;
-        let name = target["title"].as_str().unwrap_or("The agent").to_string();
-        let mut guidance = match sent.delivery {
-            agents::Delivery::Steered => format!("Delivered into {name}'s running turn."),
-            agents::Delivery::Queued { position } => format!(
-                "{name} is mid-turn and its provider cannot take a message into a running turn, so this waits behind it ({}) and starts when that turn ends. To cut the turn off instead, send again with activeTurnBehavior \"interrupt\".",
-                if position == 1 {
-                    "next in line".to_string()
-                } else {
-                    format!("number {position} in line")
-                }
-            ),
-            agents::Delivery::Duplicate => "Already delivered.".to_string(),
-            _ => format!("Started a turn on {name}."),
+            (Ok(sent), None) => sent,
+            (Err(error), Some((registration, _))) => {
+                registration.reject(self.daemon);
+                return Err(error);
+            }
+            (Err(error), None) => return Err(error),
+        };
+        // Paseo's queued response has no `disposition`: its schema allows
+        // only `turn_started`, `out_of_band` and `steered` there
+        // (`paseo-tools.ts:2108-2116`, `formatQueuedResponse`).
+        let mut result = json!({
+            "success": true, "messageId": message_id, "target": target, "status": status(self),
+        });
+        let mut guidance = match &sent.receipt {
+            Some(receipt) => {
+                result["deliveryStatus"] = "queued".into();
+                result["activeTurnBehavior"] = receipt.behavior.into();
+                receipt.guidance.clone()
+            }
+            None => "Already delivered.".to_string(),
         };
         if notify {
             guidance = format!("{guidance} {NOTIFY_GUIDANCE}");
         }
-        let mut receipt = json!({
-            "success": true,
-            "deliveryStatus": if matches!(sent.delivery, agents::Delivery::Queued { .. }) { "queued" } else { "delivered" },
-            "disposition": sent.delivery.name(), "messageId": message_id, "target": target,
-            "status": status(self), "guidance": guidance,
-        });
-        if let agents::Delivery::Queued { position } = sent.delivery {
-            receipt["queuePosition"] = position.into();
-        }
-        Ok(receipt)
+        result["guidance"] = guidance.into();
+        Ok(result)
     }
 
     /// `send_agent_prompt` for an agent not on this host: through the Reef
@@ -1337,61 +1340,97 @@ impl Cx<'_> {
                 args.agent_id
             ));
         }
-        let busy = agents::Busy::parse(args.active_turn_behavior.as_deref(), self.caller.is_some());
-        let behavior = match busy {
-            agents::Busy::Auto => "auto",
-            agents::Busy::Steer => "steer",
-            agents::Busy::Queue => "queue",
-            agents::Busy::Interrupt => "interrupt",
-        };
+        let asked = args.active_turn_behavior.as_deref();
+        let busy = agents::Busy::parse(asked, self.caller.is_some())?;
+        let behavior = busy.name();
         let notify = self.caller.is_some() && args.notify_on_finish.unwrap_or(true);
+        // The prompt's id on the target, and its route's: the caller's
+        // subscription is kept under it, saved before the prompt goes
+        // (Paseo's remote send, `paseo-tools.ts:736-750`, `:854-877`).
+        let route = format!("route-{}", uuid::Uuid::new_v4());
+        let registration = match (notify, self.caller) {
+            (true, Some(caller)) => Some(finish::register_remote(self.daemon, caller, &route)?),
+            _ => None,
+        };
         let mut ask = json!({
             "targetAgentId": args.agent_id, "prompt": args.prompt,
             "sourceAgentId": self.caller, "sourceServerId": self.daemon.config.server_id,
-            "activeTurnBehavior": behavior, "notifyOnFinish": notify,
+            "activeTurnBehavior": behavior, "notifyOnFinish": notify, "messageId": route,
         });
         // A Reef from before this ignores it, and looks everywhere.
         if let Some(server) = server {
             ask["serverId"] = server.into();
         }
-        let routed = (self.daemon.router)
+        let asked = (self.daemon.router)
             .ask(burrow_protocol::routing::op::ROUTE_PROMPT, ask)
-            .await
-            .map_err(|r| refused(&Reach::On, Some(&r)))?;
+            .await;
+        let routed = match (asked, &registration) {
+            (Ok(routed), _) => routed,
+            // The target's host did not answer, and may have taken it: the
+            // subscription stays, as Paseo's does when a remote send's
+            // answer is lost.
+            (Err(refusal), Some(registration))
+                if refusal.code == burrow_protocol::routing::code::UNCERTAIN =>
+            {
+                let detail = &refusal.detail;
+                match (detail["agentId"].as_str(), detail["serverId"].as_str()) {
+                    (Some(child), Some(server)) if !server.is_empty() => {
+                        let caller = self.caller.unwrap_or_default();
+                        let followed = detail["followed"] != false;
+                        registration.accept_remote(self.daemon, caller, child, server, followed);
+                    }
+                    _ => registration.reject(self.daemon),
+                }
+                return Err(refused(&Reach::On, Some(&refusal)));
+            }
+            (Err(refusal), registration) => {
+                if let Some(registration) = registration {
+                    registration.reject(self.daemon);
+                }
+                return Err(refused(&Reach::On, Some(&refusal)));
+            }
+        };
+        // The target host's receipt, through the Reef, as a local one reads
+        // (Paseo 0.19.1's queued response; `paseo-tools.ts:2154-2171`).
         let target = routed["target"].clone();
         let name = target["title"].as_str().unwrap_or("The agent");
         let host = target["host"].as_str().unwrap_or("another host");
-        let disposition = routed["disposition"].as_str().unwrap_or("started");
-        let position = routed["queuePosition"].as_u64().unwrap_or(1);
-        let mut guidance = match disposition {
-            "steered" => format!("Delivered into {name}'s running turn, on {host}."),
-            "queued" => format!(
-                "{name} (on {host}) is mid-turn and its provider cannot take a message into a running turn, so this waits behind it ({}) and starts when that turn ends. To cut the turn off instead, send again with activeTurnBehavior \"interrupt\".",
-                if position == 1 {
-                    "next in line".to_string()
-                } else {
-                    format!("number {position} in line")
-                }
-            ),
-            "interrupting" => format!("Replacing {name}'s running turn, if any, on {host}."),
-            "duplicate" => "Already delivered.".to_string(),
-            _ => format!("Started a turn on {name}, on {host}."),
+        let mut receipt = json!({
+            "success": true, "messageId": routed["messageId"], "target": target,
+            "status": routed["status"].as_str().unwrap_or("running"),
+        });
+        let mut guidance = match routed["guidance"].as_str() {
+            Some(guidance) => {
+                receipt["deliveryStatus"] = routed["deliveryStatus"].clone();
+                receipt["activeTurnBehavior"] = routed["activeTurnBehavior"].clone();
+                format!("{guidance} ({name} is on {host}.)")
+            }
+            // A host without receipts started a turn with it.
+            None => {
+                receipt["disposition"] = "turn_started".into();
+                format!("Started a turn on {name}, on {host}.")
+            }
         };
         if notify {
             guidance = format!("{guidance} {NOTIFY_GUIDANCE}");
         }
-        let delivery = match disposition {
-            "queued" => "queued",
-            "interrupting" => "pending",
-            _ => "delivered",
-        };
-        let mut receipt = json!({
-            "success": true, "deliveryStatus": delivery, "disposition": disposition,
-            "messageId": routed["messageId"], "target": target,
-            "status": routed["status"].as_str().unwrap_or("running"), "guidance": guidance,
-        });
-        if disposition == "queued" {
-            receipt["queuePosition"] = position.into();
+        receipt["guidance"] = guidance.into();
+        // The caller's subscription to its child on the other host, now
+        // that host took the prompt: it is the caller's pending work until
+        // the Reef's notice ends it. A Reef that does not say the host
+        // leaves none.
+        let child = target["agentId"].as_str();
+        let child_server = (routed["targetServerId"].as_str()).filter(|s| !s.is_empty());
+        if let Some(registration) = registration {
+            match (child, child_server) {
+                (Some(child), Some(server)) => {
+                    let caller = self.caller.unwrap_or_default();
+                    // A Reef from before this says nothing: it follows it.
+                    let followed = routed["followed"] != false;
+                    registration.accept_remote(self.daemon, caller, child, server, followed);
+                }
+                _ => registration.reject(self.daemon),
+            }
         }
         Ok(receipt)
     }
@@ -1472,17 +1511,23 @@ impl Cx<'_> {
             .max()
             .unwrap_or(0)
         };
+        // A stopped CLI (`closed`) ranks as idle, as the lists show it.
         let rank = |status: AgentStatus| match status {
             AgentStatus::Running => 0,
             AgentStatus::Initializing => 1,
-            AgentStatus::Idle => 2,
+            AgentStatus::Idle | AgentStatus::Closed => 2,
             AgentStatus::Error => 3,
-            AgentStatus::Closed => 4,
         };
         agents.retain(|a| {
             cwd.as_ref()
                 .is_none_or(|cwd| a.cwd == *cwd || Path::new(&a.cwd).starts_with(cwd))
-                && (args.statuses.as_ref()).is_none_or(|s| s.is_empty() || s.contains(&a.status))
+                // `idle` also finds an agent whose CLI is stopped (Paseo's
+                // `closed`): the lists show it as idle.
+                && (args.statuses.as_ref()).is_none_or(|s| {
+                    s.is_empty()
+                        || s.contains(&a.status)
+                        || (a.status == AgentStatus::Closed && s.contains(&AgentStatus::Idle))
+                })
                 && (a.archived_at.is_none() || activity(a) >= since)
         });
         agents.sort_by(|a, b| {
@@ -1494,6 +1539,9 @@ impl Cx<'_> {
         // the rest behind `verbose: true`.
         let verbose = args.verbose.unwrap_or(false);
         let now = time::OffsetDateTime::now_utc();
+        // How many matched before the limit, so a list cut short says so
+        // (and a Reef can add up the fleet's).
+        let total = agents.len();
         let items: Vec<Value> = (agents.iter().take(limit))
             .map(|a| {
                 let model = (a.runtime_info.as_ref())
@@ -1519,7 +1567,14 @@ impl Cx<'_> {
                 }
             })
             .collect();
-        Ok(json!({"agents": items}))
+        let mut listed = json!({"agents": items, "total": total});
+        if let Some(more) = crate::commands::cut_short(&listed) {
+            listed["note"] = format!(
+                "{more} more agents match: pass a larger limit, or narrow by cwd, workspaceLabels or statuses."
+            )
+            .into();
+        }
+        Ok(listed)
     }
 
     async fn cancel_agent(&self, args: AgentId) -> Outcome {
@@ -1533,19 +1588,20 @@ impl Cx<'_> {
         Ok(json!({"success": running}))
     }
 
-    fn update_agent(&self, args: UpdateAgentArgs) -> Outcome {
+    async fn update_agent(&self, args: UpdateAgentArgs) -> Outcome {
         let settings = args.settings.unwrap_or_default();
         if settings.features.as_ref().is_some_and(|f| !f.is_empty()) {
             return Err("Provider features are not supported by this host".into());
         }
+        let (daemon, agent) = (self.daemon, &args.agent_id);
         if let Some(mode) = settings.mode_id {
-            agents::configure(self.daemon, &args.agent_id, Setting::Mode(mode))?;
+            agents::configure(daemon, agent, Setting::Mode(mode), None).await?;
         }
         if let Some(model) = settings.model {
-            agents::configure(self.daemon, &args.agent_id, Setting::Model(model))?;
+            agents::configure(daemon, agent, Setting::Model(model), None).await?;
         }
         if let Some(thinking) = settings.thinking_option_id {
-            agents::configure(self.daemon, &args.agent_id, Setting::Thinking(thinking))?;
+            agents::configure(daemon, agent, Setting::Thinking(thinking), None).await?;
         }
         let named = args.name.as_deref().is_some_and(|n| !n.trim().is_empty());
         let labelled = args.labels.as_ref().is_some_and(|l| !l.is_empty());
@@ -1957,6 +2013,10 @@ pub(super) fn curate(items: &[&fleet::timeline::Item], cwd: &str) -> Vec<String>
                 lines.push(format!("[Error] {message}"))
             }
             ItemKind::Compaction { .. } => lines.push("[Compacted]".into()),
+            // As Paseo 0.19.1's activity curator words it.
+            ItemKind::ProviderSwitch { from, to, .. } => {
+                lines.push(format!("[Switched provider: {from} -> {to}]"))
+            }
             _ => {}
         }
     }

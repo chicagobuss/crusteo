@@ -34,7 +34,7 @@ pub const LAYOUT: &str = "layout";
 pub const BARS: [&str; 3] = [TITLE, STRIP, LAYOUT];
 
 /// Items that no longer exist; arrangements drop them.
-const RETIRED: [&str; 1] = ["lanes.keys-hint"];
+const RETIRED: [&str; 2] = ["lanes.keys-hint", "lanes.label-mode"];
 
 /// Whether a bar is one the user made, rather than one of [`BARS`].
 pub fn is_custom(bar: &str) -> bool {
@@ -70,7 +70,8 @@ pub trait ToolbarItem {
         true
     }
     /// Whether it takes the room left in its bar, as the "Needs you" strip
-    /// does.
+    /// does. In the title bar the room it takes still drags the window, so
+    /// such an item occludes what it draws that can be clicked itself.
     fn grows(&self) -> bool {
         false
     }
@@ -438,8 +439,9 @@ pub fn bar_contents(
                         .when(shrinks, |wrapper| wrapper.overflow_hidden())
                         .when(!grows && !shrinks, |wrapper| wrapper.flex_shrink_0())
                         // In the title bar, an item is not a place to drag
-                        // the window from.
-                        .when(occlude, |wrapper| wrapper.occlude())
+                        // the window from; one that grows covers what would
+                        // be, and occludes its own parts ([`ToolbarItem::grows`]).
+                        .when(occlude && !grows, |wrapper| wrapper.occlude())
                         .child(element);
                     Some(wrapper.into_any_element())
                 }

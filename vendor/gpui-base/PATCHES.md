@@ -87,3 +87,13 @@ A Markdown image was clickable only inside a link. When the view sets
 to that handler on a click (`image_link` in text/node.rs, used by both the
 block and the inline-flow image), so the app can open it full size. A view
 without a handler leaves unlinked images unclickable, as upstream.
+
+## Bold and italic text is measured as it paints when lines break
+
+A paragraph with inline code is laid out by the inline flow
+(text/inline_flow.rs), whose line breaking measured all text but code spans in
+the regular body font. Bold runs paint wider than that, so a line ending in or
+after one ran a few pixels past the view and was cut off at its edge.
+`push_text_wrap_fragments` now shapes a run that sets a weight or style as it
+renders, a word at a time (`whitespace_runs`, punctuation kept with its word),
+leaving the spaces between as text the wrapper can break at.

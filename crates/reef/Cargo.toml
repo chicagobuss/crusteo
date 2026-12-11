@@ -14,6 +14,8 @@ path = "src/main.rs"
 serde.workspace = true
 serde_json.workspace = true
 paseo-client.workspace = true
+# The pause points routing's tests arm.
+burrow-protocol.workspace = true
 fleet.workspace = true
 usage-source.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "process"] }
@@ -28,10 +30,16 @@ getrandom = "0.3"
 base64.workspace = true
 # The `http` recording sink posts batches to a service, over HTTPS too.
 ureq.workspace = true
+# Find's built-in index: SQLite with FTS5, compiled in, so Reef needs no
+# database installed.
+rusqlite = { version = "0.37", features = ["bundled"] }
+# Search backends and proxy targets, over HTTP(S). Not through ureq, so that a
+# client hanging up drops the request, and answers are read as they come.
+http-lines.workspace = true
 
 [dev-dependencies]
 # A real burrow in-process, for the actions end to end.
 burrow-daemon.workspace = true
-burrow-provider.workspace = true
+burrow-provider = { workspace = true, features = ["controlled"] }
 # The time `burrow ls` measures ages against, in the fleet test.
 time.workspace = true

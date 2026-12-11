@@ -369,6 +369,7 @@ impl Stress {
             let parent = if a % 4 == 3 { a - 1 } else { 0 };
             agent["parentAgentId"] = json!(format!("agt_{h}_{w}_{parent}"));
         }
+        agent["labels"] = tiers(&mut stable);
         if rng.percent(self.running) {
             agent["status"] = json!("running");
         } else {
@@ -798,6 +799,7 @@ pub fn answer(host: &HostId, message: &Value, fleet: &Fleet) -> Option<Answer> {
                     "payload": {"kind": "upsert", "agent": made}}))],
             ));
         }
+        "update_agent_request" => return update_agent(host, message, fleet),
         // As a daemon without them refuses them.
         "directory_suggestions_request"
         | "project.add.request"
@@ -809,6 +811,46 @@ pub fn answer(host: &HostId, message: &Value, fleet: &Fleet) -> Option<Answer> {
         _ => return None,
     };
     Some((Ok(reply), Vec::new()))
+}
+
+/// An agent's tiers ([`fleet::tiers`]), from its stable roll: most have a
+/// t1 and a t2, some a t3 too, a few none and are unplaced.
+fn tiers(stable: &mut Rng) -> Value {
+    const T1: [&str; 2] = ["home", "work"];
+    const T2: [&str; 5] = ["search", "billing", "docs", "infra", "ux"];
+    let mut labels = serde_json::Map::new();
+    if stable.below(100) < 12 {
+        return Value::Object(labels);
+    }
+    labels.insert("crusteo_t1".into(), json!(T1[stable.below(T1.len())]));
+    labels.insert("crusteo_t2".into(), json!(T2[stable.below(T2.len())]));
+    if stable.below(100) < 10 {
+        labels.insert("crusteo_t3".into(), json!("testing"));
+    }
+    Value::Object(labels)
+}
+
+/// What a synthetic daemon does with `update_agent_request`: its labels
+/// merged into the agent's, as Paseo merges them (an empty value kept, and
+/// read as no label), pushed as the agent's update.
+fn update_agent(host: &HostId, message: &Value, fleet: &Fleet) -> Option<Answer> {
+    let id = message["agentId"].as_str()?;
+    let Some(agent) = fleet.agent(host, id) else {
+        let error = format!("Agent not found: {id}");
+        return Some((Ok(json!({"agentId": id, "error": error})), Vec::new()));
+    };
+    let mut raw = agent.raw.clone();
+    let mut labels = agent.labels.clone();
+    for (key, value) in message["labels"].as_object().into_iter().flatten() {
+        labels.insert(key.clone(), value.clone());
+    }
+    raw["labels"] = Value::Object(labels);
+    raw["updatedAt"] = json!(iso_from_millis(crate::app::store::now_millis()));
+    let push = json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": raw}});
+    Some((
+        Ok(json!({"agentId": id, "error": null})),
+        vec![(host.clone(), push)],
+    ))
 }
 
 /// The agent a synthetic daemon starts in `workspace`.
@@ -825,6 +867,7 @@ fn made_agent(host: &HostId, workspace: &Value, request: &Value, n: u64) -> Valu
         "createdAt": iso_from_millis(now),
         "updatedAt": iso_from_millis(now),
         "status": if prompt.is_empty() { "idle" } else { "running" },
+        "labels": request["labels"].as_object().cloned().unwrap_or_default(),
     })
 }
 

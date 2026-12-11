@@ -20,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::store::time_ago;
 use crate::app::{Core, Tab};
-use crate::layouts::columns::{self, COLUMN_GAP, COLUMNS_PADDING, ColumnWidth, SideScroll, edges};
+use crate::layouts::columns::{self, COLUMNS_PADDING, ColumnWidth, SideScroll, edges};
 use crate::theme::{palette, size};
 use crate::ui;
 
@@ -279,19 +279,21 @@ impl Render for FleetView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let count = self.columns.len();
+        let gap = self.width.gap(cx);
         let width = columns::fit_width(
             self.width.chosen(cx),
             self.width.fit(cx),
             count,
             count,
             px(0.),
+            gap,
             columns::visible_width(&self.side, window),
         );
         let strip = div()
             .id("fleet-columns")
             .size_full()
             .flex()
-            .gap(px(COLUMN_GAP))
+            .gap(gap)
             .p(px(COLUMNS_PADDING))
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
@@ -665,7 +667,7 @@ fn cards(host: &fleet::Host, hide_background: bool) -> Vec<Card> {
                 .map(|w| w.name.clone())
                 .unwrap_or_default(),
             provider: agent.provider_id().to_string(),
-            updated_at: agent.updated_at.clone(),
+            updated_at: agent.activity_at().map(str::to_string),
             bucket: agent.bucket(),
             permission: agent
                 .pending_permissions

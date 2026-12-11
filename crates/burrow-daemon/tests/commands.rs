@@ -48,7 +48,7 @@ async fn the_commands_drive_an_agent_end_to_end() {
         &agent,
         "hello there",
         user,
-        "auto",
+        None,
         Some(None),
         None,
     )
@@ -241,10 +241,7 @@ async fn the_json_lists_the_same_agents_as_the_text_for_each_filter() {
     let text = ls(&[]);
     let keeper7 = keeper_id[..7].to_string();
     assert_eq!(text_ids(&text), vec![keeper7.clone()]);
-    assert!(
-        text.contains("1 hidden (archived); -a shows them"),
-        "{text}"
-    );
+    assert!(text.contains("1 archived hidden; -a shows them"), "{text}");
     assert_eq!(json_ids(&ls(&["--json"]), false), vec![keeper7.clone()]);
     assert_eq!(json_ids(&ls(&["--json", "--brief"]), true), vec![keeper7]);
 

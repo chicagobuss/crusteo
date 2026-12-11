@@ -818,6 +818,7 @@ fn import_agent(
         // Filled from the imported timeline when Burrow next starts.
         last_reply_preview: None,
         cli: None,
+        last_activity_at: None,
     };
     if let Some(prompt) = config.and_then(|c| c.system_prompt.as_deref()) {
         store.set_provider_config(&id, json!({"systemPrompt": prompt}));

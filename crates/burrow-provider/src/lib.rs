@@ -16,9 +16,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(test, feature = "controlled"))]
+pub mod controlled;
 pub mod echo;
-pub mod env;
 pub mod group;
+pub mod owner_only;
 pub mod process;
 pub mod session_bus;
 
@@ -129,6 +131,38 @@ pub struct Image {
     pub mime_type: String,
 }
 
+/// What an adapter calls a turn: the prompt's `turn_id`, or the adapter's
+/// own id for a run it started itself.
+pub type TurnToken = String;
+
+/// Who started a turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// A [`Command::Prompt`] the daemon sent.
+    #[default]
+    Prompt,
+    /// The CLI itself: a background task's report, a hook, a queued
+    /// follow-up it ran on its own.
+    SelfStarted,
+}
+
+/// What became of a [`Command::Steer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerAnswer {
+    /// The message joined the turn it named.
+    Joined,
+    /// The turn it named had already ended, or another one is running.
+    TurnChanged,
+    /// The CLI would not take it into that turn, which still runs, and says
+    /// why: the message is not in the turn. The daemon then replaces the
+    /// turn with the message.
+    Refused(String),
+    /// The steer failed in a way that does not say whether the message is
+    /// in the turn (an error the CLI gave no meaning to). The daemon sends
+    /// it nowhere else, so it is not read twice, and tells its sender.
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Starts a turn.
@@ -139,14 +173,21 @@ pub enum Command {
         images: Vec<Image>,
     },
     /// Adds a message to the running turn. Only sent when
-    /// [`Capabilities::steer`] is set and a turn is running.
+    /// [`Capabilities::steer`] is set and a turn is running. `expected`
+    /// names that turn, when the daemon knows it. Every steer is answered
+    /// with a [`ProviderEvent::Steered`]: the daemon waits for it, or for
+    /// the turn's end, before it says where the message went.
     Steer {
+        expected: Option<TurnToken>,
         message_id: String,
         text: String,
         images: Vec<Image>,
     },
-    /// Cancels the running turn, if any.
-    Interrupt,
+    /// Cancels the running turn, if any. `expected` names the turn the
+    /// daemon means to cancel, when it knows it.
+    Interrupt {
+        expected: Option<TurnToken>,
+    },
     SetMode(String),
     SetModel(Option<String>),
     SetThinking(Option<String>),
@@ -168,8 +209,16 @@ pub enum ProviderEvent {
         model: Option<String>,
     },
     /// A turn began. `turn` is the prompt's turn id, an adapter-made
-    /// autonomous id, or `None`.
-    TurnStarted { turn: Option<String> },
+    /// autonomous id, or `None`; `origin` says who started it.
+    TurnStarted {
+        turn: Option<TurnToken>,
+        origin: Origin,
+    },
+    /// The answer to the [`Command::Steer`] with this `message_id`.
+    Steered {
+        message_id: String,
+        answer: SteerAnswer,
+    },
     /// One canonical timeline row: an `AgentTimelineItem` as JSON
     /// (`assistant_message` delta, `reasoning`, `tool_call` update, `todo`, ...).
     Item { turn: Option<String>, item: Value },
@@ -511,6 +560,15 @@ pub trait Provider: Send + Sync {
     /// refused with it.
     fn unavailable(&self) -> Option<String> {
         None
+    }
+    /// Whether a session opens its provider's side by itself, before any
+    /// prompt (Codex's app-server and ACP agents start their thread at
+    /// once), and says so: [`ProviderEvent::SessionStarted`] once it is up,
+    /// [`ProviderEvent::Exited`] when it could not start. A provider switch
+    /// waits for that before it lets the chat's old session go, as Paseo's
+    /// `createSession` resolves only once the target is up.
+    fn opens_at_start(&self) -> bool {
+        false
     }
     /// The id of the `ordinal`th foreground turn. Paseo's providers name
     /// their own turns: Claude's are `foreground-turn-N`, Codex's

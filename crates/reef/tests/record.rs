@@ -267,6 +267,51 @@ async fn a_turn_is_recorded_scrubbed_and_summed_up() {
     .await;
     assert_eq!(relabelled["workspace"]["labels"], json!([]));
     assert_eq!(relabelled["workspace"]["title"], "shop-checkout");
+
+    // Placed in tiers, its records carry the tiers' values, t1 first and in
+    // the lower case tiers keep, as the lists' chips do.
+    daemon.upsert_agent(fake::agent(
+        AGENT,
+        "wks_rec",
+        "Fix the build",
+        "2026-11-01T12:00:00.000Z",
+        json!({ "labels": { "crusteo.labels": "v1:", "crusteo_t2": "Billing", "crusteo_t1": "Work" } }),
+    ));
+    turn(&daemon, "Tiered now?", "Yes.");
+    let tiered = eventually("the fourth turn", || {
+        let all = records(&log);
+        (all.iter())
+            .find(|r| r["kind"] == "prompt" && r["text"] == "Tiered now?")
+            .cloned()
+    })
+    .await;
+    assert_eq!(tiered["workspace"]["labels"], json!(["work", "billing"]));
+}
+
+#[tokio::test]
+async fn a_plain_sink_that_writes_to_stdout_keeps_taking_records() {
+    let daemon = daemon().await;
+    let dir = Dir::new("chatty");
+    let plain = dir.0.join("plain-out.jsonl");
+    let exe = std::env::current_exe().unwrap();
+    let command = json!([exe, "sink_plugin", "--exact", "--nocapture", "-q"]);
+    dir.write_config(json!({ "follow_all": true, "sinks": [
+        { "name": "plain", "type": "exec", "mode": "plain", "command": command,
+          "env": { "REEF_TEST_SINK_OUT": plain, "REEF_TEST_SINK_CHATTY": "1" },
+          "kinds": ["turn_finished"] } ] }));
+    let _reef = reef(&daemon, &dir).await;
+    eventually("the sink to follow", || {
+        following(&dir, "plain").then_some(())
+    })
+    .await;
+
+    turn(&daemon, "First", "One.");
+    turn(&daemon, "Second", "Two.");
+    turn(&daemon, "Third", "Three.");
+    eventually("every turn past the program's chatter", || {
+        (records(&plain).len() == 3).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -839,7 +884,14 @@ fn sink_plugin() {
             .open(&out)
             .unwrap();
         if message["v"] == "fleet-event/1" {
-            // Plain mode: a bare record.
+            // Plain mode: a bare record. A chatty program says more than
+            // a pipe holds first, as Vector's logs could.
+            if std::env::var_os("REEF_TEST_SINK_CHATTY").is_some() {
+                for n in 0..4000 {
+                    writeln!(stdout, "chatter {n} {}", "x".repeat(100)).unwrap();
+                }
+                stdout.flush().unwrap();
+            }
             writeln!(file, "{message}").unwrap();
             continue;
         }

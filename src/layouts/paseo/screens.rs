@@ -94,11 +94,16 @@ pub struct HostsPane {
     core: Core,
     name: Entity<InputState>,
     endpoint: Entity<InputState>,
+    /// The daemon's password, for one that has one; shown as dots.
+    password: Entity<InputState>,
     /// Why the last address could not be added.
     error: Option<String>,
     /// The host whose Restart was clicked while agents run on it: it asks
     /// once more, saying how many it interrupts.
     confirming: Option<HostId>,
+    /// A redraw is already waiting, so the link line keeps up while this
+    /// pane is on screen.
+    link_tick: bool,
 }
 
 impl HostsPane {
@@ -109,9 +114,35 @@ impl HostsPane {
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. workstation")),
             endpoint: cx
                 .new(|cx| InputState::new(window, cx).placeholder("host:port, or ssh://user@host")),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Password, if it has one")
+                    .masked(true)
+            }),
             error: None,
             confirming: None,
+            link_tick: false,
         }
+    }
+
+    /// Draws again shortly, so a link's age and round trip move while the
+    /// pane is open. The next draw schedules the one after it; once the
+    /// pane is off screen it is not drawn, and the chain stops.
+    fn keep_link_fresh(&mut self, cx: &mut Context<Self>) {
+        if self.link_tick {
+            return;
+        }
+        self.link_tick = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.link_tick = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Restarts `host` at once when nothing runs there, else asks first.
@@ -131,6 +162,9 @@ impl HostsPane {
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_string();
         let endpoint = self.endpoint.read(cx).value().trim().to_string();
+        // Sent in the hello, as Paseo's app sends a host's password.
+        let password = Some(self.password.read(cx).value().trim().to_string())
+            .filter(|password| !password.is_empty());
         if name.is_empty() || endpoint.is_empty() {
             return;
         }
@@ -161,13 +195,15 @@ impl HostsPane {
             id,
             name,
             endpoint: Some(endpoint),
-            password: None,
+            password,
         });
         self.core
             .store
             .update(cx, |store, cx| store.set_hosts(hosts, cx));
         self.name.update(cx, |i, cx| i.set_value("", window, cx));
         self.endpoint
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.password
             .update(cx, |i, cx| i.set_value("", window, cx));
     }
 }
@@ -207,6 +243,12 @@ impl Render for HostsPane {
             // The coding-agent CLIs the host runs; one behind the fleet's
             // newest version is marked.
             let clis = self.core.store.read(cx).cli_rows(host.id());
+            let link_line = self
+                .core
+                .store
+                .read(cx)
+                .link_health(host.id())
+                .map(|health| health.summary(crate::app::store::now_millis()));
             let row = div()
                 .flex()
                 .items_start()
@@ -262,6 +304,15 @@ impl Render for HostsPane {
                                 .truncate()
                                 .child(detail),
                         )
+                        .when_some(link_line, |col, (text, warn)| {
+                            col.child(
+                                div()
+                                    .text_size(size::sm())
+                                    .text_color(if warn { p.status_warning } else { p.muted })
+                                    .truncate()
+                                    .child(text),
+                            )
+                        })
                         .when(!clis.is_empty(), |col| {
                             col.child(
                                 div()
@@ -414,6 +465,7 @@ impl Render for HostsPane {
             }
         };
         let header = pane_header("hosts", "server", "Hosts", &self.core);
+        self.keep_link_fresh(cx);
         div().size_full().flex().flex_col().child(header).child(
             div()
                 .id("hosts-scroll")
@@ -433,11 +485,19 @@ impl Render for HostsPane {
                             .gap(px(8.))
                             .child(div().text_color(p.foreground).child("Add host"))
                             .child(
+                                div().text_size(size::sm()).text_color(p.muted).child(
+                                    "A name already listed is replaced, its password with it.",
+                                ),
+                            )
+                            .child(
                                 div()
                                     .flex()
                                     .gap(px(8.))
                                     .child(div().w(px(150.)).child(Input::new(&self.name).small()))
                                     .child(div().flex_1().child(Input::new(&self.endpoint).small()))
+                                    .child(
+                                        div().w(px(150.)).child(Input::new(&self.password).small()),
+                                    )
                                     .child(
                                         Button::new("add-host")
                                             .label("Add")
@@ -616,7 +676,7 @@ impl NewWorkspaceScreen {
         self.error = None;
         cx.notify();
         let task = self.core.store.update(cx, |store, cx| {
-            store.create_workspace(&plan, agent, None, cx)
+            store.create_workspace(&plan, agent, &[], cx)
         });
         let (nav, host) = (self.core.nav.clone(), plan.host.clone());
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -873,6 +933,8 @@ pub struct SettingsPane {
     border_color: Entity<ColorPickerState>,
     /// How long an agent's notification stays up, 0 until closed.
     notification_seconds: Entity<SliderState>,
+    /// The gap between columns, in pixels.
+    column_gap: Entity<SliderState>,
     /// Extension settings as last read or saved, by key, and why the last
     /// change of one was refused.
     extension_values: std::collections::HashMap<&'static str, Option<String>>,
@@ -935,10 +997,29 @@ impl SettingsPane {
             },
         )
         .detach();
+        let gap = core.nav.read(cx).column_gap;
+        let column_gap = cx.new(|_| {
+            // Max first: `min` clamps against the current max.
+            SliderState::new()
+                .max(crate::app::nav::COLUMN_GAP_MAX)
+                .min(0.)
+                .step(1.)
+                .default_value(gap)
+        });
+        let nav = core.nav.clone();
+        cx.subscribe(&column_gap, move |_, _, event: &SliderEvent, cx| {
+            let (value, persist) = match event {
+                SliderEvent::Change(value) => (value.start(), false),
+                SliderEvent::Release(value) => (value.start(), true),
+            };
+            nav.update(cx, |nav, cx| nav.set_column_gap(value, persist, cx));
+        })
+        .detach();
         Self {
             core,
             border_color,
             notification_seconds,
+            column_gap,
             extension_values: Default::default(),
             extension_errors: Default::default(),
             scroll: Default::default(),
@@ -1154,6 +1235,21 @@ impl Render for SettingsPane {
                 move |checked, _, cx| {
                     box_nav.update(cx, |nav, cx| nav.set_box_single_workspaces(*checked, cx))
                 },
+            ))
+            .child(preference_row(
+                "Gap between columns",
+                "The space between lanes in Lanes, and between columns in Board and Fleet.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().w(px(160.)).child(Slider::new(&self.column_gap)))
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .text_color(p.foreground)
+                            .child(format!("{} px", self.core.nav.read(cx).column_gap)),
+                    ),
             ));
         let (corner, route) = {
             let nav = self.core.nav.read(cx);
@@ -1262,7 +1358,7 @@ impl Render for SettingsPane {
             ))
             .child(preference_choice(
                 "Flash the card",
-                "In Lanes, how long a card opened from a notification blinks its outline, so it's easy to find.",
+                "In Lanes, how long a card you jump to from a notification, Find or Ask blinks its outline, so it's easy to find.",
                 ButtonGroup::new("notification-flash")
                     .children(crate::app::nav::NOTIFICATION_FLASH_CHOICES.into_iter().map(
                         |seconds| {
@@ -1466,7 +1562,7 @@ impl HistoryScreen {
                             }
                         }
                         this.rows
-                            .sort_by(|a, b| b.agent.updated_at.cmp(&a.agent.updated_at));
+                            .sort_by(|a, b| b.agent.activity_at().cmp(&a.agent.activity_at()));
                     }
                     cx.notify();
                 });
@@ -1531,10 +1627,7 @@ impl Render for HistoryScreen {
                 }),
                 Some(row.workspace_name.clone()).filter(|s| !s.is_empty()),
                 Some(row.agent.provider_id().to_string()),
-                row.agent
-                    .updated_at
-                    .as_deref()
-                    .map(crate::app::store::time_ago),
+                row.agent.activity_at().map(crate::app::store::time_ago),
             ]
             .into_iter()
             .flatten()

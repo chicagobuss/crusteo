@@ -1250,6 +1250,12 @@ fn line_ranges(
 /// another family is shaped with the same run the renderer uses and enters
 /// the wrapper as measured elements. Oversized spans retain word boundaries;
 /// oversized words can break at grapheme boundaries without splitting Unicode.
+///
+/// crusteo: a span that only changes the weight or style (bold, italic) is
+/// shaped as it renders too, word by word, with its spaces left as text so
+/// the wrapper may still break between its words. Measured in the regular
+/// body font, a bold run came out narrower than it paints, and a line
+/// ending in or after one ran past the wrap width.
 fn push_text_wrap_fragments<'a>(
     fragments: &mut Vec<WrapLineFragment<'a>>,
     text: &'a str,
@@ -1262,7 +1268,9 @@ fn push_text_wrap_fragments<'a>(
     let font_size = text_style.font_size.to_pixels(window.rem_size());
     let mut cursor = range.start;
     for (highlight_range, highlight) in highlights {
-        if highlight.font_family.is_none() {
+        let reshaped = highlight.font_family.is_some() || highlight.font_size_scale.is_some();
+        let restyled = highlight.style.font_weight.is_some() || highlight.style.font_style.is_some();
+        if !reshaped && !restyled {
             continue;
         }
         let start = highlight_range.start.max(cursor);
@@ -1295,6 +1303,27 @@ fn push_text_wrap_fragments<'a>(
         } else {
             Pixels::ZERO
         };
+        if !reshaped {
+            // Bold or italic body text: each run between spaces as it
+            // paints, punctuation and all (the wrapper would break between
+            // two elements after a space), the spaces as text it breaks at.
+            for word in whitespace_runs(span) {
+                if word.chars().all(char::is_whitespace) {
+                    fragments.push(WrapLineFragment::text(word));
+                } else if measure(word) <= wrap_width {
+                    fragments.push(WrapLineFragment::element(measure(word), word.len()));
+                } else {
+                    for grapheme in word.graphemes(true) {
+                        fragments.push(WrapLineFragment::element(
+                            measure(grapheme),
+                            grapheme.len(),
+                        ));
+                    }
+                }
+            }
+            cursor = end;
+            continue;
+        }
         let width = measure(span) + padding;
         if width <= wrap_width {
             fragments.push(WrapLineFragment::element(width, span.len()));
@@ -1318,6 +1347,23 @@ fn push_text_wrap_fragments<'a>(
     if cursor < range.end {
         fragments.push(WrapLineFragment::text(&text[cursor..range.end]));
     }
+}
+
+/// `text` cut where whitespace starts or stops: words with their
+/// punctuation, and the whitespace between them.
+fn whitespace_runs(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let first = rest.chars().next()?;
+        let space = first.is_whitespace();
+        let end = rest
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() != space)
+            .map_or(rest.len(), |(ix, _)| ix);
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1750,6 +1796,76 @@ mod tests {
             "the trailing word wraps to a second line: {text_lines:?}"
         );
     }
+    /// crusteo: a bold run is measured as bold when lines break. Measured in
+    /// the regular body font, "x bold word" fits the width below on one
+    /// line, which then paints wider than the flow.
+    #[test]
+    fn bold_text_near_the_wrap_width_does_not_overflow_the_flow() {
+        use super::super::inline::test_fonts::{BODY, WideMonoTextSystem};
+        use gpui::{AbsoluteLength, Empty, FontWeight, HighlightStyle, TestApp};
+
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        let mut window = app.open_window(|_, _| Empty);
+        let font_size = px(10.);
+        let text_style = TextStyle {
+            font_family: SharedString::from(BODY),
+            font_size: AbsoluteLength::Pixels(font_size),
+            ..Default::default()
+        };
+        let text = "x bold word";
+        let bold = text.find("bold").unwrap()..text.len();
+        let bold_highlight = InlineHighlight {
+            style: HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+            font_family: None,
+            font_size_scale: None,
+        };
+        let items = vec![MeasureItem::Text {
+            text: SharedString::from(text),
+            links: vec![],
+            highlights: vec![(bold, bold_highlight)],
+        }];
+        // The whole line in the regular body font, and a little more.
+        let wrap_width = WideMonoTextSystem::width_of(text, BODY, font_size) + px(5.);
+
+        let layout = window.update(|_, window, cx| {
+            layout_flow(&items, &[None], &text_style, Some(wrap_width), window, cx)
+        });
+
+        assert!(
+            layout.size.width <= wrap_width,
+            "flow width {:?} exceeds wrap width {:?}",
+            layout.size.width,
+            wrap_width
+        );
+        let lines = layout
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                PositionedFragment::Text { text, origin, .. } => Some((text.trim(), origin.y)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let first_y = lines[0].1;
+        assert!(
+            lines.iter().any(|(text, y)| *text == "word" && *y > first_y),
+            "the last bold word wraps to a second line: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|(text, y)| text.contains("bold") && *y == first_y),
+            "the first stays on the first line: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn whitespace_runs_keep_words_with_their_punctuation() {
+        let runs: Vec<&str> = whitespace_runs("explicit  guardrails: ok").collect();
+        assert_eq!(runs, ["explicit", "  ", "guardrails:", " ", "ok"]);
+        assert_eq!(whitespace_runs("").count(), 0);
+    }
+
     #[test]
     fn long_inline_code_wraps_in_mixed_flow() {
         use super::super::inline::test_fonts::{BODY, MONO, WideMonoTextSystem};

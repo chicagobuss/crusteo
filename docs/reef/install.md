@@ -26,7 +26,7 @@ Each holds the `reef` binary, this guide as `INSTALL.md`, the license, the chang
 `reef-settings.json` (in the source tree they are in `packaging/reef/`).
 
 ```sh
-version=0.2.2
+version=0.3.0
 target=x86_64-unknown-linux-musl
 base=https://github.com/chicagobuss/crusteo/releases/download/v$version
 curl -LO "$base/reef-$version-$target.tar.gz"
@@ -47,7 +47,7 @@ The examples keep everything in one folder, `~/reef`:
 mkdir -p ~/reef
 install -m 0755 "reef-$version-$target/reef" ~/reef/
 cp "reef-$version-$target/examples/hosts.json" ~/reef/
-~/reef/reef --version      # reef 0.2.2 (<commit>)
+~/reef/reef --version      # reef 0.3.0 (<commit>)
 ```
 
 ### hosts.json
@@ -104,8 +104,7 @@ WebSocket runs over it.
 - **When it fails.** A host that cannot be reached shows what ssh said, such as `Permission
   denied (publickey)` or `stdio forwarding failed` when no daemon listens on the far side.
 - **The desktop app.** In reef mode it reaches the host through Reef, which uses its own ssh, so
-  the desktop needs no key. With `"direct": true` in its `reef.json` it connects to the same
-  `ssh://` address through its own `ssh` and config, and then that machine needs the key as well.
+  the desktop needs no key.
 
 ### The data folder
 
@@ -226,51 +225,9 @@ sudo systemctl start reef
 
 ## Upgrading from crusteo-hub
 
-Reef was called crusteo-hub before 0.1.0-beta.1, and Skiff was its page. The binary, the service
-and the data folder have new names; the data moves by itself.
-
-- **Data.** With no `--data-dir`, Reef's data folder is `reef-data` beside `hosts.json`. When that
-  does not exist and a `hub` folder does, Reef renames `hub` to `reef-data` at start. In the data folder,
-  `hub-client-id.json`, `hub-tokens.json` and `hub-settings.json` become `reef-client-id.json`,
-  `reef-tokens.json` and `reef-settings.json`, unless the new file is already there. Daemons see
-  the same client id, and phones keep their device tokens. A folder given with `--data-dir` stays
-  where it is; only its files are renamed. Each move is printed (`reef: moved …`,
-  `reef: renamed …`), and one that fails stops Reef rather than let it make new tokens.
-- **Skiff.** The first time a phone loads the new page it moves its saved token and choices from
-  the old page's storage, so it stays signed in. Reload the page on each phone after the upgrade.
-- **Environment.** `REEF_PAGE` replaces `CRUSTEO_HUB_PAGE`, which still works for one release
-  and prints that it is deprecated. In the systemd unit and its drop-ins, `HUB_ARGS` is now
-  `REEF_ARGS`.
-- **Service.** The unit is `reef.service`; on macOS the launchd label is `dev.crusteo.reef`.
-
-```sh
-tar -xzf "reef-$version-$target.tar.gz"
-sudo systemctl disable --now crusteo-hub
-mv ~/crusteo-hub ~/reef                     # hosts.json and the hub folder come along
-install -m 0755 "reef-$version-$target/reef" ~/reef/
-# The new unit; carry over User=, --bind and any other changes from crusteo-hub.service.
-sudo cp "reef-$version-$target/examples/reef.service" /etc/systemd/system/
-# A drop-in such as usage.conf moves to reef.service.d, with HUB_ARGS renamed:
-sudo mkdir -p /etc/systemd/system/reef.service.d
-sed 's/HUB_ARGS/REEF_ARGS/' /etc/systemd/system/crusteo-hub.service.d/usage.conf \
-  | sudo tee /etc/systemd/system/reef.service.d/usage.conf
-sudo rm -r /etc/systemd/system/crusteo-hub.service /etc/systemd/system/crusteo-hub.service.d
-sudo systemctl daemon-reload
-sudo systemctl enable --now reef
-journalctl -u reef | grep -E 'reef: (moved|renamed)'
-```
-
-To go back to crusteo-hub, stop Reef and give the old binary its old names back, then start
-`crusteo-hub` again with its own unit:
-
-```sh
-sudo systemctl disable --now reef
-cd ~/reef && mv reef hub
-for f in hub/reef-*.json; do mv "$f" "hub/hub-${f#hub/reef-}"; done
-```
-
-The old page reads its own storage, which Skiff emptied, so each phone signs in once more with
-its token from `hub-tokens.json`; the tokens themselves are unchanged.
+Reef was called crusteo-hub before 0.1.0-beta.1. Reef 0.2.x is the last release that renames
+crusteo-hub's `hub` data folder and `hub-*` files and reads `CRUSTEO_HUB_PAGE`; to upgrade from
+crusteo-hub, install a 0.2.x release first and start it once, then this one.
 
 ## Build from source
 

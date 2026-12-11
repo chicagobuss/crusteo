@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use base64::Engine;
-use burrow_provider::{Command, Image, ProviderEvent};
+use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer, TurnToken};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -60,7 +60,11 @@ const ANSWER_HEADER: &str = "Response";
 enum Request {
     State,
     Prompt,
-    Steer,
+    /// A `steer` (or a slash command sent as a prompt marked to steer).
+    /// The response says whether it joined.
+    Steer {
+        message_id: String,
+    },
     ClearQueue,
     Abort,
     Stats,
@@ -69,12 +73,16 @@ enum Request {
 }
 
 struct Turn {
-    /// The prompt's turn id; `None` for a run pi started by itself.
-    id: Option<String>,
+    /// What the daemon knows the turn by, on every event of the turn and on
+    /// an interrupt meant for it: the prompt's turn id, or the name a run
+    /// pi started by itself is given here (`self-N`).
+    token: TurnToken,
     /// pi started a run for it (`agent_start`).
     ran: bool,
     /// The run ended well; waiting for the usage to report with it.
     completing: bool,
+    /// The daemon was told it started ([`Session::accepted`]).
+    told: bool,
 }
 
 pub struct Session<L: Launcher> {
@@ -92,6 +100,8 @@ pub struct Session<L: Launcher> {
     next_request: u64,
     requests: HashMap<String, Request>,
     turn: Option<Turn>,
+    /// Runs pi started by itself so far, for naming the next.
+    own_runs: u64,
     /// An interrupt is waiting for pi's `abort` answer; a failure the
     /// aborted run reported meanwhile.
     interrupting: Option<Option<String>>,
@@ -126,6 +136,7 @@ impl<L: Launcher> Session<L> {
             next_request: 0,
             requests: HashMap::new(),
             turn: None,
+            own_runs: 0,
             interrupting: None,
             settled: None,
             tools: HashMap::new(),
@@ -139,8 +150,9 @@ impl<L: Launcher> Session<L> {
         let _ = self.events.send(event);
     }
 
+    /// The running turn's token, a self-started run's included.
     fn turn_id(&self) -> Option<String> {
-        self.turn.as_ref().and_then(|t| t.id.clone())
+        self.turn.as_ref().map(|t| t.token.clone())
     }
 
     fn item(&self, item: Value) {
@@ -254,12 +266,12 @@ impl<L: Launcher> Session<L> {
         if let Some(turn) = self.turn.take() {
             let event = if turn.completing {
                 ProviderEvent::TurnCompleted {
-                    turn: turn.id,
+                    turn: Some(turn.token),
                     usage: None,
                 }
             } else {
                 ProviderEvent::TurnFailed {
-                    turn: turn.id,
+                    turn: Some(turn.token),
                     error,
                     code: None,
                     diagnostic: None,
@@ -330,20 +342,45 @@ impl<L: Launcher> Session<L> {
                 if !self.ensure_process() {
                     return;
                 }
+                // Started once pi takes it ([`Self::accepted`]); a prompt pi
+                // refuses never started.
                 self.turn = Some(Turn {
-                    id: Some(turn_id.clone()),
+                    token: turn_id,
                     ran: false,
                     completing: false,
+                    told: false,
                 });
                 self.settled = None;
                 self.assistant_message = None;
-                self.emit(ProviderEvent::TurnStarted {
-                    turn: Some(turn_id),
-                });
-                let prompt = self.prompt_payload("prompt", &text, &images);
+                let mut prompt = self.prompt_payload("prompt", &text, &images);
+                // pi can be busy with a run it started itself (an extension's
+                // message, a background result) before it says so with
+                // `agent_start`, and refuses a bare prompt then ("Agent is
+                // already processing"). `followUp` queues the prompt into
+                // that run, and pi ignores it when idle (Paseo 0.18.1, #11077).
+                // That run's `agent_start` and `agent_end` are then this turn's.
+                prompt["streamingBehavior"] = "followUp".into();
                 self.request(Request::Prompt, prompt);
             }
-            Command::Steer { text, images, .. } => {
+            Command::Steer {
+                expected,
+                message_id,
+                text,
+                images,
+            } => {
+                // pi takes no expected turn, so the check is here, when the
+                // command is taken. One meant for a turn that has ended is
+                // not sent into the next. None is whichever is running
+                // (until design-031 commit 31).
+                if expected.as_ref().is_some_and(|expected| {
+                    self.turn.as_ref().map(|turn| turn.token.as_str()) != Some(expected.as_str())
+                }) {
+                    self.emit(ProviderEvent::Steered {
+                        message_id,
+                        answer: SteerAnswer::TurnChanged,
+                    });
+                    return;
+                }
                 // pi refuses extension commands as steers; a prompt marked
                 // to steer runs them.
                 let command = if text.trim_start().starts_with('/') {
@@ -353,9 +390,9 @@ impl<L: Launcher> Session<L> {
                 } else {
                     self.prompt_payload("steer", &text, &images)
                 };
-                self.request(Request::Steer, command);
+                self.request(Request::Steer { message_id }, command);
             }
-            Command::Interrupt => self.interrupt(),
+            Command::Interrupt { expected } => self.interrupt(expected),
             // pi has no modes; the daemon refuses unknown ones.
             Command::SetMode(_) => {}
             Command::SetModel(model) => {
@@ -383,11 +420,18 @@ impl<L: Launcher> Session<L> {
         }
     }
 
-    fn interrupt(&mut self) {
+    /// Stops the running turn; with `expected`, only if it is that turn.
+    /// pi's `abort` names no run, so the check is made here: an interrupt
+    /// meant for a turn that has ended since must not stop the next one.
+    fn interrupt(&mut self, expected: Option<TurnToken>) {
         let Some(turn) = &self.turn else { return };
+        if expected.is_some_and(|expected| expected != turn.token) {
+            debug!(running = %turn.token, "an interrupt for another turn; ignored");
+            return;
+        }
         if turn.completing {
             // The run is over; only its usage was still to come.
-            let turn = self.turn.take().and_then(|t| t.id);
+            let turn = self.turn.take().map(|t| t.token);
             self.emit(ProviderEvent::TurnCompleted { turn, usage: None });
             return;
         }
@@ -448,15 +492,24 @@ impl<L: Launcher> Session<L> {
             "extension_ui_request" => self.on_dialog(&message),
             "agent_start" => {
                 match &mut self.turn {
-                    Some(turn) => turn.ran = true,
+                    Some(turn) => {
+                        turn.ran = true;
+                        self.accepted();
+                    }
                     None => {
                         // pi started a run by itself (an extension's message).
+                        self.own_runs += 1;
+                        let token = format!("self-{}", self.own_runs);
                         self.turn = Some(Turn {
-                            id: None,
+                            token: token.clone(),
                             ran: true,
                             completing: false,
+                            told: true,
                         });
-                        self.emit(ProviderEvent::TurnStarted { turn: None });
+                        self.emit(ProviderEvent::TurnStarted {
+                            turn: Some(token),
+                            origin: Origin::SelfStarted,
+                        });
                     }
                 }
                 // Paseo reports the thread at the start of every run.
@@ -707,6 +760,22 @@ impl<L: Launcher> Session<L> {
         self.emit(ProviderEvent::PermissionRequested { id, request });
     }
 
+    /// pi took the running turn's prompt (it answered `prompt`, or began a
+    /// run for it): told started, once. One it refuses never started.
+    fn accepted(&mut self) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut turn.told, true) {
+            return;
+        }
+        let turn = Some(turn.token.clone());
+        self.emit(ProviderEvent::TurnStarted {
+            turn,
+            origin: Origin::Prompt,
+        });
+    }
+
     fn on_response(&mut self, response: &Value) {
         let Some(kind) = response["id"]
             .as_str()
@@ -729,7 +798,7 @@ impl<L: Launcher> Session<L> {
                 if let Some(turn) = self.turn.take() {
                     self.interrupting = None;
                     self.emit(ProviderEvent::TurnFailed {
-                        turn: turn.id,
+                        turn: Some(turn.token),
                         error,
                         code: None,
                         diagnostic: None,
@@ -737,6 +806,7 @@ impl<L: Launcher> Session<L> {
                 }
             }
             Request::Prompt => {
+                self.accepted();
                 // A prompt an extension command handled starts no run.
                 let ran = self.turn.as_ref().is_none_or(|t| t.ran);
                 if data["disposition"] == "handled" && !ran {
@@ -755,13 +825,13 @@ impl<L: Launcher> Session<L> {
                 let Some(turn) = self.turn.take() else { return };
                 let event = match failure {
                     Some(failure) if !ok => ProviderEvent::TurnFailed {
-                        turn: turn.id,
+                        turn: Some(turn.token),
                         error: failure,
                         code: None,
                         diagnostic: None,
                     },
                     _ => ProviderEvent::TurnCanceled {
-                        turn: turn.id,
+                        turn: Some(turn.token),
                         reason: "interrupted".into(),
                     },
                 };
@@ -769,11 +839,19 @@ impl<L: Launcher> Session<L> {
             }
             Request::Stats => {
                 if self.turn.as_ref().is_some_and(|t| t.completing) {
-                    let turn = self.turn.take().and_then(|t| t.id);
+                    let turn = self.turn.take().map(|t| t.token);
                     let usage = if ok { usage(data) } else { None };
                     self.emit(ProviderEvent::TurnCompleted { turn, usage });
                 }
             }
+            Request::Steer { message_id } => self.emit(ProviderEvent::Steered {
+                message_id,
+                answer: if ok {
+                    SteerAnswer::Joined
+                } else {
+                    SteerAnswer::Refused(error)
+                },
+            }),
             Request::SetModel if ok => {
                 if catalog::model_id(data).is_some() {
                     self.model = Some(data.clone());
@@ -839,7 +917,7 @@ impl<L: Launcher> Session<L> {
         self.interrupting = None;
         self.cancel_tools("canceled");
         if let Some(error) = error {
-            let turn = self.turn.take().and_then(|t| t.id);
+            let turn = self.turn.take().map(|t| t.token);
             self.emit(ProviderEvent::TurnFailed {
                 turn,
                 error,

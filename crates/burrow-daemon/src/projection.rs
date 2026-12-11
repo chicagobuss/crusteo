@@ -107,6 +107,14 @@ impl Projection {
             return index;
         }
         let index = self.entries.len();
+        // A new provider's session starts its own ids: the tool calls of the
+        // one it replaced are not folded into (`resetProviderSegment`,
+        // `timeline-projection.ts:472` and `:529-538` at v0.19.1).
+        if row.item["type"] == "provider_switch" {
+            let entries = &self.entries;
+            self.identities
+                .retain(|_, at| entries[*at].item["type"] != "tool_call");
+        }
         if let Some(identity) = identity {
             self.identities.insert(identity, index);
         }
@@ -588,6 +596,25 @@ mod tests {
             .map(|e| e.item["text"].as_str().unwrap())
             .collect();
         assert_eq!(texts, ["a", "b", "cd", "e"]);
+    }
+
+    /// Two providers may name tool calls alike: one after a switch is its
+    /// own (Paseo's `provider-switch.test.ts:356` at v0.19.1).
+    #[test]
+    fn a_switch_starts_tool_call_ids_afresh() {
+        let marker = json!({"type": "provider_switch", "fromProvider": "a", "toProvider": "b"});
+        let projection = Projection::new(&rows(&[
+            (tool("c1", "running"), None),
+            (marker, None),
+            (tool("c1", "running"), None),
+            (tool("c1", "completed"), None),
+        ]));
+        let entries = projection.entries();
+        let kinds: Vec<&Value> = entries.iter().map(|e| &e.item["type"]).collect();
+        assert_eq!(kinds, ["tool_call", "provider_switch", "tool_call"]);
+        assert_eq!(entries[0].item["status"], "running", "the source's stays");
+        assert_eq!(entries[2].item["status"], "completed");
+        assert_eq!((entries[2].seq_start, entries[2].seq_end), (3, 4));
     }
 
     #[test]

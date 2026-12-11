@@ -22,9 +22,6 @@ pub struct LastReply {
 pub struct Context<'a> {
     pub settings: &'a Settings,
     pub replies: &'a HashMap<(String, String), LastReply>,
-    /// The fleet's label catalog: rows show and group by agents' own labels.
-    /// None shows workspaces' Paseo labels, as before the catalog.
-    pub labels: Option<&'a fleet::labels::Catalog>,
 }
 
 /// A row's key: host and agent id, unique across the fleet.
@@ -32,9 +29,10 @@ pub fn agent_key(host: &str, agent: &str) -> String {
     format!("{host}/{agent}")
 }
 
-/// When the agent last changed, to sort by.
+/// When the agent last did something, to sort and show by: Burrow's
+/// `lastActivityAt`, not the `updatedAt` a label write moves.
 fn activity_at(agent: &Agent) -> &str {
-    agent.updated_at.as_deref().unwrap_or("")
+    agent.activity_at().unwrap_or("")
 }
 
 /// The agent's state as Reef shows it: Paseo's bucket, except that
@@ -163,22 +161,16 @@ pub fn agent_row(host: &Host, agent: &Agent, cx: &Context) -> Value {
             .map(|project| project.name())
             .unwrap_or_else(|| workspace.project_display_name.clone());
         put("project", json!(project));
-        if cx.labels.is_none() {
-            put("labels", json!(workspace.labels));
-        }
         if workspace.background {
             put("background", json!(true));
         }
     }
-    if let Some(catalog) = cx.labels {
-        let ids = fleet::labels::effective(agent, workspace, catalog);
-        let names: Vec<&str> = (ids.iter())
-            .filter_map(|id| catalog.get(id))
-            .map(|label| label.name.as_str())
-            .collect();
-        put("labels", json!(names));
-        put("label_ids", json!(ids));
-    }
+    // Its tiers ([`fleet::tiers`]), which place it, t1 first; `labels` are
+    // the values it has, for chips.
+    let path = fleet::tiers::path(&agent.labels);
+    let values: Vec<&str> = path.iter().flatten().map(String::as_str).collect();
+    put("labels", json!(values));
+    put("tiers", json!(path));
     put("at", json!(activity_at(agent)));
     if let Some(reply) = cx.replies.get(&(host.name().to_string(), agent.id.clone())) {
         put("reply", json!(reply.line));
@@ -250,9 +242,12 @@ pub fn needs_you(fleet: &Fleet, cx: &Context) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The label filter's Background choice: background workspaces' agents,
-/// and no others. A control character, so no label is spelt the same.
+/// The tier filter's Background choice: background workspaces' agents,
+/// and no others. A control character, so no tier is spelt the same.
 pub const BACKGROUND: &str = fleet::lanes::BACKGROUND;
+
+/// The tier filter's and grouping's Unplaced: agents with no tier.
+pub const UNPLACED: &str = fleet::lanes::UNPLACED;
 
 /// The label group background workspaces' agents are in, and only there.
 pub const BACKGROUND_GROUP: &str = "background";
@@ -263,13 +258,25 @@ fn shows_background(filter: &AgentFilter, cx: &Context) -> bool {
     filter.background.unwrap_or(cx.settings.show_background)
 }
 
-/// The label keys a list filters by. Background is left out while
-/// background workspaces are hidden: it would match nothing.
+/// The places a list filters by: band keys ([`fleet::bands::key`]), each
+/// every agent under it, lane keys, Unplaced and Background. Background is
+/// left out while background workspaces are hidden: it would match nothing.
 fn wanted_labels(filter: &AgentFilter, background: bool) -> Vec<String> {
     (filter.labels.iter())
-        .map(|l| fleet::directory::label_key(l))
-        .filter(|key| background || key != BACKGROUND)
+        .filter(|key| background || key.as_str() != BACKGROUND)
+        .cloned()
         .collect()
+}
+
+/// Whether an agent at `path` is in the place `wanted` names.
+fn placed_in(path: &[Option<String>], wanted: &str) -> bool {
+    if wanted == UNPLACED {
+        return path.is_empty();
+    }
+    if let Some(prefix) = fleet::bands::prefix_of(wanted) {
+        return path.len() >= prefix.len() && path[..prefix.len()] == prefix[..];
+    }
+    fleet::tiers::path_of_key(wanted).is_some_and(|lane| lane == path)
 }
 
 fn passes(
@@ -279,7 +286,6 @@ fn passes(
     background: bool,
     words: &[String],
     labels: &[String],
-    catalog: Option<&fleet::labels::Catalog>,
 ) -> bool {
     if agent.archived_at.is_some() {
         return false;
@@ -306,19 +312,14 @@ fn passes(
     }
     let workspace = workspace_of(host, agent);
     if !labels.is_empty() {
-        // A background workspace's agent matches Background, not its labels,
+        // A background workspace's agent matches Background, not its tiers,
         // as it is grouped.
-        let has = match (workspace, catalog) {
-            (Some(w), _) if w.background => labels.iter().any(|l| l == BACKGROUND),
-            // With the catalog, the agent's own labels, by id.
-            (_, Some(catalog)) => fleet::labels::effective(agent, workspace, catalog)
-                .iter()
-                .any(|id| labels.iter().any(|l| l == id.as_str())),
-            (Some(w), None) => w
-                .labels
-                .iter()
-                .any(|l| labels.contains(&fleet::directory::label_key(l))),
-            (None, None) => false,
+        let has = match workspace {
+            Some(w) if w.background => labels.iter().any(|l| l == BACKGROUND),
+            _ => {
+                let path = fleet::tiers::path(&agent.labels);
+                labels.iter().any(|wanted| placed_in(&path, wanted))
+            }
         };
         if !has {
             return false;
@@ -368,33 +369,8 @@ pub struct ListOut {
     pub rows: Vec<(String, Value)>,
 }
 
-/// The groups an agent falls in, as (key, label, order). An agent with
-/// several labels is in several groups, but for by combination, where it
-/// is in one: its labels together, as crusteo's Lanes combine them.
-/// One group of several label groups together, as "By combination" has it:
-/// `combo:<keys>`, named "a + b", sorted just after its first label's own
-/// group so a label's combinations follow it. One group is itself.
-fn combine(labels: &[(String, String, String)]) -> (String, String, String) {
-    if let [one] = labels {
-        return one.clone();
-    }
-    let mut labels = labels.to_vec();
-    labels.sort_by(|a, b| a.2.cmp(&b.2));
-    let keys: Vec<&str> = labels.iter().map(|(key, ..)| key.as_str()).collect();
-    let names: Vec<&str> = labels.iter().map(|(_, name, _)| name.as_str()).collect();
-    let orders: Vec<&str> = labels.iter().map(|(.., order)| order.as_str()).collect();
-    (
-        format!("combo:{}", keys.join("+")),
-        names.join(" + "),
-        orders.join("\u{1}"),
-    )
-}
-
-/// Whether a group key is one label's (`label:<id>`), which can be raised.
-fn is_label_group(key: &str) -> bool {
-    key.strip_prefix("label:").is_some_and(|id| !id.is_empty())
-}
-
+/// The group an agent falls in, as (key, label, order): one, for every
+/// grouping but none.
 fn groups_of(
     fleet: &Fleet,
     host: &Host,
@@ -403,13 +379,6 @@ fn groups_of(
 ) -> Vec<(String, String, String)> {
     match grouping {
         Grouping::None => Vec::new(),
-        Grouping::Combination => {
-            let labels = groups_of(fleet, host, agent, Grouping::Label);
-            if labels.is_empty() {
-                return labels;
-            }
-            vec![combine(&labels)]
-        }
         Grouping::State => {
             let bucket = state(agent);
             vec![(
@@ -430,43 +399,27 @@ fn groups_of(
                 format!("{position:04}"),
             )]
         }
-        Grouping::Label => {
-            let workspace = workspace_of(host, agent);
-            if workspace.is_some_and(|w| w.background) {
-                // Only here, not in its labels' groups too; after No label.
+        // Its lane: its tiers ([`fleet::tiers`]), as crusteo's Lanes has
+        // them. By combination is the same now: a lane is every tier at once.
+        Grouping::Label | Grouping::Combination => {
+            if workspace_of(host, agent).is_some_and(|w| w.background) {
+                // Only here, whatever its tiers; after Unplaced.
                 return vec![(
                     BACKGROUND_GROUP.into(),
                     "Background".into(),
                     "\u{10FFFF}\u{10FFFF}".into(),
                 )];
             }
-            if let Some(catalog) = &fleet.labels {
-                // The agent's own labels, by id, sorted by name.
-                let ids = fleet::labels::effective(agent, workspace, catalog);
-                let groups: Vec<(String, String, String)> = (ids.iter())
-                    .filter_map(|id| catalog.get(id))
-                    .map(|label| {
-                        let order = fleet::directory::label_key(&label.name);
-                        (format!("label:{}", label.id), label.name.clone(), order)
-                    })
-                    .collect();
-                if groups.is_empty() {
-                    return vec![("label:".into(), "No label".into(), "\u{10FFFF}".into())];
-                }
-                return groups;
+            let path = fleet::tiers::path(&agent.labels);
+            if path.is_empty() {
+                // After every lane.
+                return vec![(UNPLACED.into(), "Unplaced".into(), "\u{10FFFF}".into())];
             }
-            let labels = workspace.map(|w| w.labels.clone()).unwrap_or_default();
-            if labels.is_empty() {
-                // After every label.
-                return vec![("label:".into(), "No label".into(), "\u{10FFFF}".into())];
-            }
-            labels
-                .iter()
-                .map(|label| {
-                    let key = fleet::directory::label_key(label);
-                    (format!("label:{key}"), label.clone(), key)
-                })
-                .collect()
+            vec![(
+                fleet::tiers::lane_key(&path),
+                fleet::tiers::title(&path),
+                fleet::tiers::sort_key(fleet, &path),
+            )]
         }
         Grouping::Workspace => {
             let (id, name) = match workspace_of(host, agent) {
@@ -500,17 +453,7 @@ pub fn agent_list(fleet: &Fleet, spec: &ListSpec, cx: &Context) -> ListOut {
     let labels = wanted_labels(filter, background);
     let mut agents: Vec<(&Host, &Agent)> = fleet
         .agents()
-        .filter(|(host, agent)| {
-            passes(
-                host,
-                agent,
-                filter,
-                background,
-                &words,
-                &labels,
-                fleet.labels.as_ref(),
-            )
-        })
+        .filter(|(host, agent)| passes(host, agent, filter, background, &words, &labels))
         .collect();
     sort(&mut agents, spec.sort);
     let total = agents.len();
@@ -562,9 +505,13 @@ pub fn agent_list(fleet: &Fleet, spec: &ListSpec, cx: &Context) -> ListOut {
     };
     for (key, group) in ordered {
         let collapsed = spec.collapsed.contains(&key);
-        out.groups.push(json!({
+        let mut head = json!({
             "key": key, "label": group.label, "total": group.members.len(),
-        }));
+        });
+        if let Some(color) = (fleet::tiers::path_of_key(&key)).and_then(|p| tier_color(fleet, &p)) {
+            head["color"] = json!(color);
+        }
+        out.groups.push(head);
         if collapsed {
             continue;
         }
@@ -607,17 +554,7 @@ pub fn map_view(fleet: &Fleet, spec: &ListSpec, focus: &[String], cx: &Context) 
     let labels = wanted_labels(filter, background);
     let mut agents: Vec<(&Host, &Agent)> = fleet
         .agents()
-        .filter(|(host, agent)| {
-            passes(
-                host,
-                agent,
-                filter,
-                background,
-                &words,
-                &labels,
-                fleet.labels.as_ref(),
-            )
-        })
+        .filter(|(host, agent)| passes(host, agent, filter, background, &words, &labels))
         .collect();
     agents.sort_by(|(ha, a), (hb, b)| {
         a.created_at
@@ -626,36 +563,22 @@ pub fn map_view(fleet: &Fleet, spec: &ListSpec, focus: &[String], cx: &Context) 
             .then_with(|| a.id.cmp(&b.id))
     });
     struct Lane<'a> {
-        slot: MapSlot,
+        label: String,
+        order: String,
         members: Vec<(&'a Host, &'a Agent)>,
     }
-    let bands = match spec.group {
-        Grouping::Label | Grouping::Combination => &spec.bands[..],
-        _ => &[],
-    };
     let mut lanes: BTreeMap<String, Lane> = BTreeMap::new();
     for &(host, agent) in &agents {
-        let slots = match spec.group {
-            Grouping::None => vec![MapSlot::plain((
-                "all".to_string(),
-                "All agents".to_string(),
-                String::new(),
-            ))],
-            Grouping::Combination => {
-                let labels = groups_of(fleet, host, agent, Grouping::Label);
-                if labels.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![combined(labels, bands)]
-                }
-            }
-            grouping => banded(groups_of(fleet, host, agent, grouping), bands),
+        let groups = match spec.group {
+            Grouping::None => vec![("all".into(), "All agents".into(), String::new())],
+            grouping => groups_of(fleet, host, agent, grouping),
         };
-        for slot in slots {
+        for (key, label, order) in groups {
             lanes
-                .entry(slot.key.clone())
+                .entry(key)
                 .or_insert_with(|| Lane {
-                    slot,
+                    label,
+                    order,
                     members: Vec::new(),
                 })
                 .members
@@ -663,26 +586,27 @@ pub fn map_view(fleet: &Fleet, spec: &ListSpec, focus: &[String], cx: &Context) 
         }
     }
     let mut ordered: Vec<(String, Lane)> = lanes.into_iter().collect();
-    ordered.sort_by(|(ka, a), (kb, b)| (a.slot.order.cmp(&b.slot.order)).then_with(|| ka.cmp(kb)));
+    ordered.sort_by(|(ka, a), (kb, b)| (a.order.cmp(&b.order)).then_with(|| ka.cmp(kb)));
+    let keys: Vec<&str> = ordered.iter().map(|(key, _)| key.as_str()).collect();
+    let drawn = drawn_bands(&keys);
     let mut out = MapOut::default();
     for (lane, group) in ordered {
-        let slot = &group.slot;
         let mut value = json!({
-            "key": lane, "label": slot.label, "total": group.members.len(),
+            "key": lane, "label": group.label, "total": group.members.len(),
         });
-        if let Some(band) = &slot.band {
-            value["band"] = json!({"key": band.key, "label": band.name, "labels": band.labels});
-        }
-        if let Some(inner) = &slot.group {
-            value["group"] = json!(inner);
-        }
-        // The labels a lane's header offers to raise, by label and by
-        // combination alike.
-        if !slot.raisable.is_empty() {
-            let raisable: Vec<Value> = (slot.raisable.iter())
-                .map(|(key, name)| json!({"key": key, "label": name}))
+        if let Some(path) = fleet::tiers::path_of_key(&lane) {
+            value["path"] = json!(path);
+            if let Some(color) = tier_color(fleet, &path) {
+                value["color"] = json!(color);
+            }
+            // The bands over it, outermost first.
+            let bands: Vec<Value> = (fleet::bands::bands_of(&lane).iter())
+                .filter(|band| drawn.contains(*band))
+                .filter_map(|band| band_json(fleet, band))
                 .collect();
-            value["labels"] = json!(raisable);
+            if !bands.is_empty() {
+                value["bands"] = json!(bands);
+            }
         }
         out.lanes.push(value);
         for (host, agent) in group.members {
@@ -716,142 +640,43 @@ pub fn map_view(fleet: &Fleet, spec: &ListSpec, focus: &[String], cx: &Context) 
     out
 }
 
-/// One lane an agent is in on the map.
-#[derive(Debug, Clone)]
-struct MapSlot {
-    key: String,
-    label: String,
-    order: String,
-    /// The band it sits under.
-    band: Option<Band>,
-    /// Under a band, the group it holds (`None` for "just" the band's).
-    group: Option<String>,
-    /// The single labels in the group it holds, which its header offers to
-    /// raise: `(label:<id>, name)`.
-    raisable: Vec<(String, String)>,
-}
-
-/// A band: one raised label, or by combination several raised together.
-#[derive(Debug, Clone, PartialEq)]
-struct Band {
-    key: String,
-    name: String,
-    /// Its labels' group keys, which lowering it lowers.
-    labels: Vec<String>,
-}
-
-impl MapSlot {
-    fn plain((key, label, order): (String, String, String)) -> Self {
-        let raisable = if is_label_group(&key) {
-            vec![(key.clone(), label.clone())]
-        } else {
-            Vec::new()
-        };
-        MapSlot {
-            key,
-            label,
-            order,
-            band: None,
-            group: None,
-            raisable,
+/// The bands drawn over `lanes`, by key, as crusteo's Lanes draws them:
+/// those of t1 and of t2 ([`fleet::bands::DEPTHS`]) holding two lanes or
+/// more. A band of one lane would only say its lane's name again.
+fn drawn_bands(lanes: &[&str]) -> std::collections::HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for lane in lanes {
+        for band in fleet::bands::bands_of(lane)
+            .into_iter()
+            .take(fleet::bands::DEPTHS)
+        {
+            *counts.entry(band).or_default() += 1;
         }
     }
-}
-
-/// The single labels among `groups`, in their groups' order (by name).
-fn single_labels(groups: &[(String, String, String)]) -> Vec<(String, String)> {
-    let mut labels: Vec<&(String, String, String)> = (groups.iter())
-        .filter(|(key, ..)| is_label_group(key))
-        .collect();
-    labels.sort_by(|a, b| a.2.cmp(&b.2));
-    (labels.into_iter())
-        .map(|(key, name, _)| (key.clone(), name.clone()))
+    (counts.into_iter())
+        .filter(|(_, count)| *count > 1)
+        .map(|(band, _)| band)
         .collect()
 }
 
-/// An agent's lanes with `bands` raised, as crusteo's Lanes does it by
-/// label: each raised label it has is a band, holding a lane for each of
-/// its other labels, or one "just <label>" lane when it has none. Its other
-/// labels' own lanes go: its card is under the band. Band lanes sort with
-/// their band's label, the "just" lane first, so a band's lanes come
-/// together.
-fn banded(groups: Vec<(String, String, String)>, bands: &[String]) -> Vec<MapSlot> {
-    let (raised, rest): (Vec<_>, Vec<_>) = groups
-        .into_iter()
-        .partition(|(key, ..)| bands.contains(key));
-    if raised.is_empty() {
-        return rest.into_iter().map(MapSlot::plain).collect();
-    }
-    let mut slots = Vec::new();
-    for (band, name, order) in raised {
-        let band = Band {
-            labels: vec![band.clone()],
-            key: band,
-            name,
-        };
-        if rest.is_empty() {
-            slots.push(MapSlot {
-                key: format!("band:{}>", band.key),
-                label: format!("just {}", band.name),
-                order: format!("{order}\u{0}"),
-                band: Some(band.clone()),
-                group: None,
-                raisable: Vec::new(),
-            });
-        }
-        for group in &rest {
-            let (key, label, inner) = group;
-            slots.push(MapSlot {
-                key: format!("band:{}>{key}", band.key),
-                label: label.clone(),
-                order: format!("{order}\u{0}{inner}"),
-                band: Some(band.clone()),
-                group: Some(key.clone()),
-                raisable: single_labels(std::slice::from_ref(group)),
-            });
-        }
-    }
-    slots
+/// A lane's colour as CSS ([`fleet::tiers::lane_color`]), as Reef keeps it.
+fn tier_color(fleet: &Fleet, path: &[Option<String>]) -> Option<String> {
+    let value = fleet::tiers::color_value(path)?;
+    let color = fleet::tiers::lane_color(fleet, path)?;
+    Some(label_color(value, Some(&color)))
 }
 
-/// An agent's one lane by combination with `bands` raised, as crusteo's
-/// Lanes does it: the raised labels it has, together, are its band (one
-/// label's, or a combination's), holding one lane of the combination of
-/// its other labels, or "just <band>" when it has none.
-fn combined(labels: Vec<(String, String, String)>, bands: &[String]) -> MapSlot {
-    let (raised, rest): (Vec<_>, Vec<_>) = labels
-        .into_iter()
-        .partition(|(key, ..)| bands.contains(key));
-    if raised.is_empty() {
-        let mut slot = MapSlot::plain(combine(&rest));
-        slot.raisable = single_labels(&rest);
-        return slot;
-    }
-    let (key, name, order) = combine(&raised);
-    let band = Band {
-        key,
-        name,
-        labels: raised.iter().map(|(key, ..)| key.clone()).collect(),
-    };
-    if rest.is_empty() {
-        return MapSlot {
-            key: format!("band:{}>", band.key),
-            label: format!("just {}", band.name),
-            order: format!("{order}\u{0}"),
-            band: Some(band),
-            group: None,
-            raisable: Vec::new(),
-        };
-    }
-    let (inner, label, inner_order) = combine(&rest);
-    MapSlot {
-        key: format!("band:{}>{inner}", band.key),
-        label,
-        order: format!("{order}\u{0}{inner_order}"),
-        band: Some(band),
-        group: Some(inner),
-        raisable: single_labels(&rest),
-    }
+/// A band as the map sends it: its key, its value as its name, and its
+/// value's colour.
+fn band_json(fleet: &Fleet, band: &str) -> Option<Value> {
+    let prefix = fleet::bands::prefix_of(band)?;
+    let name = prefix.last()?.clone().unwrap_or_else(|| "–".into());
+    let style = fleet::tiers::style(fleet, &name);
+    Some(json!({
+        "key": band,
+        "label": name,
+        "color": label_color(&name, Some(&style.color)),
+    }))
 }
 
 /// Paseo's label and identity colours by name, as their foreground on a
@@ -908,47 +733,54 @@ fn identity(name: &str) -> usize {
     (hash as i32).unsigned_abs() as usize % LABEL_COLORS.len()
 }
 
-/// Every label in the fleet with its colour: the catalog's, by label id;
-/// without one, by matching key, the definitions the hosts have, then
-/// labels workspaces use without one.
-pub fn label_colors(fleet: &Fleet) -> Value {
-    let mut labels = Map::new();
-    if let Some(catalog) = &fleet.labels {
-        for label in &catalog.labels {
-            labels.insert(
-                label.id.to_string(),
-                json!({ "name": label.name, "color": label_color(&label.name, Some(&label.color)) }),
-            );
-        }
-        return Value::Object(labels);
-    }
-    for host in &fleet.hosts {
-        for def in &host.directory.labels {
-            let key = fleet::directory::label_key(&def.name);
-            labels.entry(key).or_insert_with(
-                || json!({ "name": def.name, "color": label_color(&def.name, Some(&def.color)) }),
-            );
-        }
-    }
-    for host in &fleet.hosts {
-        for workspace in host.directory.workspaces.values() {
-            for name in &workspace.labels {
-                let key = fleet::directory::label_key(name);
-                labels
-                    .entry(key)
-                    .or_insert_with(|| json!({ "name": name, "color": label_color(name, None) }));
+/// The fleet's tiers ([`fleet::tiers`]) as a phone needs them: each value
+/// in use with its colour (as CSS, and by name) and order; every place an
+/// agent can be filtered by (each band, t1 first, then the tiers under it,
+/// as [`fleet::bands::key`]s) in lane order; and the colours a value may
+/// be given.
+pub fn tier_info(fleet: &Fleet) -> Value {
+    let mut values = Map::new();
+    let mut places: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for path in fleet::tiers::known_paths(fleet) {
+        for len in 1..=path.len() {
+            let prefix = &path[..len];
+            let key = fleet::bands::key(prefix);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            places.push(json!({
+                "key": key, "path": prefix, "label": fleet::tiers::title(prefix),
+            }));
+            if let Some(value) = &prefix[len - 1]
+                && !values.contains_key(value)
+            {
+                let style = fleet::tiers::style(fleet, value);
+                values.insert(
+                    value.clone(),
+                    json!({
+                        "color": label_color(value, Some(&style.color)),
+                        "name": style.color,
+                        "order": style.order,
+                    }),
+                );
             }
         }
     }
-    Value::Object(labels)
+    let palette: Vec<Value> = (fleet::tiers::COLORS.iter())
+        .map(|name| json!([name, label_color(name, Some(name))]))
+        .collect();
+    json!({ "values": values, "places": places, "palette": palette })
 }
 
 /// Each host's connection, for the phone's status dots and host filter.
-/// `since` holds when each host entered its current state.
+/// `since` holds when each host entered its current state. `links` is each
+/// host's link health by name; when present it is included as `link`.
 pub fn hosts(
     fleet: &Fleet,
     since: &HashMap<String, String>,
     cli: &fleet::cli_watch::Watch,
+    links: &HashMap<String, Value>,
 ) -> Value {
     let hosts: Vec<Value> = fleet
         .hosts
@@ -1007,6 +839,9 @@ pub fn hosts(
                     })
                     .collect();
             }
+            if let Some(link) = links.get(host.name()) {
+                entry["link"] = link.clone();
+            }
             entry
         })
         .collect();
@@ -1041,9 +876,13 @@ mod tests {
         host
     }
 
+    /// An agent; one in w1 is at `billing › infra` unless `extra` says.
     fn agent(id: &str, workspace: &str, at: &str, extra: Value) -> Value {
         let mut agent = json!({"id": id, "title": format!("agent {id}"), "status": "idle",
             "workspaceId": workspace, "provider": "claude", "updatedAt": at});
+        if workspace == "w1" {
+            agent["labels"] = json!({"crusteo_t1": "Billing", "crusteo_t2": "infra"});
+        }
         if let (Some(target), Value::Object(extra)) = (agent.as_object_mut(), extra) {
             target.extend(extra);
         }
@@ -1101,7 +940,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         agent_list(&fleet(), &spec, &cx)
     }
@@ -1119,7 +957,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let spec = ListSpec {
             filter,
@@ -1157,7 +994,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let row = |id: &str| agent_row(&host, host.directory.agents.get(id).unwrap(), &cx);
         let chosen = row("chosen");
@@ -1202,7 +1038,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let rows = needs_you(&fleet, &cx);
         // Finished work waiting for review is not Reef's business.
@@ -1213,7 +1048,8 @@ mod tests {
         assert_eq!(ask["question"], "Which part?");
         assert_eq!(rows[0].1["workspace"], "shop-fix");
         assert_eq!(rows[0].1["project"], "shop");
-        assert_eq!(rows[1].1["labels"], json!(["Billing", "infra"]));
+        assert_eq!(rows[1].1["labels"], json!(["billing", "infra"]));
+        assert_eq!(rows[1].1["tiers"], json!(["billing", "infra"]));
         assert_eq!(rows[0].1["notify"], true);
         assert_eq!(rows[1].1["notify"], false);
         let all = agent_list(&fleet, &ListSpec::default(), &cx);
@@ -1258,11 +1094,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(rows_of(&fleet, words), ["example-host/a"]);
-        let label = AgentFilter {
-            labels: vec!["billing".into()],
+        // By a band, everyone under it; by a lane, only that lane.
+        let place = |key: String| AgentFilter {
+            labels: vec![key],
             ..Default::default()
         };
-        assert_eq!(rows_of(&fleet, label), ["example-host/a"]);
+        let billing = fleet::bands::key(&[Some("billing".into())]);
+        assert_eq!(rows_of(&fleet, place(billing)), ["example-host/a"]);
+        let lane = fleet::tiers::lane_key(&[Some("billing".into())]);
+        assert!(rows_of(&fleet, place(lane)).is_empty());
+        assert_eq!(rows_of(&fleet, place(UNPLACED.into())), ["example-host/b"]);
         let other = AgentFilter {
             hosts: vec!["elsewhere".into()],
             ..Default::default()
@@ -1286,7 +1127,6 @@ mod tests {
             let cx = Context {
                 settings,
                 replies: &replies,
-                labels: None,
             };
             let spec = ListSpec {
                 filter: AgentFilter {
@@ -1323,7 +1163,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let row = |id: &str| {
             agent_row(
@@ -1340,14 +1179,21 @@ mod tests {
     }
 
     #[test]
-    fn background_agents_are_one_label_group_and_one_label_choice() {
+    fn background_agents_are_one_lane_and_one_place_to_filter_by() {
         let at = "2026-10-17T10:00:00Z";
         let mut fleet = one_host(vec![
             agent("billing", "w1", at, json!({})),
             agent("loose", "w2", at, json!({})),
             agent("helper", "w3", at, json!({})),
         ]);
-        // Labelled like w1, but background: only in Background.
+        // Tiered like w1's, but background: only in Background.
+        let tiered = json!({"crusteo_t1": "billing"});
+        fleet.hosts[0]
+            .directory
+            .agents
+            .get_mut("helper")
+            .unwrap()
+            .labels = tiered.as_object().unwrap().clone();
         fleet.hosts[0]
             .directory
             .apply_push(&json!({"type": "workspace_update",
@@ -1360,7 +1206,6 @@ mod tests {
             let cx = Context {
                 settings,
                 replies: &replies,
-                labels: None,
             };
             let spec = ListSpec {
                 group: Grouping::Label,
@@ -1390,36 +1235,36 @@ mod tests {
             (groups(&list.groups), keys(&list).join(" "))
         };
         let (groups, rows) = by_label(&settings, vec![]);
+        let lane = fleet::tiers::lane_key(&[Some("billing".into()), Some("infra".into())]);
         assert_eq!(
             groups,
             [
-                ("label:billing".into(), 1),
-                ("label:infra".into(), 1),
-                ("label:".into(), 1),
+                (lane.clone(), 1),
+                (UNPLACED.into(), 1),
                 (BACKGROUND_GROUP.into(), 1),
             ]
         );
         assert!(rows.contains("background|example-host/helper"));
         assert_eq!(rows.matches("example-host/helper").count(), 1);
 
-        // Background chooses exactly them; Billing no longer does.
+        // Background chooses exactly them; billing no longer does.
         let (_, rows) = by_label(&settings, vec![BACKGROUND.into()]);
         assert_eq!(rows, "background|example-host/helper");
-        let (_, rows) = by_label(&settings, vec!["billing".into()]);
-        assert!(!rows.contains("helper"), "{rows}");
+        let billing = fleet::bands::key(&[Some("billing".into())]);
+        let (_, rows) = by_label(&settings, vec![billing]);
+        assert_eq!(rows, format!("{lane}|example-host/billing"));
 
         // Hidden, there is no Background group, and choosing it is ignored.
         settings.show_background = false;
         let (groups, _) = by_label(&settings, vec![]);
         assert!(!groups.iter().any(|(key, _)| key == BACKGROUND_GROUP));
         let (groups, _) = by_label(&settings, vec![BACKGROUND.into()]);
-        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.len(), 2);
 
         // Other groupings keep it where it was.
         let cx = Context {
             settings: &Settings::default(),
             replies: &replies,
-            labels: None,
         };
         let by_workspace = agent_list(
             &fleet,
@@ -1483,7 +1328,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let spec = ListSpec {
             filter: AgentFilter {
@@ -1535,7 +1379,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let keys_for = |attention: Attention, sort: Sorting| -> Vec<String> {
             let spec = ListSpec {
@@ -1621,7 +1464,6 @@ mod tests {
         let cx = Context {
             settings: &settings,
             replies: &replies,
-            labels: None,
         };
         let spec = ListSpec {
             group: Grouping::Workspace,
@@ -1660,119 +1502,124 @@ mod tests {
         assert!(one.cards.is_empty());
     }
 
-    #[test]
-    fn a_raised_label_is_a_band_of_its_agents_other_labels() {
-        let group =
-            |key: &str, name: &str| (format!("label:{key}"), name.to_string(), key.to_string());
-        let lanes = |groups, bands: &[&str]| -> Vec<(String, String, Option<String>)> {
-            let bands: Vec<String> = bands.iter().map(|b| format!("label:{b}")).collect();
-            let mut slots = banded(groups, &bands);
-            slots.sort_by(|a, b| a.order.cmp(&b.order));
-            (slots.into_iter())
-                .map(|s| (s.key, s.label, s.band.map(|band| band.key)))
-                .collect()
-        };
-        let both = || vec![group("infra", "Infra"), group("web", "Web")];
-        // Nothing raised: a lane per label.
-        assert_eq!(lanes(both(), &[]).len(), 2);
-        // Infra raised: its agent sits under Infra, in Web's lane there.
-        assert_eq!(
-            lanes(both(), &["infra"]),
-            [(
-                "band:label:infra>label:web".into(),
-                "Web".into(),
-                Some("label:infra".into())
-            )]
-        );
-        // With no other label, in "just Infra".
-        assert_eq!(
-            lanes(vec![group("infra", "Infra")], &["infra"]),
-            [(
-                "band:label:infra>".into(),
-                "just Infra".into(),
-                Some("label:infra".into())
-            )]
-        );
-        // Both raised: two bands, "just" each.
-        let keys: Vec<String> = lanes(both(), &["infra", "web"])
-            .into_iter()
-            .map(|(key, ..)| key)
+    /// A fleet at `home › a`, `home › b`, `home › b › deep`, `work` and
+    /// `work › solo`, an agent each, with Reef's styles: work first.
+    fn tiered() -> Fleet {
+        let at = "2026-10-17T10:00:00Z";
+        let paths: [&[&str]; 5] = [
+            &["home", "a"],
+            &["home", "b"],
+            &["home", "b", "deep"],
+            &["work"],
+            &["work", "solo"],
+        ];
+        let agents = (paths.iter().enumerate())
+            .map(|(ix, path)| {
+                let labels: Map<String, Value> = (path.iter().enumerate())
+                    .map(|(tier, value)| (fleet::tiers::key(tier + 1), json!(value)))
+                    .collect();
+                agent(&format!("x{ix}"), "w2", at, json!({ "labels": labels }))
+            })
             .collect();
-        assert_eq!(keys, ["band:label:infra>", "band:label:web>"]);
-        // Unlabelled agents are not touched.
-        let none = vec![(
-            "label:".to_string(),
-            "No label".to_string(),
-            "\u{10FFFF}".to_string(),
-        )];
-        assert_eq!(lanes(none, &["infra"])[0].0, "label:");
+        let mut fleet = one_host(agents);
+        let mut catalog = fleet::labels::Catalog::default();
+        catalog
+            .order_tiers(&["work".into(), "home".into()])
+            .unwrap();
+        catalog.order_tiers(&["a".into(), "b".into()]).unwrap();
+        catalog.color_tier("home", "sky").unwrap();
+        catalog.color_tier("b", "orange").unwrap();
+        fleet.labels = Some(catalog);
+        fleet
     }
 
-    /// By combination, as crusteo's Lanes: the raised labels an agent has,
-    /// together, are its band; its other labels, together, its lane there.
     #[test]
-    fn by_combination_raised_labels_are_one_band_over_the_rest() {
-        let group =
-            |key: &str, name: &str| (format!("label:{key}"), name.to_string(), key.to_string());
-        let raised = |names: &[&str]| -> Vec<String> {
-            names.iter().map(|b| format!("label:{b}")).collect()
+    fn map_lanes_are_tier_lanes_in_reef_order_under_their_bands() {
+        let fleet = tiered();
+        let (settings, replies) = (Settings::default(), HashMap::new());
+        let cx = Context {
+            settings: &settings,
+            replies: &replies,
         };
-        let three = || {
-            vec![
-                group("api", "api"),
-                group("billing", "billing"),
-                group("metrics", "metrics"),
-            ]
+        let spec = ListSpec {
+            group: Grouping::Label,
+            ..Default::default()
         };
-
-        // Nothing raised: the combination, which offers each label to raise.
-        let plain = combined(three(), &[]);
-        assert_eq!(plain.key, "combo:label:api+label:billing+label:metrics");
-        assert_eq!(plain.label, "api + billing + metrics");
-        assert!(plain.band.is_none());
-        let offered: Vec<&str> = plain
-            .raisable
-            .iter()
-            .map(|(_, name)| name.as_str())
+        let map = map_view(&fleet, &spec, &[], &cx);
+        let titles: Vec<&str> = (map.lanes.iter())
+            .map(|lane| lane["label"].as_str().unwrap())
             .collect();
-        assert_eq!(offered, ["api", "billing", "metrics"]);
-
-        // One raised: its band, holding the rest's combination.
-        let one = combined(three(), &raised(&["billing"]));
-        let band = one.band.clone().unwrap();
         assert_eq!(
-            (band.key.as_str(), band.name.as_str()),
-            ("label:billing", "billing")
+            titles,
+            [
+                "work",
+                "work › solo",
+                "home › a",
+                "home › b",
+                "home › b › deep"
+            ]
         );
-        assert_eq!(band.labels, ["label:billing"]);
-        assert_eq!(one.key, "band:label:billing>combo:label:api+label:metrics");
-        assert_eq!(one.label, "api + metrics");
-        assert_eq!(one.group.as_deref(), Some("combo:label:api+label:metrics"));
+        let bands = |ix: usize| -> Vec<&str> {
+            (map.lanes[ix]["bands"].as_array().into_iter().flatten())
+                .map(|band| band["label"].as_str().unwrap())
+                .collect()
+        };
+        // t1 bands over two lanes or more, and t2's where one holds two.
+        assert_eq!(bands(0), ["work"]);
+        assert_eq!(bands(2), ["home"]);
+        assert_eq!(bands(3), ["home", "b"]);
+        assert_eq!(bands(4), ["home", "b"]);
+        // A lane takes its t2's colour, else its t1's; a band its value's.
+        let work = fleet::tiers::style(&fleet, "work").color;
+        assert_eq!(map.lanes[0]["color"], label_color("work", Some(&work)));
+        assert_eq!(map.lanes[3]["color"], label_color("b", Some("orange")));
+        assert_eq!(map.lanes[4]["color"], map.lanes[3]["color"]);
         assert_eq!(
-            one.raisable.len(),
-            2,
-            "its other labels can still be raised"
+            map.lanes[2]["bands"][0]["color"],
+            label_color("home", Some("sky"))
         );
+        assert_eq!(map.lanes[3]["path"], json!(["home", "b"]));
 
-        // Two raised: one combined band, which lowers both.
-        let two = combined(three(), &raised(&["billing", "metrics"]));
-        let band = two.band.clone().unwrap();
-        assert_eq!(band.name, "billing + metrics");
-        assert_eq!(band.labels, ["label:billing", "label:metrics"]);
-        assert_eq!(two.label, "api");
-        assert_eq!(two.raisable, [("label:api".to_string(), "api".to_string())]);
+        // Filtered to one band, the other's bars go with it.
+        let home = ListSpec {
+            filter: AgentFilter {
+                labels: vec![fleet::bands::key(&[Some("home".into())])],
+                ..Default::default()
+            },
+            ..spec
+        };
+        let map = map_view(&fleet, &home, &[], &cx);
+        assert_eq!(map.lanes.len(), 3);
+        let list = agent_list(&fleet, &home, &cx);
+        assert_eq!(list.groups[1]["label"], "home › b");
+        assert_eq!(list.groups[1]["color"], label_color("b", Some("orange")));
+    }
 
-        // All raised: "just" the band.
-        let all = combined(three(), &raised(&["api", "billing", "metrics"]));
-        assert_eq!(all.label, "just api + billing + metrics");
-        assert!(all.group.is_none() && all.raisable.is_empty());
-
-        // An agent without the raised label is untouched.
-        let other = combined(vec![group("api", "api")], &raised(&["billing"]));
+    #[test]
+    fn a_phone_learns_every_place_and_each_values_colour() {
+        let info = tier_info(&tiered());
+        let places: Vec<&str> = (info["places"].as_array().unwrap().iter())
+            .map(|place| place["label"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            (other.key.as_str(), other.band.is_none()),
-            ("label:api", true)
+            places,
+            [
+                "work",
+                "work › solo",
+                "home",
+                "home › a",
+                "home › b",
+                "home › b › deep"
+            ]
         );
+        assert_eq!(
+            info["places"][2]["key"],
+            fleet::bands::key(&[Some("home".into())])
+        );
+        let home = &info["values"]["home"];
+        assert_eq!(home["name"], "sky");
+        assert_eq!(home["color"], label_color("home", Some("sky")));
+        assert_eq!(info["palette"].as_array().unwrap().len(), 10);
     }
 
     #[test]
@@ -1783,17 +1630,6 @@ mod tests {
         assert!(picked.starts_with('#'));
         assert_eq!(label_color("search", None), picked, "the same every time");
         assert_eq!(label_color("search", Some("not a colour")), picked);
-        let mut fleet = one_host(vec![]);
-        fleet.hosts[0]
-            .directory
-            .apply_labels_reply(&json!({"labels": [{"name": "Billing", "color": "sky"}]}));
-        let colors = label_colors(&fleet);
-        assert_eq!(
-            colors["billing"],
-            json!({"name": "Billing", "color": "#6aa6ce"})
-        );
-        // Used by a workspace but never defined: still coloured.
-        assert_eq!(colors["infra"]["color"], label_color("infra", None));
     }
 
     #[test]
@@ -1808,32 +1644,32 @@ mod tests {
             .iter()
             .map(|g| (g["label"].as_str().unwrap(), g["total"].as_u64().unwrap()))
             .collect();
-        // Two agents carry both labels; the rest have none, shown last.
-        assert_eq!(groups, [("Billing", 2), ("infra", 2), ("No label", 2)]);
+        // Two agents are at billing › infra; the rest have no tier, last.
+        assert_eq!(groups, [("billing › infra", 2), ("Unplaced", 2)]);
+        let lane = fleet::tiers::lane_key(&[Some("billing".into()), Some("infra".into())]);
         assert_eq!(
             keys(&by_label),
             [
-                "label:billing|example-a/zed",
-                "label:infra|example-a/zed",
-                "label:|example-a/new"
+                format!("{lane}|example-a/zed"),
+                format!("{UNPLACED}|example-a/new")
             ]
         );
-        assert_eq!(by_label.rows[0].1["group"], "label:billing");
+        assert_eq!(by_label.rows[0].1["group"], json!(lane));
 
-        // By combination, each agent is in one group, under all its labels.
+        // By combination is the same: a lane is all an agent's tiers.
         let by_combination = list(ListSpec {
             group: Grouping::Combination,
             ..Default::default()
         });
-        let groups: Vec<(&str, u64)> = (by_combination.groups.iter())
-            .map(|g| (g["label"].as_str().unwrap(), g["total"].as_u64().unwrap()))
-            .collect();
-        assert_eq!(groups, [("Billing + infra", 2), ("No label", 2)]);
-        assert_eq!(by_combination.rows.len(), 4, "no agent twice");
         assert_eq!(
-            by_combination.groups[0]["key"],
-            "combo:label:billing+label:infra"
+            by_combination.groups,
+            list(ListSpec {
+                group: Grouping::Label,
+                ..Default::default()
+            })
+            .groups
         );
+        assert_eq!(by_combination.rows.len(), 4, "no agent twice");
 
         let by_state = list(ListSpec {
             group: Grouping::State,

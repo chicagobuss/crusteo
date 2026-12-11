@@ -12,6 +12,7 @@ use std::sync::Arc;
 use burrow_protocol::codes::rpc;
 use burrow_protocol::directory::AgentSnapshot;
 use burrow_protocol::envelope::{rpc_error, session};
+use burrow_protocol::queue;
 use burrow_provider::Image;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +34,16 @@ pub struct ClientShape {
     pub compact_provider_snapshots: bool,
     /// Terminal restores go as replay chunks (`terminal_chunked_replay`).
     pub chunked_terminal_replay: bool,
+    /// The client lets the host assign subscription ids
+    /// (`owned_subscriptions`). A checkout diff it names itself is refused.
+    pub owned_subscriptions: bool,
+    /// The client knows the active-turn behaviours
+    /// (`agent_active_turn_behaviors`, Paseo 0.17.2): without it, an agent's
+    /// message queues unless it asks to interrupt.
+    pub active_turn_behaviors: bool,
+    /// The client reads `provider_switch` timeline items
+    /// (`timeline_provider_switches`, Paseo 0.18): without it, none are sent.
+    pub provider_switches: bool,
 }
 
 /// The kinds this module answers.
@@ -55,6 +66,9 @@ pub const KINDS: &[&str] = &[
     "get_providers_snapshot_request",
     "refresh_providers_snapshot_request",
     "list_commands_request",
+    "agent.provider.switch.request",
+    queue::WITHDRAW_REQUEST,
+    queue::PROMOTE_REQUEST,
 ];
 
 #[derive(Debug, Deserialize)]
@@ -90,7 +104,9 @@ pub(crate) struct AgentConfig {
     pub title: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
-    /// Set in the agent's environment (`paseo run --env`).
+    /// COMPAT(configEnv): `burrow run --env` before 0.3.0 sent the
+    /// environment here; Paseo's place is the request's own `env`. Remove
+    /// in 0.4.0.
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
 }
@@ -100,6 +116,9 @@ pub(crate) struct AgentConfig {
 struct Create {
     request_id: String,
     config: AgentConfig,
+    /// Set in the agent's environment (`paseo run --env`).
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
     #[serde(default)]
     workspace_id: Option<String>,
     #[serde(default)]
@@ -286,11 +305,15 @@ struct SendRequest {
     message_id: Option<String>,
     #[serde(default)]
     images: Option<Vec<ImagePayload>>,
+    /// `AgentActiveTurnBehaviorSchema`: anything else does not validate.
     #[serde(default)]
-    active_turn_behavior: Option<String>,
+    active_turn_behavior: Option<ActiveTurnBehavior>,
     /// The agent sending it, when one is (Paseo 0.12's provenance).
     #[serde(default)]
     source_agent_id: Option<String>,
+    /// The host that agent is on, when not this one (Paseo 0.13).
+    #[serde(default)]
+    source_agent_server_id: Option<String>,
     /// Burrow's own: a sender outside Burrow, by name (`burrow send
     /// --from`). Shown as a message from it; `sourceAgentId` wins.
     #[serde(default)]
@@ -298,6 +321,38 @@ struct SendRequest {
     /// Paseo 0.13: the mode to switch the agent to before the prompt.
     #[serde(default)]
     session_mode: Option<String>,
+}
+
+/// `AgentActiveTurnBehaviorSchema` (`messages.ts:1472` at v0.19.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ActiveTurnBehavior {
+    Interrupt,
+    Steer,
+    Queue,
+}
+
+impl ActiveTurnBehavior {
+    fn name(self) -> &'static str {
+        match self {
+            ActiveTurnBehavior::Interrupt => "interrupt",
+            ActiveTurnBehavior::Steer => "steer",
+            ActiveTurnBehavior::Queue => "queue",
+        }
+    }
+}
+
+/// The behaviour an agent's message gets from a client that does not say
+/// it knows the behaviours (`agent_active_turn_behaviors`): Paseo's CLIs
+/// and hosts before 0.17.2 sent `steer` for every agent's message, meaning
+/// "wait for the turn to end", so only an interrupt stays one
+/// (`agentSenderBehavior`, `session.ts:9913-9921` at v0.19.1,
+/// `COMPAT(agentActiveTurnBehaviors)`).
+fn older_agent_sender(requested: Option<ActiveTurnBehavior>) -> &'static str {
+    match requested {
+        Some(ActiveTurnBehavior::Interrupt) => "interrupt",
+        _ => "queue",
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,10 +372,12 @@ struct WaitRequest {
 }
 
 /// `wait_for_finish_request`; with a `turnId`, the finish of that turn;
-/// with a queued prompt's `messageId`, of that prompt's turn, not of the
-/// one it waited behind, and `error` when the prompt never got a turn
-/// (dropped by a stop or a restart). Paseo's statuses have no word for
-/// dropped, so it is `error`, with no `lastMessage` and no `turnId`.
+/// with a prompt's `messageId`, of the turn that prompt is in, not of the
+/// one it waited behind, and `error` when the prompt got no turn and will
+/// get none (its agent was deleted or Burrow restarted first, or the
+/// prompt could not be sent; a prompt outlives its agent's CLI). Paseo's statuses have no word for that, so it
+/// is `error`, with no `lastMessage` and no `turnId`. A prompt a Stop holds
+/// keeps the wait pending, until the agent's next prompt carries it.
 async fn wait_for(daemon: &Arc<Daemon>, request: &WaitRequest) -> Value {
     let Some(message_id) = request.message_id.as_deref() else {
         let turn = request.turn_id.as_deref();
@@ -330,9 +387,9 @@ async fn wait_for(daemon: &Arc<Daemon>, request: &WaitRequest) -> Value {
         .read(|store| store.find_agent(&request.agent_id).map(|a| a.id.clone()))
         .unwrap_or_else(|| request.agent_id.clone());
     let (waited, left) =
-        agents::wait_started_within(daemon, &agent_id, message_id, request.timeout_ms).await;
+        agents::wait_bound_within(daemon, &agent_id, message_id, request.timeout_ms).await;
     match waited {
-        agents::Waited::Started { turn } => {
+        agents::Waited::Bound { turn } => {
             agents::wait_for_turn(daemon, &agent_id, turn.as_deref(), left).await
         }
         agents::Waited::TimedOut => {
@@ -340,10 +397,10 @@ async fn wait_for(daemon: &Arc<Daemon>, request: &WaitRequest) -> Value {
             json!({"status": "timeout", "final": agent, "error": null, "lastMessage": null,
                    "turnId": null})
         }
-        agents::Waited::Dropped => {
+        agents::Waited::Ended { error } => {
             let agent = daemon.read(|store| store.agent(&agent_id).cloned());
             json!({"status": "error", "final": agent, "lastMessage": null, "turnId": null,
-                   "error": "The queued prompt was dropped: the agent was stopped, closed or restarted before it got to it"})
+                   "error": error})
         }
     }
 }
@@ -397,6 +454,9 @@ struct SetMode {
     request_id: String,
     agent_id: String,
     mode_id: String,
+    /// Paseo 0.19: the provider the change is meant for.
+    #[serde(default)]
+    expected_provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,6 +466,8 @@ struct SetModel {
     agent_id: String,
     #[serde(default)]
     model_id: Option<String>,
+    #[serde(default)]
+    expected_provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -415,6 +477,40 @@ struct SetThinking {
     agent_id: String,
     #[serde(default)]
     thinking_option_id: Option<String>,
+    #[serde(default)]
+    expected_provider: Option<String>,
+}
+
+/// `agent.provider.switch.request` (`AgentProviderSwitchRequestSchema`,
+/// `messages.ts:2500-2516` at v0.19.1). An uploaded image among its
+/// attachments goes with its images; other attachments are not Burrow's
+/// (as for a send): they are taken and left out.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SwitchRequest {
+    request_id: String,
+    agent_id: String,
+    provider: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    mode_id: Option<String>,
+    #[serde(default)]
+    thinking_option_id: Option<String>,
+    #[serde(default)]
+    provider_options: Option<serde_json::Map<String, Value>>,
+    text: String,
+    message_id: String,
+    #[serde(default)]
+    images: Option<Vec<ImagePayload>>,
+    #[serde(default)]
+    attachments: Option<Vec<Value>>,
+    /// Only `"queue"` validates.
+    #[serde(default)]
+    active_turn_behavior: Option<String>,
+    /// The settings sent as `null` ([`agents::Switch::nulls`]).
+    #[serde(skip)]
+    nulls: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -431,6 +527,173 @@ struct Plain {
     request_id: String,
     #[serde(default)]
     agent_id: Option<String>,
+}
+
+/// A taken send's `send_agent_message_response` payload: Paseo's fields,
+/// with the receipt of a prompt admitted to the queue (`messageId`,
+/// `activeTurnBehavior`, `guidance`; `send_agent_message_response`,
+/// `session.ts:10294-10310` at v0.19.1), and Burrow's own beyond them:
+/// `disposition` (`queued`, or for a person's steer or interrupt what
+/// became of it), `messageId` for any prompt, and `turnId` once it has its
+/// turn. A queued prompt is answered at admission, with its receipt.
+fn send_reply(request_id: &str, sent: agents::Delivered) -> Value {
+    let mut payload = json!({"requestId": request_id, "agentId": sent.agent_id,
+        "accepted": true, "error": null, "disposition": sent.delivery.name(),
+        "messageId": sent.message_id});
+    if sent.delivery == agents::Delivery::Queued {
+        payload["deliveryStatus"] = "queued".into();
+    }
+    if let Some(receipt) = sent.receipt {
+        payload["activeTurnBehavior"] = receipt.behavior.into();
+        payload["guidance"] = receipt.guidance.into();
+    }
+    if let Some(turn) = sent.turn_id {
+        payload["turnId"] = turn.into();
+    }
+    payload
+}
+
+/// `agent.provider.switch.response`'s payload for a switch request, as
+/// Paseo answers one (`session.ts:9924-10112` at v0.19.1): accepted, with
+/// the agent as it is then, once the first turn on the new provider has
+/// started; `deliveryStatus: "queued"` and the `messageId` when it waits in
+/// the queue (asked to, or behind prompts for the provider it leaves); a
+/// retry of a switch that went is accepted again. A switch that failed is
+/// not accepted, with the error, and with the agent when the chat moved
+/// nonetheless (its first turn did not start: Paseo's
+/// `AgentProviderSwitchStartError`).
+async fn switch_provider(daemon: &Arc<Daemon>, request: SwitchRequest) -> Value {
+    let refused = |agent_id: &str, error: String| {
+        json!({"requestId": request.request_id, "agentId": agent_id,
+               "accepted": false, "error": error})
+    };
+    let found = daemon.read(|store| store.find_agent(&request.agent_id).map(|a| a.id.clone()));
+    let Some(agent_id) = found else {
+        let error = format!("Agent not found: {}", request.agent_id);
+        return refused(&request.agent_id, error);
+    };
+    agents::until_provider_of(daemon, &agent_id).await;
+    let switch = agents::Switch {
+        provider: request.provider.clone(),
+        model: request.model.clone(),
+        mode_id: request.mode_id.clone(),
+        thinking_option_id: request.thinking_option_id.clone(),
+        provider_options: request.provider_options.clone().map(Value::Object),
+        nulls: request.nulls.clone(),
+    };
+    let provider_of = || daemon.read(|store| store.agent(&agent_id).map(|a| a.provider.clone()));
+    let before = provider_of();
+    let queue = request.active_turn_behavior.is_some();
+    let (text, id) = (&request.text, request.message_id.clone());
+    // Inline images first, then uploaded ones (`resolveAgentPrompt`,
+    // `prompt-attachments.ts:59-117`; Codex's M7 review 25).
+    let inline = (request.images.iter().flatten()).map(|image| Image {
+        data: image.data.clone(),
+        mime_type: image.mime_type.clone(),
+    });
+    let mut images: Vec<Image> = inline.collect();
+    let uploaded: Vec<Value> = (request.attachments.iter().flatten())
+        .filter(|a| a["type"] == "uploaded_file" && a["role"] == "image")
+        .cloned()
+        .collect();
+    if !uploaded.is_empty() {
+        let reader = daemon.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            let read = uploaded.iter().map(|a| reader.attachments.uploaded(a));
+            read.collect::<Result<Vec<_>, String>>()
+        });
+        match read.await.unwrap_or_else(|error| Err(error.to_string())) {
+            Ok(read) => images.extend(read),
+            Err(error) => return refused(&agent_id, error),
+        }
+    }
+    let sent = agents::send_switch(daemon, &agent_id, text, id, images, &switch, queue).await;
+    // Left out for an agent gone by now: Paseo's `agent` is optional, not
+    // nullable (`messages.ts:5951`; Gemini's M7 review 16).
+    let agent = daemon.read(|store| store.agent(&agent_id).cloned());
+    let agent = agent.and_then(|agent| serde_json::to_value(agent).ok());
+    match sent {
+        Ok(sent) => {
+            let mut payload = json!({"requestId": request.request_id, "agentId": agent_id,
+                                     "accepted": true, "error": null});
+            if let Some(agent) = agent {
+                payload["agent"] = agent;
+            }
+            if sent.delivery == agents::Delivery::Queued {
+                payload["deliveryStatus"] = "queued".into();
+                payload["messageId"] = sent.message_id.into();
+            }
+            payload
+        }
+        Err(error) => {
+            let mut payload = refused(&agent_id, error);
+            // The chat moved, or this request's first turn went to the
+            // provider and did not start there (a committed switch retried,
+            // Paseo's `AgentProviderSwitchStartError`; Codex's M7b review 23).
+            let moved = before.as_deref() != Some(switch.provider.as_str())
+                && provider_of().as_deref() == Some(switch.provider.as_str());
+            let sent = agents::switch_sent(daemon, &agent_id, &request.message_id);
+            let agent = agent.filter(|_| moved || sent);
+            if let Some(agent) = agent {
+                payload["agent"] = agent;
+            }
+            payload
+        }
+    }
+}
+
+/// `agent.queue.withdraw.request`: the message taken out, or why not
+/// (`not_found`, `already_dispatching`); an unknown agent is the `error`.
+async fn withdraw(
+    daemon: &Arc<Daemon>,
+    request: queue::WithdrawRequest,
+) -> queue::WithdrawResponse {
+    let queue::WithdrawRequest {
+        request_id,
+        agent_id,
+        message_id,
+    } = request;
+    let withdrawn = agents::withdraw_queued(daemon, &agent_id, &message_id).await;
+    let (item, reason, error) = match withdrawn {
+        Ok((_, Ok(item))) => (Some(item), None, None),
+        Ok((_, Err(reason))) => (None, Some(reason), None),
+        Err(error) => (None, None, Some(error)),
+    };
+    queue::WithdrawResponse {
+        request_id,
+        agent_id,
+        message_id,
+        withdrawn: item.is_some(),
+        item,
+        reason,
+        error,
+    }
+}
+
+/// `agent.queue.promote.request`: whether the message, and everything
+/// before it, was sent now, or why not.
+async fn promote(daemon: &Arc<Daemon>, request: queue::PromoteRequest) -> queue::PromoteResponse {
+    let queue::PromoteRequest {
+        request_id,
+        agent_id,
+        message_id,
+        active_turn_behavior,
+    } = request;
+    let promoted =
+        agents::promote_queued(daemon, &agent_id, &message_id, active_turn_behavior).await;
+    let (promoted, reason, error) = match promoted {
+        Ok((_, Ok(()))) => (true, None, None),
+        Ok((_, Err(reason))) => (false, Some(reason), None),
+        Err(error) => (false, None, Some(error)),
+    };
+    queue::PromoteResponse {
+        request_id,
+        agent_id,
+        message_id,
+        promoted,
+        reason,
+        error,
+    }
 }
 
 /// `None`: the message did not validate.
@@ -466,25 +729,29 @@ pub fn handle(
         "send_agent_message_request" => {
             let request: SendRequest = parse(message)?;
             spawn(Box::pin(async move {
-                // As Paseo: the mode changes first, and a mode the agent
-                // cannot take fails the send.
-                agents::until_provider_of(&daemon, &request.agent_id).await;
-                let switched = match request.session_mode.as_deref().filter(|m| !m.is_empty()) {
-                    Some(mode) => {
-                        agents::configure(&daemon, &request.agent_id, Setting::Mode(mode.into()))
-                            .map(drop)
-                    }
-                    None => Ok(()),
-                };
-                if let Err(error) = switched {
-                    return vec![session(
-                        "send_agent_message_response",
-                        json!({"requestId": request.request_id, "agentId": request.agent_id,
-                               "accepted": false, "error": error}),
-                    )];
-                }
+                // As Paseo 0.18: a mode the agent cannot take fails the
+                // send, and one it can is the agent's when the prompt's
+                // turn begins, not while the prompt waits behind another.
+                // A queued message is answered at admission, with its
+                // receipt, as Paseo 0.19.1 answers every client
+                // (`session.ts:10277-10310`).
                 let agent_sender =
                     (request.source_agent_id.as_deref()).filter(|s| !s.trim().is_empty());
+                let requested = request.active_turn_behavior;
+                let from_agent = agent_sender.is_some() || request.source_name.is_some();
+                let behavior = match (from_agent, shape.active_turn_behaviors) {
+                    (true, false) => Some(older_agent_sender(requested)),
+                    _ => requested.map(ActiveTurnBehavior::name),
+                };
+                let asks = agents::Asks {
+                    behavior,
+                    mode: request.session_mode.as_deref(),
+                    at_admission: true,
+                    source_server: (request.source_agent_server_id.as_deref())
+                        .filter(|_| agent_sender.is_some()),
+                    wanted: None,
+                    switch: None,
+                };
                 let result = match (agent_sender, request.source_name.as_deref()) {
                     (None, Some(name)) => {
                         agents::send_from_outside(
@@ -493,7 +760,7 @@ pub fn handle(
                             &request.text,
                             request.message_id,
                             images(request.images),
-                            request.active_turn_behavior.as_deref(),
+                            asks,
                             name,
                         )
                         .await
@@ -505,31 +772,34 @@ pub fn handle(
                             &request.text,
                             request.message_id,
                             images(request.images),
-                            request.active_turn_behavior.as_deref(),
+                            asks,
                             agent_sender,
                         )
                         .await
                     }
                 };
-                // Beyond Paseo's fields: what became of it, and the message
-                // id to wait on when it was queued.
                 let payload = match result {
-                    Ok(sent) => {
-                        let mut payload = json!({"requestId": request.request_id,
-                            "agentId": sent.agent_id, "accepted": true, "error": null,
-                            "disposition": sent.delivery.name(), "messageId": sent.message_id});
-                        if let agents::Delivery::Queued { position } = sent.delivery {
-                            payload["queuePosition"] = position.into();
-                        }
-                        if let Some(turn) = sent.turn_id {
-                            payload["turnId"] = turn.into();
-                        }
-                        payload
-                    }
+                    Ok(sent) => send_reply(&request.request_id, sent),
                     Err(error) => json!({"requestId": request.request_id,
                         "agentId": request.agent_id, "accepted": false, "error": error}),
                 };
                 vec![session("send_agent_message_response", payload)]
+            }))
+        }
+        // Paseo 0.19.1's queue track: Cancel and Send now. Answered once the
+        // queue is saved, after the update it causes (`session.ts:9639-9720`).
+        queue::WITHDRAW_REQUEST => {
+            let request: queue::WithdrawRequest = parse(message)?;
+            spawn(Box::pin(async move {
+                let response = withdraw(&daemon, request).await;
+                vec![session(queue::WITHDRAW_RESPONSE, response)]
+            }))
+        }
+        queue::PROMOTE_REQUEST => {
+            let request: queue::PromoteRequest = parse(message)?;
+            spawn(Box::pin(async move {
+                let response = promote(&daemon, request).await;
+                vec![session(queue::PROMOTE_RESPONSE, response)]
             }))
         }
         // `paseo send`, `paseo run` and `paseo wait` wait with it.
@@ -686,6 +956,7 @@ pub fn handle(
                 agent_id: request.agent_id,
                 setting: Setting::Mode(request.mode_id),
                 with_notice: true,
+                expected_provider: request.expected_provider,
             };
             change.answer(daemon, spawn)
         }
@@ -697,6 +968,7 @@ pub fn handle(
                 agent_id: request.agent_id,
                 setting: Setting::Model(request.model_id),
                 with_notice: false,
+                expected_provider: request.expected_provider,
             };
             change.answer(daemon, spawn)
         }
@@ -708,8 +980,29 @@ pub fn handle(
                 agent_id: request.agent_id,
                 setting: Setting::Thinking(request.thinking_option_id),
                 with_notice: true,
+                expected_provider: request.expected_provider,
             };
             change.answer(daemon, spawn)
+        }
+        // Paseo 0.19's provider switch (`session.ts:9924-10112` at v0.19.1).
+        "agent.provider.switch.request" => {
+            let mut request: SwitchRequest = parse(message)?;
+            // `providerOptions` is an object or absent in Paseo's queue
+            // (`messages.ts:1481`): a `null` is not kept (Codex's M7b
+            // review 23).
+            let settings = ["model", "modeId", "thinkingOptionId"];
+            request.nulls = (settings.into_iter())
+                .filter(|key| message.get(*key).is_some_and(Value::is_null))
+                .map(str::to_string)
+                .collect();
+            let queue = request.active_turn_behavior.as_deref();
+            if request.message_id.is_empty() || queue.is_some_and(|b| b != "queue") {
+                return None;
+            }
+            spawn(Box::pin(async move {
+                let payload = switch_provider(&daemon, request).await;
+                vec![session("agent.provider.switch.response", payload)]
+            }))
         }
         "get_providers_snapshot_request" => {
             let request: Plain = parse(message)?;
@@ -749,11 +1042,14 @@ struct Change {
     agent_id: String,
     setting: Setting,
     with_notice: bool,
+    /// The provider the change is meant for (`expectedProvider`).
+    expected_provider: Option<String>,
 }
 
 impl Change {
-    /// Answered at once, or, while the providers are still being looked for
-    /// at startup, once the agent's provider is offered.
+    /// Answered once the agent's provider is offered (the providers may
+    /// still be looked for at startup), and once a provider switch under
+    /// way lets it ([`agents::configure`]).
     fn answer(
         self,
         daemon: Arc<Daemon>,
@@ -761,25 +1057,14 @@ impl Change {
             std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send>>,
         ) -> Option<Vec<Value>>,
     ) -> Option<Vec<Value>> {
-        if daemon.agents.discovering() {
-            return spawn(Box::pin(async move {
-                agents::until_provider_of(&daemon, &self.agent_id).await;
-                self.apply(&daemon)
-            }));
-        }
-        Some(self.apply(&daemon))
-    }
-
-    fn apply(self, daemon: &Arc<Daemon>) -> Vec<Value> {
-        let result = agents::configure(daemon, &self.agent_id, self.setting);
-        let reply = accepted_reply(
-            self.reply,
-            &self.request_id,
-            &self.agent_id,
-            result,
-            self.with_notice,
-        );
-        vec![reply]
+        spawn(Box::pin(async move {
+            agents::until_provider_of(&daemon, &self.agent_id).await;
+            let expected = self.expected_provider.as_deref();
+            let (agent, setting) = (&self.agent_id, self.setting);
+            let result = agents::configure(&daemon, agent, setting, expected).await;
+            let (reply, notice, id) = (self.reply, self.with_notice, &self.request_id);
+            vec![accepted_reply(reply, id, agent, result, notice)]
+        }))
     }
 }
 
@@ -942,7 +1227,7 @@ async fn create_with_git(daemon: &Arc<Daemon>, request: Create) -> Result<AgentS
             client_message_id: request.client_message_id,
             images: images(request.images),
             system_prompt: request.config.system_prompt,
-            env: request.config.env.unwrap_or_default(),
+            env: request.env.or(request.config.env).unwrap_or_default(),
             background: request.background == Some(true),
             agent_id: request.agent_id,
             caller_agent_id: request.caller_agent_id,

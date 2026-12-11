@@ -53,9 +53,11 @@ pub async fn fleet(
     filter: &LabelFilter,
 ) -> Result<(Vec<Value>, Vec<String>), String> {
     // Full snapshots, whatever the host's default: the CLI's columns and
-    // --json read them, and --brief compacts them here.
-    let mut args = json!({"includeArchived": all, "includeBackground": all, "limit": 200,
-                          "sinceHours": 720, "verbose": true});
+    // --json read them, and --brief compacts them here. The whole fleet,
+    // not a page of it: a listing or a lookup by name cut short misses
+    // agents without a word.
+    let mut args = json!({"includeArchived": all, "includeBackground": all,
+                          "limit": FLEET_LIMIT, "sinceHours": 720, "verbose": true});
     if !filter.workspace.is_empty() {
         args["workspaceLabels"] = json!(filter.workspace);
     }
@@ -76,7 +78,7 @@ pub async fn fleet(
         .filter(|a| filter.keeps_listed(a))
         .cloned()
         .collect();
-    let missing: Vec<String> = (result["hosts"].as_array().into_iter().flatten())
+    let mut missing: Vec<String> = (result["hosts"].as_array().into_iter().flatten())
         .filter(|h| h["answered"] != true)
         .map(|h| {
             format!(
@@ -86,7 +88,23 @@ pub async fn fleet(
             )
         })
         .collect();
+    if let Some(more) = cut_short(result) {
+        missing.push(format!(
+            "{more} more agents: the fleet's list was cut short"
+        ));
+    }
     Ok((agents, missing))
+}
+
+/// How many agents a listing asks of the fleet: all of them, in practice.
+pub const FLEET_LIMIT: u64 = 100_000;
+
+/// How many agents a `list_agents` answer left out to keep to its limit,
+/// when its `total` says (a Reef's and a Burrow's since 0.3.0).
+pub fn cut_short(listed: &Value) -> Option<u64> {
+    let shown = listed["agents"].as_array().map_or(0, Vec::len) as u64;
+    let total = listed["total"].as_u64()?;
+    (total > shown).then(|| total - shown)
 }
 
 /// The agent `key` names, on this host first, then in the fleet through
@@ -164,6 +182,12 @@ pub fn find<'a>(agents: &'a [Value], key: &str) -> Result<&'a Value, String> {
     if let Some(agent) = agents.iter().find(|agent| id(agent) == key) {
         return Ok(agent);
     }
+    // A whole id names only that agent, as in Paseo's CLI.
+    if crate::store::is_full_agent_id(key) {
+        return Err(format!(
+            "no agent matches \"{key}\" (`burrow ls -a` lists them all)"
+        ));
+    }
     let by_prefix: Vec<&Value> = agents.iter().filter(|a| id(a).starts_with(key)).collect();
     let by_name: Vec<&Value> = (agents.iter())
         .filter(|a| {
@@ -201,6 +225,8 @@ pub fn find<'a>(agents: &'a [Value], key: &str) -> Result<&'a Value, String> {
 
 /// The states `burrow ls` shows in its STATE column, in the order they are
 /// worth acting on: `--state` takes them, and `--group-by` prints them so.
+/// Paseo's `closed` is not one: it reads as `idle` (see [`state`]), and
+/// `--state closed` means `idle`.
 pub const STATES: &[&str] = &[
     "asking",
     "running",
@@ -208,7 +234,6 @@ pub const STATES: &[&str] = &[
     "idle",
     "review",
     "error",
-    "closed",
     "archived",
 ];
 
@@ -223,10 +248,10 @@ pub enum GroupBy {
 /// What `burrow ls` shows: which rows, in which columns, or counts instead.
 #[derive(Debug, Default)]
 pub struct ListOpts {
-    /// `-a`: closed and archived agents too.
+    /// `-a`: archived agents too.
     pub all: bool,
     /// `--state`: only these states, the STATE column's words; given, they
-    /// are shown, closed and archived included.
+    /// are shown, archived included.
     pub states: Vec<String>,
     /// `--on`: only these hosts (a fleet listing's), any case.
     pub hosts: Vec<String>,
@@ -257,8 +282,14 @@ pub fn compact_agent(agent: &Value, now: OffsetDateTime) -> Value {
     {
         item["title"] = title.into();
     }
-    if let Some(status) = agent["status"].as_str().filter(|status| !status.is_empty()) {
-        item["status"] = status.into();
+    // Burrow's own shape, so the status as people read it: Paseo's `closed`
+    // (the CLI stopped, the agent fine) is `idle`, and an archived agent,
+    // whose compact row has no archivedAt, says `archived`. Full snapshots
+    // keep the wire status.
+    if !agent["archivedAt"].is_null() {
+        item["status"] = "archived".into();
+    } else if let Some(status) = agent["status"].as_str().filter(|status| !status.is_empty()) {
+        item["status"] = shown_status(status).into();
     }
     if let Some(attention) = agent["attentionReason"].as_str().filter(|a| !a.is_empty()) {
         item["attention"] = attention.into();
@@ -297,8 +328,9 @@ pub fn compact_agent(agent: &Value, now: OffsetDateTime) -> Value {
 }
 
 /// `burrow ls`: one line per agent, the hidden count, and `--group-by`
-/// instead of rows. Without `all` and without a state filter, closed and
-/// archived agents are hidden: the list is for acting, and neither needs it.
+/// instead of rows. Without `all` and without a state filter, archived
+/// agents are hidden, as `paseo ls` hides them: the list is for acting. An
+/// agent whose CLI is stopped (Paseo's `closed`) is idle and listed.
 /// `--on` picks hosts (only a fleet listing has them), and `--state`
 /// applies to the rows and the `--group-by` counts alike.
 pub fn filtered<'a>(agents: &'a [Value], opts: &ListOpts) -> Vec<&'a Value> {
@@ -313,28 +345,21 @@ pub fn filtered<'a>(agents: &'a [Value], opts: &ListOpts) -> Vec<&'a Value> {
 }
 
 /// The rows a listing shows: without `all` and without a state filter, the
-/// closed and archived agents are hidden, and how many of each. The text
-/// rows and the JSON must list the same agents, so they share this.
-pub fn visible<'a>(agents: &'a [&'a Value], opts: &ListOpts) -> (Vec<&'a Value>, usize, usize) {
-    let mut hidden_closed = 0usize;
-    let mut hidden_archived = 0usize;
+/// archived agents are hidden, and how many. The text rows and the JSON
+/// must list the same agents, so they share this.
+pub fn visible<'a>(agents: &'a [&'a Value], opts: &ListOpts) -> (Vec<&'a Value>, usize) {
+    let mut hidden = 0usize;
     let shown: Vec<&Value> = (agents.iter())
         .copied()
         .filter(|a| {
-            if !opts.all && opts.states.is_empty() {
-                if !a["archivedAt"].is_null() {
-                    hidden_archived += 1;
-                    return false;
-                }
-                if a["status"].as_str() == Some("closed") {
-                    hidden_closed += 1;
-                    return false;
-                }
+            if !opts.all && opts.states.is_empty() && !a["archivedAt"].is_null() {
+                hidden += 1;
+                return false;
             }
             true
         })
         .collect();
-    (shown, hidden_closed, hidden_archived)
+    (shown, hidden)
 }
 
 pub fn list(agents: &[Value], opts: &ListOpts, now: OffsetDateTime) -> String {
@@ -342,19 +367,18 @@ pub fn list(agents: &[Value], opts: &ListOpts, now: OffsetDateTime) -> String {
     if let Some(group) = opts.group_by {
         return group_counts(&agents, group, opts);
     }
-    let (shown, hidden_closed, hidden_archived) = visible(&agents, opts);
-    let hidden = hidden_closed + hidden_archived;
+    let (shown, hidden) = visible(&agents, opts);
     if shown.is_empty() {
         return if !opts.states.is_empty() {
             format!("No agents in state: {}.", opts.states.join(", "))
         } else if !opts.hosts.is_empty() {
             format!("No agents on host: {}.", opts.hosts.join(", "))
         } else if hidden > 0 {
-            format!("No agents ({} hidden; -a shows them).", hidden)
+            format!("No agents ({hidden} archived; -a shows them).")
         } else if opts.all {
             "No agents.".into()
         } else {
-            "No agents (`burrow ls -a` adds closed and archived ones).".into()
+            "No agents (`burrow ls -a` adds archived ones).".into()
         } + "\n";
     }
     // Agents from the fleet (`--fleet`) say their host.
@@ -407,21 +431,14 @@ pub fn list(agents: &[Value], opts: &ListOpts, now: OffsetDateTime) -> String {
         out.push_str(&line(row));
     }
     if hidden > 0 {
-        let which = if hidden_closed > 0 && hidden_archived > 0 {
-            format!("{hidden_closed} closed, {hidden_archived} archived")
-        } else if hidden_archived > 0 {
-            "archived".into()
-        } else {
-            "closed".into()
-        };
-        out.push_str(&format!("{hidden} hidden ({which}); -a shows them\n"));
+        out.push_str(&format!("{hidden} archived hidden; -a shows them\n"));
     }
     out
 }
 
 /// `burrow ls --group-by`: one line per group with its total and its
-/// per-state counts, no agent rows; closed and archived are counted, which
-/// is the point of a summary. A state filter and `--on` still apply.
+/// per-state counts, no agent rows; archived ones are counted, which is the
+/// point of a summary. A state filter and `--on` still apply.
 fn group_counts(agents: &[&Value], group: GroupBy, opts: &ListOpts) -> String {
     let mut groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     match group {
@@ -582,7 +599,17 @@ pub fn inspect(agent: &Value) -> String {
     let mut lines: Vec<(&str, String)> = vec![
         ("ID", text("id").unwrap_or_default()),
         ("Name", title(agent)),
-        ("State", state(agent)),
+        (
+            "State",
+            if stopped(agent) {
+                format!(
+                    "{} (its CLI is stopped; it resumes on the next prompt)",
+                    state(agent)
+                )
+            } else {
+                state(agent)
+            },
+        ),
         ("Model", model(agent)),
     ];
     let optional = [
@@ -647,7 +674,7 @@ pub async fn send(
     agent: &Value,
     prompt: &str,
     sender: Sender<'_>,
-    behavior: &str,
+    behavior: Option<&str>,
     wait: Option<Option<Duration>>,
     host: Option<&str>,
 ) -> Outcome {
@@ -664,8 +691,10 @@ pub async fn send(
         );
     }
     let mut message = json!({"type": "send_agent_message_request", "agentId": id,
-                             "text": prompt, "activeTurnBehavior": behavior,
-                             "messageId": uuid::Uuid::new_v4().to_string()});
+                             "text": prompt, "messageId": uuid::Uuid::new_v4().to_string()});
+    if let Some(behavior) = behavior {
+        message["activeTurnBehavior"] = behavior.into();
+    }
     match sender {
         Sender::Agent(source) => message["sourceAgentId"] = source.into(),
         Sender::Named(name) => message["sourceName"] = name.into(),
@@ -681,7 +710,9 @@ pub async fn send(
             .unwrap_or("the agent did not take it");
         return Err(format!("{} refused the prompt: {why}", title(agent)).into());
     }
-    let queued = (reply["disposition"] == "queued").then(|| reply["queuePosition"].as_u64());
+    // A queued message is answered at admission with its receipt; a
+    // person's steer or interrupt once it has its turn.
+    let queued = (reply["deliveryStatus"] == "queued").then_some(());
     let receipt = receipt(agent, &reply);
     let Some(limit) = wait else {
         return Ok(receipt + "\n");
@@ -699,7 +730,9 @@ pub async fn send(
             return failed;
         }
         let within = limit.map_or_else(String::new, |l| format!(" within {}", seconds(l)));
-        let host = host.map_or_else(String::new, |host| format!("--host {host} "));
+        let host = host.map_or_else(String::new, |host| {
+            format!("--host {} ", crate::client::redact_host_uri(host))
+        });
         let wait = format!("`burrow wait {host}{}`", short(id));
         // `burrow wait` waits for whichever turn runs then, not this prompt's:
         // for a queued prompt that may still be the turn before it.
@@ -716,18 +749,20 @@ pub async fn send(
 }
 
 /// What became of a sent prompt, in a line: "Delivered to Builder (aa11bb22):
-/// started."
+/// started." A queued one says its receipt's guidance, as Paseo's CLI
+/// does (`sendReceiptMessage`, `agent/send.ts:185-190` at v0.19.1).
 fn receipt(agent: &Value, reply: &Value) -> String {
-    let how = match reply["disposition"].as_str() {
-        Some("steered") => "steered into its running turn".to_string(),
-        Some("interrupted") => "its running turn was replaced".to_string(),
-        Some("queued") => match reply["queuePosition"].as_u64() {
-            Some(1) | None => "queued (next) behind its running turn".to_string(),
-            Some(n) => format!("queued (#{n}) behind its running turn"),
-        },
-        _ => "started".to_string(),
-    };
     let id = agent["id"].as_str().unwrap_or_default();
+    if reply["deliveryStatus"] == "queued" {
+        let guidance = (reply["guidance"].as_str())
+            .unwrap_or("Message queued for delivery after the current turn ends");
+        return format!("Sent to {} ({}): {guidance}", title(agent), short(id));
+    }
+    let how = match reply["disposition"].as_str() {
+        Some("steered") => "steered into its running turn",
+        Some("interrupted") => "its running turn was replaced",
+        _ => "started",
+    };
     format!("Delivered to {} ({}): {how}.", title(agent), short(id))
 }
 
@@ -867,11 +902,14 @@ impl Run {
         set(&mut config, "modeId", &self.mode);
         set(&mut config, "thinkingOptionId", &self.thinking);
         set(&mut config, "title", &self.title);
-        if !self.env.is_empty() {
-            config["env"] = json!(self.env);
-        }
         let mut message = json!({"type": "agent.create.request", "config": config,
                                  "initialPrompt": self.prompt, "labels": self.labels});
+        if !self.env.is_empty() {
+            message["env"] = json!(self.env);
+            // COMPAT(configEnv): Burrow before 0.3.0 reads it only here, and
+            // Paseo drops it here. Remove in 0.4.0.
+            message["config"]["env"] = json!(self.env);
+        }
         if let Some(workspace) = self.workspace.as_deref().filter(|w| !w.trim().is_empty()) {
             message["workspaceId"] = workspace.trim().into();
         }
@@ -1179,8 +1217,12 @@ pub fn title(agent: &Value) -> String {
 
 /// The state worth acting on: a waiting permission, then the status, then
 /// "ready to review".
-fn state(agent: &Value) -> String {
-    let status = agent["status"].as_str().unwrap_or("unknown");
+/// The state word people and agents read. Paseo's `closed` (the agent's CLI
+/// is not running: released when idle, or not resumed since its Burrow
+/// started) reads as `idle`: the agent takes a prompt as any idle one does,
+/// and an agent is only done with once archived. The wire keeps `closed`.
+pub fn state(agent: &Value) -> String {
+    let status = shown_status(agent["status"].as_str().unwrap_or("unknown"));
     if !agent["archivedAt"].is_null() {
         "archived".into()
     } else if agent["pendingPermissions"]
@@ -1195,6 +1237,17 @@ fn state(agent: &Value) -> String {
     } else {
         status.into()
     }
+}
+
+/// A wire status as people and agents read it: `closed` is `idle`.
+pub fn shown_status(status: &str) -> &str {
+    if status == "closed" { "idle" } else { status }
+}
+
+/// Whether the agent's CLI is stopped (Paseo's `closed`) and not archived:
+/// `inspect` says so, the one place it matters.
+fn stopped(agent: &Value) -> bool {
+    agent["status"] == "closed" && agent["archivedAt"].is_null()
 }
 
 fn model(agent: &Value) -> String {
@@ -1321,7 +1374,34 @@ mod tests {
     }
 
     #[test]
-    fn the_list_hides_closed_and_archived_and_says_how_many() {
+    fn a_whole_id_names_only_that_agent() {
+        let whole = "aa11bb22-0000-4000-8000-000000000001";
+        let missing = "aa11bb22-0000-4000-8000-000000000002";
+        // A name shaped like an id, and an id the missing key starts like.
+        let agents = vec![agent(whole, missing, "idle")];
+        assert_eq!(find(&agents, whole).unwrap()["id"], whole);
+        assert_eq!(find(&agents, &format!(" {whole} ")).unwrap()["id"], whole);
+        assert_eq!(find(&agents, "aa11bb22").unwrap()["id"], whole, "a prefix");
+        let miss = find(&agents, missing).unwrap_err();
+        assert!(
+            miss.starts_with("no agent matches"),
+            "not by its name: {miss}"
+        );
+        assert!(
+            find(&agents, &whole.to_uppercase()).is_err(),
+            "only the exact id"
+        );
+        assert!(crate::store::is_full_agent_id(
+            "AA11BB22-0000-4000-8000-00000000000F"
+        ));
+        assert!(!crate::store::is_full_agent_id("aa11bb22"));
+        assert!(!crate::store::is_full_agent_id(
+            "aa11bb220000400080000000000000001"
+        ));
+    }
+
+    #[test]
+    fn the_list_hides_only_archived_and_a_stopped_cli_reads_idle() {
         let now = OffsetDateTime::parse("2026-11-08T10:00:00Z", &Rfc3339).unwrap();
         let mut asking = agent("aa11", "Asks", "running");
         asking["pendingPermissions"] = json!([{"id": "p"}]);
@@ -1329,10 +1409,12 @@ mod tests {
         done["requiresAttention"] = true.into();
         let mut old = agent("cc33", "Old", "closed");
         old["archivedAt"] = "2026-11-01T00:00:00Z".into();
+        // Paseo's `closed`: its CLI stopped (released when idle, or a
+        // restarted Burrow's). It is listed, and as idle.
         let closed = agent("dd44", "Bye", "closed");
         let agents = vec![asking, done, old, closed];
 
-        // Without -a: the hidden count, saying which, and no other word of it.
+        // Without -a: the archived count, and no other word of it.
         let shown = list(&agents, &Default::default(), now);
         let lines: Vec<&str> = shown.lines().collect();
         assert!(lines[0].starts_with("ID"), "{shown}");
@@ -1344,12 +1426,17 @@ mod tests {
             lines[2].contains("review") && lines[2].contains("2h"),
             "{shown}"
         );
-        assert_eq!(
-            lines.get(3).copied(),
-            Some("2 hidden (1 closed, 1 archived); -a shows them"),
+        assert!(
+            lines[3].contains("Bye") && lines[3].contains("idle"),
             "{shown}"
         );
-        assert_eq!(lines.len(), 4, "the hidden ones have no row: {shown}");
+        assert!(!shown.contains("closed"), "no word of closed: {shown}");
+        assert_eq!(
+            lines.get(4).copied(),
+            Some("1 archived hidden; -a shows them"),
+            "{shown}"
+        );
+        assert_eq!(lines.len(), 5, "the archived one has no row: {shown}");
         let all = list(
             &agents,
             &ListOpts {
@@ -1361,21 +1448,18 @@ mod tests {
         assert!(all.contains("archived") && all.contains("Bye"), "{all}");
         assert!(!all.contains("hidden"), "{all}");
 
-        // Asking for a state shows it, closed and archived included, and no
-        // footer: the filter said what it would show.
-        let closed = list(
+        // Asking for a state shows it, archived included, and no footer:
+        // the filter said what it would show. A stopped CLI is idle.
+        let idle = list(
             &agents,
             &ListOpts {
-                states: vec!["closed".into()],
+                states: vec!["idle".into()],
                 ..Default::default()
             },
             now,
         );
-        assert!(
-            closed.contains("Bye") && !closed.contains("Asks"),
-            "{closed}"
-        );
-        assert!(!closed.contains("hidden"), "{closed}");
+        assert!(idle.contains("Bye") && !idle.contains("Asks"), "{idle}");
+        assert!(!idle.contains("hidden"), "{idle}");
         let archived = list(
             &agents,
             &ListOpts {
@@ -1563,6 +1647,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_cli_reads_idle_and_a_list_cut_short_says_how_many_more() {
+        let now = OffsetDateTime::parse("2026-11-08T10:00:00Z", &Rfc3339).unwrap();
+        let stopped = agent("dd44-0000", "Bye", "closed");
+        // The compact shape is Burrow's own: it says idle. The full
+        // snapshot keeps Paseo's wire status.
+        assert_eq!(compact_agent(&stopped, now)["status"], "idle");
+        assert_eq!(stopped["status"], "closed");
+        assert!(
+            inspect(&stopped).contains("idle (its CLI is stopped; it resumes on the next prompt)"),
+            "{}",
+            inspect(&stopped)
+        );
+        let mut archived = stopped.clone();
+        archived["archivedAt"] = "2026-11-01T00:00:00Z".into();
+        assert!(!inspect(&archived).contains("CLI is stopped"));
+        // An archived one's compact row has no archivedAt, so it says so.
+        assert_eq!(compact_agent(&archived, now)["status"], "archived");
+        // A `total` above what was sent is the count left out.
+        let cut = json!({"agents": [{"id": "a"}, {"id": "b"}], "total": 5});
+        assert_eq!(cut_short(&cut), Some(3));
+        assert_eq!(
+            cut_short(&json!({"agents": [{"id": "a"}], "total": 1})),
+            None
+        );
+        // An older Reef or Burrow says no total: nothing is claimed.
+        assert_eq!(cut_short(&json!({"agents": []})), None);
+    }
+
+    #[test]
     fn the_text_rows_are_the_rows_the_json_lists_for_each_filter() {
         // A small fleet: two hosts, every state, one label. The text rows
         // and the JSON list the same agents, in the same order, whatever
@@ -1687,8 +1800,8 @@ mod tests {
             (
                 ListOpts::default(),
                 vec![
-                    "aa010001", "aa020002", "aa050005", "aa060006", "aa070007", "aa080008",
-                    "aa0a000a",
+                    "aa010001", "aa020002", "aa030003", "aa050005", "aa060006", "aa070007",
+                    "aa080008", "aa090009", "aa0a000a",
                 ],
             ),
             (
@@ -1699,11 +1812,12 @@ mod tests {
                 vec!["aa020002"],
             ),
             (
+                // A stopped CLI (Paseo's `closed`) is idle.
                 ListOpts {
-                    states: vec!["closed".into()],
+                    states: vec!["idle".into()],
                     ..Default::default()
                 },
-                vec!["aa030003", "aa090009"],
+                vec!["aa010001", "aa030003", "aa070007", "aa080008", "aa090009"],
             ),
             (
                 ListOpts {
@@ -1717,7 +1831,7 @@ mod tests {
                     hosts: vec!["ALPHA".into()],
                     ..Default::default()
                 },
-                vec!["aa010001", "aa020002", "aa050005", "aa060006"],
+                vec!["aa010001", "aa020002", "aa030003", "aa050005", "aa060006"],
             ),
             (
                 ListOpts {
@@ -1725,7 +1839,7 @@ mod tests {
                     states: vec!["idle".into()],
                     ..Default::default()
                 },
-                vec!["aa070007", "aa080008"],
+                vec!["aa070007", "aa080008", "aa090009"],
             ),
             (
                 ListOpts {
@@ -1774,7 +1888,7 @@ mod tests {
         for (opts, want) in cases {
             let text = list(&agents, &opts, now);
             let picked = filtered(&agents, &opts);
-            let (rows, hidden_closed, hidden_archived) = visible(&picked, &opts);
+            let (rows, hidden) = visible(&picked, &opts);
             // The JSON's agents, in order, by the id the text shows.
             let json_ids: Vec<&str> = (rows.iter())
                 .map(|a| a["id"].as_str().unwrap())
@@ -1788,18 +1902,10 @@ mod tests {
                 .filter(|t| t.len() == 8 && t.chars().all(|c| c.is_ascii_hexdigit()))
                 .collect();
             assert_eq!(text_ids, want, "opts: {opts:?}\n{text}");
-            // The footer counts the hidden ones, and it is text-only.
+            // The footer counts the archived ones, and it is text-only.
             if !opts.all && opts.states.is_empty() {
-                let hidden = hidden_closed + hidden_archived;
                 if hidden > 0 {
-                    let which = if hidden_closed > 0 && hidden_archived > 0 {
-                        format!("{hidden_closed} closed, {hidden_archived} archived")
-                    } else if hidden_archived > 0 {
-                        "archived".into()
-                    } else {
-                        "closed".into()
-                    };
-                    let footer = format!("{hidden} hidden ({which}); -a shows them");
+                    let footer = format!("{hidden} archived hidden; -a shows them");
                     assert!(text.contains(&footer), "opts: {opts:?}\n{text}");
                 } else {
                     assert!(!text.contains("hidden"), "opts: {opts:?}\n{text}");
@@ -1821,12 +1927,13 @@ mod tests {
             "Delivered to Builder (aa11bb22): steered into its running turn."
         );
         assert_eq!(
-            said(json!({"disposition": "queued", "queuePosition": 1})),
-            "Delivered to Builder (aa11bb22): queued (next) behind its running turn."
+            said(json!({"deliveryStatus": "queued", "disposition": "queued",
+                        "guidance": "Steering the running turn."})),
+            "Sent to Builder (aa11bb22): Steering the running turn."
         );
         assert_eq!(
-            said(json!({"disposition": "queued", "queuePosition": 3})),
-            "Delivered to Builder (aa11bb22): queued (#3) behind its running turn."
+            said(json!({"deliveryStatus": "queued"})),
+            "Sent to Builder (aa11bb22): Message queued for delivery after the current turn ends"
         );
         assert_eq!(seconds(Duration::from_secs(5)), "5 s");
         assert_eq!(seconds(Duration::from_millis(1500)), "1.5 s");
@@ -1962,6 +2069,7 @@ mod tests {
             full.request().unwrap(),
             json!({"type": "agent.create.request", "initialPrompt": "go",
                    "labels": {"team": "core"}, "workspaceId": "ws1", "callerAgentId": "parent",
+                   "env": {"A": "1,2"},
                    "config": {"provider": "codex", "cwd": "/w", "model": "gpt-5.4",
                               "modeId": "plan", "title": "Reviewer", "env": {"A": "1,2"}}})
         );

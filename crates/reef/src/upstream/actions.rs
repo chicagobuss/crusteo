@@ -1,12 +1,14 @@
 //! The phone's actions, as daemon writes: answering permissions and
-//! questions, stopping a turn, sending (or queueing) a message, and
-//! archiving. Each goes through the guard like every other request; a
-//! type not on [`super::WRITE_REQUESTS`] is refused before it leaves.
+//! questions, stopping a turn, and archiving (sending a message, and what
+//! waits in the host's queue, are `queue.rs`'s). Each goes through the
+//! guard like every other request; a type not on [`super::WRITE_REQUESTS`]
+//! is refused before it leaves.
 //!
 //! Also the text for turn-finished notifications, which only reads.
 
 use std::time::Duration;
 
+use fleet::prompt::Prompt;
 use serde_json::{Value, json};
 
 use super::{Upstream, guarded, guarded_with_timeout};
@@ -14,8 +16,12 @@ use super::{Upstream, guarded, guarded_with_timeout};
 /// Writes can take a while on a busy daemon (archive waits for the
 /// provider to shut down); the reference client allows a minute.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Messages one agent may have waiting on Reef.
-pub const QUEUE_MAX: usize = 20;
+/// A provider switch is answered once its first turn began: the new
+/// provider has a minute to open its session and its turn two to start
+/// (Burrow's limits, and Paseo's `AGENT_RUN_START_TIMEOUT_MS`), with room
+/// to spare, so a valid switch is not shown as failed (Codex's M7b review
+/// 16).
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(60 + 120 + 30);
 /// The Paseo app waits this long for a permission to be confirmed.
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -24,17 +30,6 @@ const PERMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Reply {
     pub conn: u64,
     pub req: Option<String>,
-}
-
-/// A message waiting for its agent's turn to end.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Queued {
-    /// The message id the phone made; the daemon dedupes on it.
-    pub id: String,
-    pub prompt: Prompt,
-    /// Why sending it failed; it then waits for the phone to retry or
-    /// drop it.
-    pub error: Option<String>,
 }
 
 /// A reply that says no in its own way: an `error`, or `accepted: false`.
@@ -46,7 +41,6 @@ fn rejected(payload: &Value) -> Option<String> {
 }
 
 pub use crate::preview::first_line;
-use fleet::prompt::Prompt;
 
 use crate::config::host_id;
 
@@ -182,188 +176,6 @@ impl Upstream {
         });
     }
 
-    /// Sends a message. While the agent is in a turn it waits on Reef
-    /// and goes when the turn ends, as the Paseo app's queue does; with
-    /// `steer` it goes now, into the running turn.
-    pub fn send(
-        &mut self,
-        host: &str,
-        agent: &str,
-        prompt: Prompt,
-        id: String,
-        steer: bool,
-        reply: Reply,
-    ) {
-        let key = (host.to_string(), agent.to_string());
-        if self
-            .queues
-            .get(&key)
-            .is_some_and(|queue| queue.iter().any(|m| m.id == id))
-        {
-            // The phone sent it twice; it is already waiting.
-            self.answer(&reply, Ok(json!({ "queued": true })));
-            return;
-        }
-        let running = self.running(host, agent);
-        // A message on its way, or others waiting, also make it wait: a new
-        // one never jumps the queue.
-        let busy = running
-            || self.sending.contains(&key)
-            || self.queues.get(&key).is_some_and(|queue| !queue.is_empty());
-        if busy && !steer {
-            let queue = self.queues.entry(key.clone()).or_default();
-            if queue.len() >= QUEUE_MAX {
-                let error =
-                    format!("{QUEUE_MAX} messages are waiting already; send or drop some first");
-                self.answer(&reply, Err(error));
-                return;
-            }
-            queue.push(Queued {
-                id,
-                prompt,
-                error: None,
-            });
-            self.dirty_sessions.insert(key);
-            self.answer(&reply, Ok(json!({ "queued": true })));
-            // Waiting only behind messages that failed: it can go now.
-            self.drain_queue(host, agent);
-            return;
-        }
-        let behavior = (running && steer).then_some("steer");
-        self.send_now(host, agent, prompt, id, behavior, Some(reply));
-    }
-
-    /// Sends a queued message now, into the running turn.
-    pub fn steer_queued(&mut self, host: &str, agent: &str, id: &str, reply: Reply) {
-        let key = (host.to_string(), agent.to_string());
-        let Some(message) = self.take_queued(&key, id) else {
-            self.answer(&reply, Err("That message is no longer waiting".into()));
-            return;
-        };
-        let behavior = self.running(host, agent).then_some("steer");
-        self.send_now(
-            host,
-            agent,
-            message.prompt,
-            message.id,
-            behavior,
-            Some(reply),
-        );
-    }
-
-    /// Drops a queued message.
-    pub fn unqueue(&mut self, host: &str, agent: &str, id: &str, reply: Reply) {
-        let key = (host.to_string(), agent.to_string());
-        let result = match self.take_queued(&key, id) {
-            Some(_) => Ok(json!({})),
-            None => Err("That message is no longer waiting".into()),
-        };
-        self.answer(&reply, result);
-    }
-
-    fn take_queued(&mut self, key: &(String, String), id: &str) -> Option<Queued> {
-        let queue = self.queues.get_mut(key)?;
-        let index = queue.iter().position(|m| m.id == id)?;
-        let message = queue.remove(index);
-        if queue.is_empty() {
-            self.queues.remove(key);
-        }
-        self.dirty_sessions.insert(key.clone());
-        Some(message)
-    }
-
-    /// Sends the first waiting message that has not failed, if the agent is
-    /// idle and nothing is on its way already. Called on every idle edge,
-    /// and again when a send finishes. A message that failed stays at the
-    /// front, marked, for the phone to retry or drop; it is never resent
-    /// on its own.
-    pub(super) fn drain_queue(&mut self, host: &str, agent: &str) {
-        let key = (host.to_string(), agent.to_string());
-        if self.sending.contains(&key) {
-            // Look again when that send finishes: this edge would be lost.
-            self.missed_edges.insert(key);
-            return;
-        }
-        if self.running(host, agent) {
-            return;
-        }
-        let Some(queue) = self.queues.get_mut(&key) else {
-            return;
-        };
-        let Some(index) = queue.iter().position(|m| m.error.is_none()) else {
-            return;
-        };
-        let next = queue.remove(index);
-        if queue.is_empty() {
-            self.queues.remove(&key);
-        }
-        self.dirty_sessions.insert(key);
-        self.send_now(host, agent, next.prompt, next.id, None, None);
-    }
-
-    fn send_now(
-        &mut self,
-        host: &str,
-        agent: &str,
-        prompt: Prompt,
-        id: String,
-        behavior: Option<&'static str>,
-        reply: Option<Reply>,
-    ) {
-        let key = (host.to_string(), agent.to_string());
-        if let Some(session) = self.sessions.get_mut(&key) {
-            // Shown at once; the daemon's echo of the message replaces it.
-            session
-                .timeline
-                .add_local_prompt(&id, &prompt, &fleet::clock::now_iso());
-            self.dirty_sessions.insert(key.clone());
-        }
-        self.sending.insert(key.clone());
-        let mut message = json!({
-            "type": "send_agent_message_request",
-            "agentId": agent,
-            "text": prompt.text,
-            "messageId": id,
-        });
-        if let Some(behavior) = behavior {
-            message["activeTurnBehavior"] = json!(behavior);
-        }
-        if !prompt.images.is_empty() {
-            message["images"] = json!(prompt.images);
-        }
-        self.write(host, message, WRITE_TIMEOUT, move |up, result| {
-            up.sending.remove(&key);
-            // A failed send leaves the agent as it was, so the next message
-            // may go; after a sent one, only if a turn ended meanwhile.
-            let missed = up.missed_edges.remove(&key);
-            let drain = result.is_err() || missed;
-            if let Err(error) = &result {
-                if let Some(session) = up.sessions.get_mut(&key) {
-                    session.timeline.remove_local_user(&id);
-                }
-                if reply.is_none() {
-                    // From the queue: back to its front, marked, for the
-                    // phone to retry or drop.
-                    up.queues.entry(key.clone()).or_default().insert(
-                        0,
-                        Queued {
-                            id,
-                            prompt,
-                            error: Some(error.clone()),
-                        },
-                    );
-                }
-                up.dirty_sessions.insert(key.clone());
-            }
-            if let Some(reply) = reply {
-                up.answer(&reply, result.map(|_| json!({ "sent": true })));
-            }
-            if drain {
-                up.drain_queue(&key.0, &key.1);
-            }
-        });
-    }
-
     /// Archives the agent.
     /// Renames the agent, as crusteo's rename does. Shown at once; the
     /// host's update confirms it.
@@ -385,13 +197,128 @@ impl Upstream {
         });
     }
 
-    pub fn archive(&mut self, host: &str, agent: &str, reply: Reply) {
-        let message = json!({ "type": "archive_agent_request", "agentId": agent });
-        let key = (host.to_string(), agent.to_string());
+    /// Sets the model the agent runs. Shown at once; the host's update
+    /// confirms it. A reply that declines (`accepted: false`, or an
+    /// `error`) is an error, the same way every other write treats one.
+    pub fn set_model(&mut self, host: &str, agent: &str, model: String, reply: Reply) {
+        let message = json!({
+            "type": "set_agent_model_request",
+            "agentId": agent,
+            "modelId": model,
+        });
+        self.configure(host, agent, message, reply, move |found| {
+            found.model = Some(model.clone());
+            found.raw["model"] = json!(model);
+        });
+    }
+
+    /// Moves the agent's chat to another provider, keeping the conversation
+    /// (Paseo 0.19's `agent.provider.switch.request`): `prompt` is the
+    /// first message there. A host that cannot switch is refused here; a
+    /// running agent waits for its turn's end on a host with the host
+    /// queue, and is refused elsewhere, as Paseo's app does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_provider(
+        &mut self,
+        host: &str,
+        agent: &str,
+        prompt: Prompt,
+        switch: fleet::requests::ProviderSwitch,
+        id: String,
+        reply: Reply,
+    ) {
+        let Some(on) = self.fleet.host(&host_id(host)) else {
+            return self.refuse(&reply, crate::proto::code::NOT_FOUND, "no such host");
+        };
+        if !on.has("providerSwitching") {
+            return self.refuse(
+                &reply,
+                crate::proto::code::BAD_REQUEST,
+                "This host cannot switch providers; update it",
+            );
+        }
+        let queue = self.running(host, agent);
+        if queue && !on.has("agentMessageQueue") {
+            return self.refuse(
+                &reply,
+                crate::proto::code::BAD_REQUEST,
+                "This host switches providers between turns: wait for this one to end",
+            );
+        }
+        let message = fleet::requests::switch_provider(agent, &id, &prompt, &switch, queue);
+        self.write(host, message, SWITCH_TIMEOUT, move |up, result| {
+            let result = result.and_then(|payload| {
+                if payload["accepted"] == false || payload["error"].is_string() {
+                    Err(payload["error"]
+                        .as_str()
+                        .unwrap_or("The host refused the switch")
+                        .to_string())
+                } else {
+                    Ok(json!({ "queued": payload["deliveryStatus"] == "queued" }))
+                }
+            });
+            up.answer(&reply, result);
+        });
+    }
+
+    /// Sets the effort the agent runs at (`thinkingOptionId`). Shown at
+    /// once, on both the chosen effort and the one the provider resolved.
+    pub fn set_thinking(&mut self, host: &str, agent: &str, thinking: String, reply: Reply) {
+        let message = json!({
+            "type": "set_agent_thinking_request",
+            "agentId": agent,
+            "thinkingOptionId": thinking,
+        });
+        self.configure(host, agent, message, reply, move |found| {
+            found.raw["thinkingOptionId"] = json!(thinking.clone());
+            found.raw["effectiveThinkingOptionId"] = json!(thinking);
+        });
+    }
+
+    /// Sets the mode the agent runs in (`currentModeId`).
+    pub fn set_mode(&mut self, host: &str, agent: &str, mode: String, reply: Reply) {
+        let message = json!({
+            "type": "set_agent_mode_request",
+            "agentId": agent,
+            "modeId": mode,
+        });
+        self.configure(host, agent, message, reply, move |found| {
+            found.raw["currentModeId"] = json!(mode);
+        });
+    }
+
+    /// Writes one setting change. An unknown agent is refused here; the
+    /// host's answer, including one that declines in its payload, is the
+    /// phone's answer. On success the directory shows it before the
+    /// host's own update arrives.
+    fn configure(
+        &mut self,
+        host: &str,
+        agent: &str,
+        message: Value,
+        reply: Reply,
+        apply: impl FnOnce(&mut fleet::Agent) + Send + 'static,
+    ) {
+        if self.fleet.agent(&host_id(host), agent).is_none() {
+            return self.refuse(&reply, crate::proto::code::NOT_FOUND, "no such agent");
+        }
+        let (host_name, id) = (host.to_string(), agent.to_string());
         self.write(host, message, WRITE_TIMEOUT, move |up, result| {
-            if result.is_ok() {
-                up.queues.remove(&key);
+            if result.is_ok()
+                && let Some(found) = (up.fleet.host_mut(&host_id(&host_name)))
+                    .and_then(|h| h.directory.agents.get_mut(&id))
+            {
+                apply(found);
+                up.dirty_fleet = true;
             }
+            up.answer(&reply, result.map(|_| json!({})));
+        });
+    }
+
+    pub fn archive(&mut self, host: &str, agent: &str, reply: Reply) {
+        // What waited for it is its host's to drop.
+        let message = json!({ "type": "archive_agent_request", "agentId": agent });
+        self.write(host, message, WRITE_TIMEOUT, move |up, result| {
             up.answer(&reply, result.map(|_| json!({})));
         });
     }

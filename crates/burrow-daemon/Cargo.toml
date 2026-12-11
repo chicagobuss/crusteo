@@ -51,3 +51,7 @@ paseo-client.workspace = true
 # client attaching to one is sent.
 portable-pty = "0.9"
 term.workspace = true
+
+[dev-dependencies]
+# The provider a test drives by hand, for races between a CLI and the daemon.
+burrow-provider = { workspace = true, features = ["controlled"] }

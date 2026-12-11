@@ -68,6 +68,9 @@ pub struct Composer {
     /// Fills its width rather than keeping to the reading column; see
     /// [`super::Conversation::set_wide`].
     wide: bool,
+    /// Another provider (and model) picked for the chat: the next message
+    /// goes there, switching the chat (Paseo 0.19), on a host that can.
+    staged_switch: Option<fleet::requests::ProviderSwitch>,
 }
 
 impl Composer {
@@ -137,6 +140,7 @@ impl Composer {
             completions: Vec::new(),
             completion_index: 0,
             wide: false,
+            staged_switch: None,
         };
         if let Some(draft) = composer.core.take_draft(host, agent_id, cx) {
             composer.restore_draft(draft, window, cx);
@@ -346,9 +350,32 @@ impl Composer {
             .read(cx)
             .session(&host, &agent)
             .is_some_and(|s| !s.read(cx).timeline.permissions.is_empty());
+        // A switch staged in the provider menu takes this message to the
+        // other provider; during a turn it waits for the turn's end, which
+        // only a host with the host queue can do.
+        let switch = self.staged_switch.clone();
+        let queues = self
+            .core
+            .store
+            .read(cx)
+            .fleet
+            .host(&host)
+            .is_some_and(|h| h.has("agentMessageQueue"));
+        if switch.is_some() && running && !queues {
+            self.submission_error = Some(
+                "This host switches providers between turns: wait for this one to end.".into(),
+            );
+            cx.notify();
+            return;
+        }
         let result = self.core.store.update(cx, |store, cx| {
-            if running && alternate && !pending_permission {
-                store.queue_message(&host, &agent, prompt, cx)
+            if let Some(switch) = &switch {
+                store.switch_provider(&host, &agent, prompt, switch, running, cx)
+            } else if running && alternate && !pending_permission {
+                // The host queues it; a host without a queue gets a steer,
+                // as Paseo's app does.
+                let behavior = if queues { "queue" } else { "steer" };
+                store.send_prompt(&host, &agent, prompt, Some(behavior), cx)
             } else if running {
                 store.send_prompt(&host, &agent, prompt, Some("steer"), cx)
             } else {
@@ -358,6 +385,7 @@ impl Composer {
         match result {
             Ok(()) => {
                 self.submission_error = None;
+                self.staged_switch = None;
                 self.attachments.images.clear();
                 self.attachments.error = None;
                 self.input
@@ -415,21 +443,25 @@ impl Render for Composer {
         // Borrowed: an agent carries its raw JSON.
         let agent = store.fleet.agent(&self.host, &self.agent_id);
         let session = store.session(&self.host, &self.agent_id);
-        let queue: Vec<_> = session
+        // The host's queue: each message's id, first line, who sent it, and
+        // whether it is already on its way.
+        let queue: Vec<(String, String, Option<String>, bool)> = session
             .as_ref()
             .map(|s| {
-                s.read(cx)
-                    .queue
-                    .iter()
-                    .map(|prompt| {
+                (s.read(cx).host_queue.messages().into_iter())
+                    .map(|m| {
+                        let line = m.text.lines().find(|l| !l.trim().is_empty());
                         (
-                            prompt.text.lines().next().unwrap_or("Image").to_string(),
-                            prompt.images.len(),
+                            m.id.clone(),
+                            line.unwrap_or("Image").trim().to_string(),
+                            m.sender.clone().filter(|_| m.sender_kind != "user"),
+                            m.dispatching,
                         )
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let queue_held = session.as_ref().is_some_and(|s| s.read(cx).host_queue.held);
         let failed: Vec<_> = session
             .as_ref()
             .map(|s| {
@@ -535,7 +567,108 @@ impl Render for Composer {
                 .or_else(|| p.default_model())
                 .cloned()
         });
-        let model_menu = provider.clone().map(|provider| {
+        // Switching providers (Paseo 0.19): the providers this host runs,
+        // and the one staged for the next message, if any.
+        let switching = store
+            .fleet
+            .host(&self.host)
+            .is_some_and(|h| h.has("providerSwitching"));
+        let ready: Vec<fleet::providers::Provider> = store
+            .providers
+            .get(&self.host)
+            .map(|all| all.iter().filter(|p| p.ready()).cloned().collect())
+            .unwrap_or_default();
+        let staged = self.staged_switch.clone().filter(|_| switching);
+        let staged_provider = staged
+            .as_ref()
+            .and_then(|s| ready.iter().find(|p| p.id == s.provider).cloned());
+        let switch_staged = staged_provider.is_some();
+        let composer = cx.entity().downgrade();
+        let provider_menu = (switching && agent.is_some() && ready.len() > 1).then(|| {
+            let current = provider.as_ref().map(|p| p.id.clone());
+            let label = match &staged_provider {
+                Some(to) => format!("→ {}", to.label),
+                None => provider
+                    .as_ref()
+                    .map(|p| p.label.clone())
+                    .unwrap_or_else(|| "Provider".into()),
+            };
+            let chosen = staged
+                .as_ref()
+                .map(|s| s.provider.clone())
+                .or(current.clone());
+            let composer = composer.clone();
+            // As Paseo's app stages a switch: what was last used with that
+            // provider on this host, else its defaults.
+            let last = (self.core.nav.read(cx).agent_choices)
+                .get(self.host.as_str())
+                .cloned()
+                .unwrap_or_default();
+            Button::new(SharedString::from(format!(
+                "provider-menu-{}",
+                self.agent_id
+            )))
+            .label(label)
+            .ghost()
+            .xsmall()
+            .when(staged_provider.is_some(), |button| {
+                button.text_color(p.accent_bright)
+            })
+            .tooltip("Switch this chat to another provider: your next message goes there")
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in &ready {
+                    let composer = composer.clone();
+                    let stay = current.as_deref() == Some(option.id.as_str());
+                    let to = fleet::requests::ProviderSwitch::staged(option, &last);
+                    menu = menu.item(
+                        PopupMenuItem::new(option.label.clone())
+                            .checked(chosen.as_deref() == Some(option.id.as_str()))
+                            .on_click(move |_, _, cx| {
+                                let _ = composer.update(cx, |this, cx| {
+                                    this.staged_switch = (!stay).then(|| to.clone());
+                                    this.submission_error = None;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+        });
+        // While a switch is staged the model menu offers its provider's
+        // models, for the switch; otherwise it sets this provider's model.
+        let model_menu = match (&staged, &staged_provider) {
+            (Some(switch), Some(to)) => Some({
+                let label = (switch.model.as_ref())
+                    .and_then(|id| to.models.iter().find(|m| &m.id == id))
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| "Model".into());
+                let (to, chosen, composer) = (to.clone(), switch.model.clone(), composer.clone());
+                Button::new(SharedString::from(format!("model-menu-{}", self.agent_id)))
+                    .label(label)
+                    .ghost()
+                    .xsmall()
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for m in &to.models {
+                            let composer = composer.clone();
+                            let (id, provider) = (m.id.clone(), to.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(m.label.clone())
+                                    .checked(chosen.as_deref() == Some(m.id.as_str()))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = composer.update(cx, |this, cx| {
+                                            if let Some(switch) = &mut this.staged_switch {
+                                                switch.pick_model(&provider, &id);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                        menu.max_h(px(420.))
+                    })
+            }),
+            _ => provider.clone().map(|provider| {
             let label = model_entry.as_ref().map(|m| m.label.clone()).unwrap_or_else(|| model.clone());
             let core = self.core.clone();
             let host = self.host.clone();
@@ -563,7 +696,11 @@ impl Render for Composer {
                 }
                 menu.max_h(px(420.))
             })
-        });
+            }),
+        };
+        // This provider's thinking levels and modes mean nothing to the
+        // one a staged switch goes to.
+        let model_entry = model_entry.filter(|_| staged_provider.is_none());
         let thinking_menu = model_entry.filter(|m| m.thinking.len() > 1).map(|m| {
             let label = current_thinking
                 .as_ref()
@@ -670,9 +807,22 @@ impl Render for Composer {
                                 this.restore_failed(&id, window, cx)
                             }))
                     }))
-                    .children(queue.iter().enumerate().map(|(i, text)| {
+                    // The host's queue, in delivery order: send one now (with
+                    // what is ahead of it), or take it back, until it is on
+                    // its way.
+                    .children(queue.iter().map(|(id, line, from, dispatching)| {
+                        let (host, agent) = (self.host.clone(), self.agent_id.clone());
+                        let act = |now: bool| {
+                            let (host, agent, id) = (host.clone(), agent.clone(), id.clone());
+                            let core = self.core.clone();
+                            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                core.store.update(cx, |store, cx| {
+                                    store.act_on_queued(&host, &agent, &id, now, cx)
+                                });
+                            }
+                        };
                         div()
-                            .id(SharedString::from(format!("queued-{i}")))
+                            .id(SharedString::from(format!("queued-{id}")))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -683,17 +833,37 @@ impl Render for Composer {
                             .text_size(size::sm())
                             .text_color(p.muted)
                             .child(ui::icon("clock", 12., p.muted))
-                            .child(div().flex_1().truncate().child(format!(
-                                "{}{}",
-                                text.0,
-                                if text.1 == 0 {
-                                    String::new()
-                                } else {
-                                    format!(" · {} image(s)", text.1)
-                                }
-                            )))
-                            .child("queued")
+                            .child(div().flex_1().truncate().child(match from {
+                                Some(from) => format!("{from}: {line}"),
+                                None => line.clone(),
+                            }))
+                            .map(|row| match dispatching {
+                                true => row.child("sending"),
+                                false => row
+                                    .child(
+                                        Button::new(SharedString::from(format!("send-now-{id}")))
+                                            .label("Send now")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(act(true)),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("withdraw-{id}")))
+                                            .label("Cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(act(false)),
+                                    ),
+                            })
                     }))
+                    .when(queue_held && !queue.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(size::sm())
+                                .text_color(p.extra_muted)
+                                .child("Held after a Stop: your next message sends them."),
+                        )
+                    })
                     .when(!self.completions.is_empty(), |d| {
                         let selected = self.completion_index;
                         d.child(
@@ -789,7 +959,8 @@ impl Render for Composer {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(self_mode_slot(mode_menu))
+                                    .when(!switch_staged, |d| d.child(self_mode_slot(mode_menu)))
+                                    .when_some(provider_menu, |d, menu| d.child(menu))
                                     .when_some(model_menu, |d, menu| d.child(menu))
                                     .when_some(thinking_menu, |d, menu| d.child(menu))
                                     .when(needs_providers, |d| {

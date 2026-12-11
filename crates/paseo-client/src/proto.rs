@@ -39,6 +39,11 @@ pub fn capabilities() -> Value {
         cap::PLUGIN_TIMELINE_ITEMS,
         cap::WORKSPACE_SETUP_BLOCKED,
         cap::EXPLICIT_EVENT_SUBSCRIPTIONS,
+        cap::TIMELINE_PROVIDER_SWITCHES,
+        // A send names its behaviour while the agent is mid-turn, and an
+        // agent's send is not turned into a queue entry (Paseo 0.19.1's
+        // COMPAT rule only applies to clients without it).
+        cap::AGENT_ACTIVE_TURN_BEHAVIORS,
     ];
     Value::Object(
         advertised
@@ -359,6 +364,15 @@ impl Agent {
         self.raw.get("lastReplyPreview").and_then(Value::as_str)
     }
 
+    /// When the agent last did something, for showing and sorting it by:
+    /// Burrow's `lastActivityAt`, which a label or title change leaves alone;
+    /// from a daemon without it (Paseo's), `updatedAt`, which those move.
+    pub fn activity_at(&self) -> Option<&str> {
+        (self.raw.get("lastActivityAt").and_then(Value::as_str))
+            .filter(|at| !at.trim().is_empty())
+            .or(self.updated_at.as_deref())
+    }
+
     pub fn display_title(&self) -> String {
         match self.title.as_deref() {
             Some(title) if !title.eq_ignore_ascii_case("new agent") => title.to_string(),
@@ -462,6 +476,27 @@ mod tests {
 
     use super::*;
 
+    /// Burrow's activity time, which a label write leaves alone, over the
+    /// `updatedAt` it moves; `updatedAt` from a daemon without one.
+    #[test]
+    fn an_agent_is_as_old_as_its_last_activity() {
+        let agent = |extra: Value| {
+            let mut value = json!({"id": "a", "updatedAt": "2026-12-04T10:00:00Z"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Agent::from_value(value).unwrap()
+        };
+        let burrow = agent(json!({"lastActivityAt": "2026-11-07T10:00:00Z"}));
+        assert_eq!(burrow.activity_at(), Some("2026-11-07T10:00:00Z"));
+        assert_eq!(agent(json!({})).activity_at(), Some("2026-12-04T10:00:00Z"));
+        assert_eq!(
+            agent(json!({"lastActivityAt": ""})).activity_at(),
+            Some("2026-12-04T10:00:00Z")
+        );
+    }
+
     #[test]
     fn advertised_capabilities_are_the_paseo_app_set() {
         let expected = json!({
@@ -473,6 +508,7 @@ mod tests {
             "provider_snapshot_references": true, "timeline_replacement_invalidation": true,
             "timeline_notifications": true, "plugin_timeline_items": true,
             "workspace_setup_blocked": true, "explicit_event_subscriptions": true,
+            "timeline_provider_switches": true, "agent_active_turn_behaviors": true,
         });
         assert_eq!(capabilities(), expected);
     }

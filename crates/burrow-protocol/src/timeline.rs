@@ -110,6 +110,10 @@ pub struct FetchTimelineResponse {
     pub end_cursor: Option<TimelineCursor>,
     pub has_older: bool,
     pub has_newer: bool,
+    /// Paseo 0.19's: the seq of the chat's latest `provider_switch` row,
+    /// where the history its current provider has begins; 0 when it never
+    /// switched (`session.ts:9324` at v0.19.1).
+    pub active_segment_start_seq: u64,
     pub entries: Vec<TimelineEntry>,
     pub error: Option<String>,
 }

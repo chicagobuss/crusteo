@@ -14,6 +14,18 @@ use serde_json::{Value, json};
 
 use super::{FleetEvent, FleetStore, now_iso, uuid_v4};
 
+/// How long an answer to a permission or a question waits for the daemon
+/// to say it was taken. Past it the card simply stays, to answer again.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Queue updates kept for subscriptions whose sync response has not been
+/// applied yet; the oldest go first past this.
+const EARLY_QUEUE_UPDATES: usize = 64;
+
+/// How long a queue sync that failed waits before it is asked again, as
+/// Reef waits.
+const QUEUE_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Daemon prompt metadata and history loading belong to the session driver.
 #[derive(Default)]
 pub struct SessionPromptIndex {
@@ -51,24 +63,40 @@ pub struct AgentSession {
     pub timeline: Timeline,
     pub loading: bool,
     pub error: Option<String>,
-    /// Messages typed while a turn ran, sent one per idle edge.
-    pub queue: Vec<Prompt>,
+    /// The agent's queue as its host keeps it (Paseo 0.19); empty on a host
+    /// without one.
+    pub host_queue: fleet::queue::AgentQueue,
+    /// The latest queue sync asked for; an older one's response is dropped.
+    pub(super) queue_sync: u64,
     pub failed_prompts: BTreeMap<String, Prompt>,
     inflight_sends: BTreeSet<String>,
     pub prompt_index: SessionPromptIndex,
     /// One timeline read at a time; a reload asked for meanwhile waits.
     pub(super) fetch: Fetch,
+    /// A find hit waiting to be shown: a generation, then epoch, sequence
+    /// and time. Each conversation applies a generation once, so a view that
+    /// does not exist yet still opens at the entry, and a view already open
+    /// does not take it away from the one that is about to be.
+    pub find_jump: Option<(u64, String, u64, String)>,
+    find_jump_gen: u64,
 }
 
 impl AgentSession {
+    /// Whether a page of the timeline is on its way.
+    pub fn reading(&self) -> bool {
+        self.fetch.in_flight()
+    }
+
     pub fn display_error(&self) -> Option<String> {
         self.prompt_index
             .error()
             .map(str::to_string)
             .or_else(|| self.error.clone())
     }
+    /// What this client has not got to its host: failed sends, and sends
+    /// still on their way. The host's queue is the host's.
     pub fn unsent_count(&self) -> usize {
-        self.queue.len() + self.failed_prompts.len() + self.inflight_sends.len()
+        self.failed_prompts.len() + self.inflight_sends.len()
     }
     pub(super) fn new(host: &HostId, agent_id: &str) -> Self {
         Self {
@@ -77,11 +105,33 @@ impl AgentSession {
             timeline: Timeline::default(),
             loading: true,
             error: None,
-            queue: Vec::new(),
+            host_queue: fleet::queue::AgentQueue::default(),
+            queue_sync: 0,
             failed_prompts: BTreeMap::new(),
             inflight_sends: BTreeSet::new(),
             prompt_index: SessionPromptIndex::default(),
             fetch: Fetch::default(),
+            find_jump: None,
+            find_jump_gen: 0,
+        }
+    }
+
+    /// Remembers a find hit to open at. A later one replaces it. The
+    /// conversation applies it when it exists, including one not loaded yet.
+    pub fn remember_find_jump(&mut self, epoch: String, seq: u64, at: String) {
+        self.find_jump_gen = self.find_jump_gen.wrapping_add(1);
+        self.find_jump = Some((self.find_jump_gen, epoch, seq, at));
+    }
+
+    /// The view has shown this jump, or given up on it. A later open must
+    /// not jump there again. A newer hit, remembered since, stays.
+    pub fn finish_find_jump(&mut self, generation: u64) {
+        if self
+            .find_jump
+            .as_ref()
+            .is_some_and(|(have, _, _, _)| *have == generation)
+        {
+            self.find_jump = None;
         }
     }
 }
@@ -123,6 +173,7 @@ impl FleetStore {
         self.resubscribe_timelines(host, false, cx);
         self.fetch(host, agent_id, Page::Tail, cx);
         self.list_subagents(host, agent_id, cx);
+        self.sync_queue(host, agent_id, cx);
         session
     }
 
@@ -139,6 +190,17 @@ impl FleetStore {
     /// Stops streaming conversations no tab shows any more.
     pub fn retain_sessions(&mut self, keep: &BTreeSet<(HostId, String)>, cx: &mut Context<Self>) {
         let before = self.sessions.len();
+        // The queue subscriptions of conversations that close go with them.
+        let released: Vec<(HostId, String)> = (self.sessions.iter())
+            .filter(|(key, _)| !keep.contains(*key))
+            .filter_map(|((host, _), session)| {
+                let id = session.read(cx).host_queue.subscription.clone()?;
+                Some((host.clone(), id))
+            })
+            .collect();
+        for (host, id) in released {
+            self.request(&host, requests::release(&id), cx).detach();
+        }
         self.sessions.retain(|key, _| keep.contains(key));
         // A parent's subagents go with its conversation.
         // Provider sessions are owned by their live Conversation views, not
@@ -242,6 +304,12 @@ impl FleetStore {
     /// Loads the page before what is shown, for scrolling up.
     pub fn fetch_older(&mut self, host: &HostId, agent_id: &str, cx: &mut Context<Self>) {
         self.fetch_before(host, agent_id, fleet::sync::PAGE, cx);
+    }
+
+    // The largest page, not the 40-item scroll-back one: Find reads a whole
+    // history back, and smaller pages mean many more round trips.
+    pub fn fetch_older_for_find(&mut self, host: &HostId, agent_id: &str, cx: &mut Context<Self>) {
+        self.fetch_before(host, agent_id, requests::PAGE_LIMIT, cx);
     }
 
     fn fetch_before(&mut self, host: &HostId, agent_id: &str, limit: u32, cx: &mut Context<Self>) {
@@ -448,6 +516,38 @@ impl FleetStore {
         behavior: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.send_built(host, agent_id, prompt, cx, |message_id, prompt| {
+            requests::send_message(agent_id, message_id, prompt, behavior)
+        })
+    }
+
+    /// Sends `prompt` as the first message on another provider, switching
+    /// the chat there (Paseo 0.19); `queue` waits for the running turn.
+    pub fn switch_provider(
+        &mut self,
+        host: &HostId,
+        agent_id: &str,
+        prompt: Prompt,
+        switch: &requests::ProviderSwitch,
+        queue: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.send_built(host, agent_id, prompt, cx, |message_id, prompt| {
+            requests::switch_provider(agent_id, message_id, prompt, switch, queue)
+        })
+    }
+
+    /// Shows `prompt` in the chat at once and sends the message `build`
+    /// makes of it; a refusal takes the row back and keeps the prompt to
+    /// restore, as a failed send.
+    fn send_built(
+        &mut self,
+        host: &HostId,
+        agent_id: &str,
+        prompt: Prompt,
+        cx: &mut Context<Self>,
+        build: impl FnOnce(&str, &Prompt) -> serde_json::Value,
+    ) -> Result<(), String> {
         self.can_submit(host, agent_id, cx)?;
         let message_id = uuid_v4();
         let now = now_iso();
@@ -460,12 +560,16 @@ impl FleetStore {
                 cx.notify();
             });
         }
-        let message = requests::send_message(agent_id, &message_id, &prompt, behavior);
+        let message = build(&message_id, &prompt);
         let task = self.write(host, message, cx);
         let host = host.clone();
         let agent_id = agent_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            // A queued prompt is shown in the host's queue, where it can be
+            // steered or dropped; a row in the chat too would stay behind
+            // when it is dropped.
+            let queued = matches!(&result, Ok(payload) if payload["deliveryStatus"] == "queued");
             let failure = match result {
                 Err(err) => Some(err),
                 Ok(payload) if payload["accepted"] == false || payload["error"].is_string() => {
@@ -485,6 +589,8 @@ impl FleetStore {
                         if failure.is_some() {
                             session.timeline.remove_local_user(&message_id);
                             session.failed_prompts.insert(message_id, prompt);
+                        } else if queued {
+                            session.timeline.remove_local_user(&message_id);
                         }
                         cx.notify();
                     });
@@ -527,21 +633,226 @@ impl FleetStore {
         })
     }
 
-    pub fn queue_message(
+    /// Whether `host` keeps agents' queues (Paseo 0.19's host queue). One
+    /// that does not has no queue: a message sent during a turn steers it.
+    pub fn host_queues(&self, host: &HostId) -> bool {
+        self.fleet
+            .host(host)
+            .is_some_and(|h| h.has(fleet::queue::FEATURE))
+    }
+
+    /// Subscribes the open conversation to its agent's queue on the host,
+    /// or syncs it again from where it was (after a missed update, or a
+    /// reconnect, whose subscriptions the host has dropped).
+    pub(super) fn sync_queue(&mut self, host: &HostId, agent_id: &str, cx: &mut Context<Self>) {
+        if !self.host_queues(host) {
+            return;
+        }
+        let Some(session) = self.session(host, agent_id) else {
+            return;
+        };
+        let (cursor, previous) = {
+            let queue = &session.read(cx).host_queue;
+            (
+                queue.cursor().map(|(epoch, seq)| (epoch.to_string(), seq)),
+                queue.subscription.clone(),
+            )
+        };
+        let request = fleet::queue::sync_request(
+            agent_id,
+            cursor.as_ref().map(|(epoch, seq)| (epoch.as_str(), *seq)),
+        );
+        // Only the newest sync is applied: one asked for again meanwhile
+        // (a missed update, a reconnect) supersedes it.
+        let generation = session.update(cx, |session, _| {
+            session.queue_sync += 1;
+            session.queue_sync
+        });
+        let task = self.request(host, request, cx);
+        let (host, agent_id) = (host.clone(), agent_id.to_string());
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |store, cx| {
+                let Some(session) = store.session(&host, &agent_id) else {
+                    return;
+                };
+                if session.read(cx).queue_sync != generation {
+                    // Superseded: its subscription is not kept.
+                    let stale = (result.as_ref().ok())
+                        .and_then(|payload| payload["subscriptionId"].as_str())
+                        .map(str::to_string);
+                    if let Some(stale) = stale {
+                        store.request(&host, requests::release(&stale), cx).detach();
+                    }
+                    return;
+                }
+                let offered = (result.as_ref().ok())
+                    .and_then(|payload| payload["subscriptionId"].as_str())
+                    .map(str::to_string);
+                let applied = match result {
+                    Ok(payload) => session.update(cx, |session, cx| {
+                        let applied = session.host_queue.apply_response(&payload);
+                        cx.notify();
+                        applied
+                    }),
+                    Err(error) => Err(error),
+                };
+                match applied {
+                    // A new subscription replaces the one synced again from.
+                    Ok(()) => {
+                        let now = session.read(cx).host_queue.subscription.clone();
+                        if let Some(previous) = previous.filter(|p| Some(p) != now.as_ref()) {
+                            store
+                                .request(&host, requests::release(&previous), cx)
+                                .detach();
+                        }
+                        // Updates the host sent right after its response can
+                        // arrive before it: they waited, and apply now.
+                        if let Some(now) = now {
+                            let early: Vec<Value> = {
+                                let (mine, rest): (Vec<_>, Vec<_>) =
+                                    std::mem::take(&mut store.early_queue_updates)
+                                        .into_iter()
+                                        .partition(|(h, update)| {
+                                            *h == host
+                                                && update["subscriptionId"].as_str()
+                                                    == Some(now.as_str())
+                                        });
+                                store.early_queue_updates = rest.into();
+                                mine.into_iter().map(|(_, update)| update).collect()
+                            };
+                            for update in early {
+                                store.on_queue_update(&host, &update, cx);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("crusteo: {host}: {agent_id}'s queue did not sync: {error}");
+                        // An answer not taken (a stale one) still opened a
+                        // subscription on the host.
+                        if let Some(unused) = offered.filter(|id| Some(id) != previous.as_ref()) {
+                            store
+                                .request(&host, requests::release(&unused), cx)
+                                .detach();
+                        }
+                        store.retry_queue_sync(host.clone(), agent_id.clone(), generation, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks again in a while for a queue whose sync failed: nothing else
+    /// would, and the open chat's queue would stay as it was, its updates
+    /// unheard. Not when a newer sync was asked for meanwhile, nor for a
+    /// host that is down, which syncs again once it is back.
+    fn retry_queue_sync(
+        &mut self,
+        host: HostId,
+        agent_id: String,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(QUEUE_RETRY).await;
+            let _ = this.update(cx, |store, cx| {
+                let newest = (store.session(&host, &agent_id))
+                    .is_some_and(|session| session.read(cx).queue_sync == generation);
+                let online =
+                    (store.fleet.host(&host)).is_some_and(|host| host.connection.is_online());
+                if newest && online {
+                    store.sync_queue(&host, &agent_id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// After a reconnect: the host dropped the queue subscriptions with the
+    /// old connection, so each open conversation subscribes again, from
+    /// where it was.
+    pub(super) fn resync_queues(&mut self, host: &HostId, cx: &mut Context<Self>) {
+        let agents: Vec<String> = (self.sessions.iter())
+            .filter(|((h, _), _)| h == host)
+            .map(|((_, agent), session)| {
+                session.update(cx, |session, _| session.host_queue.subscription = None);
+                agent.clone()
+            })
+            .collect();
+        for agent in agents {
+            self.sync_queue(host, &agent, cx);
+        }
+    }
+
+    /// An `agent.queue.update`: applied to the conversation it is for, or,
+    /// when it does not follow what that conversation has, synced again.
+    pub(super) fn on_queue_update(
+        &mut self,
+        host: &HostId,
+        payload: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(subscription) = payload["subscriptionId"].as_str() else {
+            return;
+        };
+        let found = (self.sessions.iter())
+            .find(|((h, _), session)| {
+                h == host
+                    && session.read(cx).host_queue.subscription.as_deref() == Some(subscription)
+            })
+            .map(|((_, agent), session)| (agent.clone(), session.clone()));
+        let Some((agent_id, session)) = found else {
+            // Perhaps for a subscription whose sync response has not been
+            // applied yet: kept, a few, until it is.
+            self.early_queue_updates
+                .push_back((host.clone(), payload.clone()));
+            while self.early_queue_updates.len() > EARLY_QUEUE_UPDATES {
+                self.early_queue_updates.pop_front();
+            }
+            return;
+        };
+        let applied = session.update(cx, |session, cx| {
+            let applied = session.host_queue.apply_update(payload);
+            cx.notify();
+            applied
+        });
+        if applied == fleet::queue::Applied::Resync {
+            self.sync_queue(host, &agent_id, cx);
+        }
+    }
+
+    /// Takes a queued message back, or sends it now (`now`), with everything
+    /// queued before it; a miss is said in a toast.
+    pub fn act_on_queued(
         &mut self,
         host: &HostId,
         agent_id: &str,
-        prompt: Prompt,
+        message_id: &str,
+        now: bool,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        self.can_submit(host, agent_id, cx)?;
-        if let Some(session) = self.session(host, agent_id) {
-            session.update(cx, |session, cx| {
-                session.queue.push(prompt);
-                cx.notify();
-            });
-        }
-        Ok(())
+    ) {
+        let (request, done) = match now {
+            true => (
+                fleet::queue::promote_request(agent_id, message_id),
+                "promoted",
+            ),
+            false => (
+                fleet::queue::withdraw_request(agent_id, message_id),
+                "withdrawn",
+            ),
+        };
+        let task = self.write(host, request, cx);
+        cx.spawn(async move |this, cx| {
+            let missed = match task.await {
+                Ok(payload) => fleet::queue::missed(&payload, done),
+                Err(error) => Some(error),
+            };
+            if let Some(missed) = missed {
+                let _ = this.update(cx, |store, cx| store.toast(missed, cx));
+            }
+        })
+        .detach();
     }
 
     pub fn cancel(&mut self, host: &HostId, agent_id: &str, cx: &mut Context<Self>) {
@@ -560,19 +871,55 @@ impl FleetStore {
         response: Value,
         cx: &mut Context<Self>,
     ) {
-        self.send_raw(
-            host,
-            json!({
-                "type": "agent_permission_response",
-                "agentId": agent_id,
-                "requestId": permission_id,
-                "response": response,
-            }),
-        );
+        let message = json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id,
+            "requestId": permission_id,
+            "response": response,
+        });
+        let key = (host.clone(), permission_id.to_string());
+        let Some(link) = self.links.get(host) else {
+            // Kept as a refusal, so the card can be answered again.
+            let why = self.not_connected(host);
+            self.refused_answers.insert(key, why.clone());
+            self.toast(why, cx);
+            cx.notify();
+            return;
+        };
+        self.refused_answers.remove(&key);
         // The card stays until the daemon confirms with
-        // agent_permission_resolved, so an answer lost to a reconnect can be
-        // given again.
-        let _ = cx;
+        // agent_permission_resolved, so an answer lost to a reconnect or a
+        // timeout can be given again. The resolution is the reply, matched
+        // by the request's own id; a refusal comes back as an rpc_error with
+        // that id (a request the daemon no longer has, as after it
+        // restarted), and is shown instead of the card quietly coming back.
+        // A lost connection or a timeout is kept the same way, so the card
+        // is not left waiting on an answer that is not coming.
+        let client = link.client.clone();
+        let reply = cx.background_spawn(async move {
+            client.request_with_timeout(message, ANSWER_TIMEOUT).await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = reply.await {
+                let message = match error {
+                    paseo_client::Error::Rpc { message, .. } => message,
+                    other => other.to_string(),
+                };
+                let _ = this.update(cx, |store, cx| {
+                    store.refused_answers.insert(key, message.clone());
+                    store.toast(format!("The agent did not get the answer: {message}"), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Why the daemon refused the last answer to `permission_id`, if it did.
+    pub fn answer_refused(&self, host: &HostId, permission_id: &str) -> Option<&str> {
+        self.refused_answers
+            .get(&(host.clone(), permission_id.to_string()))
+            .map(String::as_str)
     }
 
     pub fn clear_attention(&mut self, host: &HostId, agent_id: &str, cx: &mut Context<Self>) {
@@ -587,5 +934,42 @@ impl FleetStore {
             );
             task.detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_find_jump_stays_until_a_conversation_applies_its_generation() {
+        let mut session = AgentSession::new(&HostId::new("host-a"), "agent-1");
+        assert!(session.find_jump.is_none());
+        session.remember_find_jump("e1".into(), 11, "t".into());
+        let first = session.find_jump.clone().unwrap().0;
+        session.remember_find_jump("e1".into(), 12, "u".into());
+        let (generation, epoch, seq, at) = session.find_jump.clone().unwrap();
+        assert_ne!(generation, first);
+        assert_eq!(epoch, "e1");
+        assert_eq!(seq, 12);
+        assert_eq!(at, "u");
+        assert!(session.find_jump.is_some(), "applying it is the view's job");
+    }
+
+    #[test]
+    fn a_settled_jump_is_cleared_and_a_newer_one_stays() {
+        let mut session = AgentSession::new(&HostId::new("host-a"), "agent-1");
+        session.remember_find_jump("e1".into(), 4, "2026-01-01T00:00:00Z".into());
+        let first = session.find_jump.clone().unwrap().0;
+        session.remember_find_jump("e1".into(), 8, "2026-01-01T00:00:02Z".into());
+        let second = session.find_jump.clone().unwrap().0;
+        session.finish_find_jump(first);
+        assert_eq!(
+            session.find_jump.clone().unwrap().0,
+            second,
+            "an older jump settling must not drop the newer hit"
+        );
+        session.finish_find_jump(second);
+        assert!(session.find_jump.is_none());
     }
 }

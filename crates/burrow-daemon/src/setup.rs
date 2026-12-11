@@ -22,6 +22,11 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const TRUNCATION_MARKER: &str = "\n...<output truncated in the middle>...\n";
 /// A setup command has no time limit in Paseo; this only stops a hung one.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// All of a worktree's teardown commands share one deadline, Paseo's
+/// default, unless `worktree.teardownTimeoutMs` in `paseo.json` sets it.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+/// The largest `teardownTimeoutMs` Paseo accepts (a 32-bit timer).
+const MAX_TEARDOWN_TIMEOUT_MS: u64 = 2_147_483_647;
 
 /// One command's outcome; `exit_code` is `None` while it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +46,18 @@ pub fn setup_commands(dir: &Path) -> Result<Vec<String>, String> {
 /// `worktree.teardown`, run before an archived worktree is removed.
 pub fn teardown_commands(dir: &Path) -> Result<Vec<String>, String> {
     lifecycle_commands(dir, "teardown")
+}
+
+/// How long a worktree's teardown may take in all, as Paseo reads
+/// `worktree.teardownTimeoutMs`: a whole number of milliseconds from 1 to
+/// 2147483647. Anything else, or no `paseo.json`, is the 60 s default.
+pub fn teardown_timeout(dir: &Path) -> Duration {
+    let configured = std::fs::read_to_string(dir.join("paseo.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|config| config["worktree"]["teardownTimeoutMs"].as_u64())
+        .filter(|ms| (1..=MAX_TEARDOWN_TIMEOUT_MS).contains(ms));
+    configured.map_or(TEARDOWN_TIMEOUT, Duration::from_millis)
 }
 
 fn lifecycle_commands(dir: &Path, which: &str) -> Result<Vec<String>, String> {
@@ -96,10 +113,46 @@ pub fn run(
     commands: &[String],
     cwd: &Path,
     env: &[(String, String)],
+    progress: impl FnMut(&[CommandResult]),
+) -> Result<Vec<CommandResult>, (String, Vec<CommandResult>)> {
+    run_until(commands, cwd, env, "setup", None, progress)
+}
+
+/// Runs teardown `commands` as [`run`] does, all within `timeout`, as
+/// Paseo does (`runWorktreeTeardownCommands`). A command still running at
+/// the deadline is killed, and one not yet started is not started: either
+/// way the teardown fails, so the worktree is kept.
+pub fn run_teardown(
+    commands: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Result<Vec<CommandResult>, (String, Vec<CommandResult>)> {
+    let deadline = Instant::now() + timeout;
+    run_until(commands, cwd, env, "teardown", Some(deadline), |_| {})
+}
+
+fn run_until(
+    commands: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    what: &str,
+    deadline: Option<Instant>,
     mut progress: impl FnMut(&[CommandResult]),
 ) -> Result<Vec<CommandResult>, (String, Vec<CommandResult>)> {
     let mut results: Vec<CommandResult> = Vec::new();
     for command in commands {
+        let timeout = match deadline {
+            None => COMMAND_TIMEOUT,
+            Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+        };
+        if timeout.is_zero() {
+            let spent = deadline.map_or(String::new(), |_| timed_out(&results));
+            return Err((
+                format!("Worktree {what} command failed: {command}\n{spent}"),
+                results,
+            ));
+        }
         let started = Instant::now();
         results.push(CommandResult {
             command: command.clone(),
@@ -109,12 +162,12 @@ pub fn run(
             duration_ms: 0,
         });
         progress(&results);
-        let (output, code) = execute(command, cwd, env);
+        let (output, code) = execute(command, cwd, env, timeout);
         let last = results.last_mut().expect("pushed above");
         last.output = output;
         last.exit_code = code;
         last.duration_ms = started.elapsed().as_millis() as u64;
-        let message = format!("Worktree setup command failed: {command}\n{}", last.output);
+        let message = format!("Worktree {what} command failed: {command}\n{}", last.output);
         progress(&results);
         if code != Some(0) {
             return Err((message.trim().to_string(), results));
@@ -123,7 +176,18 @@ pub fn run(
     Ok(results)
 }
 
-fn execute(command: &str, cwd: &Path, env: &[(String, String)]) -> (String, Option<i32>) {
+/// What a teardown that ran out of time says, as Paseo words it.
+fn timed_out(results: &[CommandResult]) -> String {
+    let spent: u64 = results.iter().map(|result| result.duration_ms).sum();
+    format!("Timed out after {}s", spent.div_ceil(1000))
+}
+
+fn execute(
+    command: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> (String, Option<i32>) {
     let mut process = if cfg!(windows) {
         let mut process = Command::new("powershell");
         process.args([
@@ -149,7 +213,7 @@ fn execute(command: &str, cwd: &Path, env: &[(String, String)]) -> (String, Opti
     for (key, value) in env {
         process.env(key, value);
     }
-    match crate::git::run_command(process, COMMAND_TIMEOUT) {
+    match crate::git::run_command(process, timeout) {
         Ok(output) => (format!("{}{}", output.stdout, output.stderr), output.code),
         Err(err) => (err.to_string(), None),
     }
@@ -248,6 +312,53 @@ fn ceil_boundary(text: &str, mut at: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teardown_timeout_falls_back_unless_paseo_json_sets_it() {
+        let dir = std::env::temp_dir().join(format!("burrow-teardown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("paseo.json"));
+        assert_eq!(teardown_timeout(&dir), TEARDOWN_TIMEOUT, "no paseo.json");
+        let with = |value: &str| {
+            let text = format!(r#"{{"worktree": {{"teardownTimeoutMs": {value}}}}}"#);
+            std::fs::write(dir.join("paseo.json"), text).unwrap();
+            teardown_timeout(&dir)
+        };
+        for kept in [1u64, 300_000, 2_147_483_647] {
+            assert_eq!(
+                with(&kept.to_string()),
+                Duration::from_millis(kept),
+                "{kept}"
+            );
+        }
+        for ignored in ["0", "-1", "1.5", "\"60\"", "2147483648", "null"] {
+            assert_eq!(with(ignored), TEARDOWN_TIMEOUT, "{ignored}");
+        }
+        std::fs::write(dir.join("paseo.json"), "not json").unwrap();
+        assert_eq!(teardown_timeout(&dir), TEARDOWN_TIMEOUT, "unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_teardown_stops_at_its_deadline_and_starts_nothing_after() {
+        let dir = std::env::temp_dir();
+        let commands = vec!["sleep 5".to_string(), "echo never".to_string()];
+        let started = Instant::now();
+        let (error, results) =
+            run_teardown(&commands, &dir, &[], Duration::from_millis(200)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.starts_with("Worktree teardown command failed: sleep 5"),
+            "{error}"
+        );
+        assert_eq!(results.len(), 1, "the second command never started");
+        assert_eq!(results[0].exit_code, None);
+    }
 
     #[test]
     fn details_render_like_paseo() {

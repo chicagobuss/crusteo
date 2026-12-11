@@ -17,6 +17,7 @@ use burrow_protocol::directory::{
 };
 use burrow_protocol::envelope::{request_id, rpc_error, session, status_error};
 use burrow_protocol::labels::{LabelColor, LabelDefinition};
+use burrow_protocol::queue;
 use burrow_protocol::routing;
 use burrow_protocol::timeline::{
     Direction, FetchTimelineRequest, FetchTimelineResponse, Projection,
@@ -35,12 +36,7 @@ use crate::subscriptions::{AgentView, SESSION_EVENTS, Subscription, Subscription
 use crate::{daemon_requests, workspace_requests};
 
 /// Session messages that never get a reply, and that Burrow ignores.
-const FIRE_AND_FORGET: &[&str] = &[
-    "unsubscribe_checkout_diff_request",
-    "voice_audio_chunk",
-    "abort_request",
-    "audio_played",
-];
+const FIRE_AND_FORGET: &[&str] = &["voice_audio_chunk", "abort_request", "audio_played"];
 
 /// Why a request failed, before it is turned into a frame.
 enum Failure {
@@ -100,7 +96,7 @@ pub fn handle(
         "workspace.label.delete.inspect.request" => {
             parse(&message).and_then(|r| label_delete(daemon, r, true))
         }
-        "fetch_agent_timeline_request" => parse(&message).map(|r| fetch_timeline(daemon, r)),
+        "fetch_agent_timeline_request" => parse(&message).map(|r| fetch_timeline(daemon, shape, r)),
         "agent.timeline.set_subscription.request" => {
             parse(&message).map(|r| timeline_subscription(subs, r))
         }
@@ -111,6 +107,7 @@ pub fn handle(
         "workspace.setup.subscribe.request" => {
             parse(&message).map(|r| setup_subscription(daemon, subs, r))
         }
+        queue::SYNC_REQUEST => parse(&message).map(|r| queue_sync(daemon, subs, shape, r)),
         "file_explorer_request" => parse(&message).map(|r| read_file(daemon, r)),
         "client_heartbeat" => parse(&message).map(|r| heartbeat(daemon, subs, r)),
         "register_push_token" => parse(&message).map(|r| register_push(daemon, subs, r)),
@@ -119,7 +116,10 @@ pub fn handle(
         routing::ROUTER => {
             let reef = message["reefId"].as_str().unwrap_or("reef");
             let on = message["routing"] == "on";
-            daemon.router.announce(subs.connection(), late, reef, on);
+            let find = message.get("find").filter(|f| f.is_object()).cloned();
+            daemon
+                .router
+                .announce(subs.connection(), late, reef, on, find);
             Ok(Vec::new())
         }
         routing::RESPONSE => {
@@ -143,11 +143,20 @@ pub fn handle(
             crate::mcp::tools::fleet_agents_for_client(daemon, &message, late);
             Ok(Vec::new())
         }
+        // A local client (`burrow search`, `burrow ask`) asks Find.
+        routing::FIND_REQUEST => {
+            crate::find::for_client(daemon, &message, late);
+            Ok(Vec::new())
+        }
         // A local client (`burrow inspect`, `logs` and `wait` for an agent
         // elsewhere) asks one of the fleet's tools on its host.
         routing::FLEET_TOOL_REQUEST => {
             crate::mcp::tools::fleet_tool_for_client(daemon, &message, late);
             Ok(Vec::new())
+        }
+        other if crate::checkout_diff::KINDS.contains(&other) => {
+            crate::checkout_diff::handle(daemon, subs, shape, late, other, &message)
+                .ok_or(Failure::Schema)
         }
         other if crate::terminals::KINDS.contains(&other) => {
             crate::terminals::handle(daemon, subs, shape, late, other, &message)
@@ -433,6 +442,61 @@ fn setup_subscription(
     )]
 }
 
+/// `agent.queue.sync.request` (Paseo 0.19.1's `handleSyncRequest`,
+/// `sync/handler.ts:58-103`): the agent's queue, as the changes after the
+/// client's cursor or a snapshot, and with `subscribe` its changes from
+/// then on as `agent.queue.update`. The read and the subscription happen
+/// together on this socket, so the updates start right after the response's
+/// head. An unknown or archived agent is the response's `error`, and so is
+/// a subscription id a client that owns its subscriptions chose itself
+/// (`begin`, `owned-subscriptions/index.ts:280-293` at v0.19.1); an older
+/// client's is kept as its subscription's id, as Paseo keeps it.
+fn queue_sync(
+    daemon: &Daemon,
+    subs: &mut Subscriptions,
+    shape: ClientShape,
+    request: queue::SyncRequest,
+) -> Vec<Value> {
+    let chosen = (request.subscribe.as_ref())
+        .and_then(|subscribe| subscribe.subscription_id.clone())
+        .filter(|id| !id.trim().is_empty());
+    let read = match &chosen {
+        Some(_) if shape.owned_subscriptions => {
+            Err("Subscription IDs are assigned by the host".to_string())
+        }
+        _ => crate::agents::read_queue(daemon, &request.args.agent_id, request.sync.as_ref()),
+    };
+    let response = match read {
+        Ok(read) => queue::SyncResponse {
+            request_id: request.request_id,
+            subscription_id: request.subscribe.is_some().then(|| {
+                let subscription = Subscription::Queue {
+                    agent_id: read.agent_id,
+                    epoch: read.epoch,
+                    last_seq: read.head,
+                };
+                match chosen {
+                    Some(id) => subs.open_as(id.trim(), subscription),
+                    None => subs.open(subscription),
+                }
+            }),
+            sync: Some(read.read["sync"].clone()),
+            snapshot: read.read.get("snapshot").cloned(),
+            delta: read.read.get("delta").cloned(),
+            error: None,
+        },
+        Err(error) => queue::SyncResponse {
+            request_id: request.request_id,
+            subscription_id: None,
+            sync: None,
+            snapshot: None,
+            delta: None,
+            error: Some(error),
+        },
+    };
+    vec![session(queue::SYNC_RESPONSE, response)]
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentHistoryRequest {
@@ -490,6 +554,23 @@ fn workspace_order(name: &str, a: &WorkspaceDescriptor, b: &WorkspaceDescriptor)
     }
 }
 
+/// Whether `query` (lower case; empty matches all) is in something the
+/// workspace is known by. Paseo searches these fields too
+/// (`workspace-directory.ts` `evaluateRecordFilter`), the id among them.
+fn workspace_matches(workspace: &WorkspaceDescriptor, query: &str) -> bool {
+    let fields = [
+        &workspace.name,
+        &workspace.project_display_name,
+        &workspace.project_id,
+        &workspace.workspace_directory,
+        &workspace.id,
+    ];
+    (fields.into_iter())
+        .chain(&workspace.title)
+        .chain(&workspace.labels)
+        .any(|field| field.to_lowercase().contains(query))
+}
+
 fn fetch_workspaces(
     daemon: &Daemon,
     subs: &mut Subscriptions,
@@ -505,7 +586,8 @@ fn fetch_workspaces(
     let filter = request.filter.clone().unwrap_or_default();
     let background =
         request.include_background == Some(true) || filter.include_background == Some(true);
-    let query = filter.query.as_deref().map(str::to_lowercase);
+    let asked = filter.query.as_deref().map(str::trim).unwrap_or_default();
+    let query = asked.to_lowercase();
     let sort = request
         .sort
         .clone()
@@ -519,7 +601,12 @@ fn fetch_workspaces(
         let mut matching: Vec<(WorkspaceDescriptor, u64)> = store
             .workspaces
             .iter()
-            .filter(|(workspace, _)| background || !workspace.background)
+            // A background workspace asked for by its id is found, as in
+            // Paseo (`matchesWorkspaceFilterFields`): its CLI looks up
+            // `--workspace <id>` and `PASEO_WORKSPACE_ID` this way.
+            .filter(|(workspace, _)| {
+                background || !workspace.background || workspace.workspace_id == asked
+            })
             .map(|(workspace, seq)| {
                 let mut descriptor = store.workspace_descriptor(workspace);
                 descriptor.sync_seq = plan.as_ref().map(|_| seq);
@@ -530,9 +617,7 @@ fn fetch_workspaces(
                     .project_id
                     .as_ref()
                     .is_none_or(|id| *id == workspace.project_id)
-                    && query
-                        .as_ref()
-                        .is_none_or(|query| workspace.name.to_lowercase().contains(query))
+                    && workspace_matches(workspace, &query)
             })
             .collect();
         matching.sort_by(|(a, _), (b, _)| {
@@ -732,7 +817,15 @@ fn label_delete(daemon: &Daemon, request: LabelNameRequest, inspect: bool) -> Ou
     )])
 }
 
-fn fetch_timeline(daemon: &Daemon, request: FetchTimelineRequest) -> Vec<Value> {
+/// `fetch_agent_timeline_request`. A client without
+/// `timeline_provider_switches` gets no `provider_switch` entries, its
+/// cursors as they are (Paseo's `supportsTimelineItem`,
+/// `session.ts:1686-1693`, `:9299-9301` at v0.19.1).
+fn fetch_timeline(
+    daemon: &Daemon,
+    shape: ClientShape,
+    request: FetchTimelineRequest,
+) -> Vec<Value> {
     let direction = request.direction.unwrap_or(if request.cursor.is_some() {
         Direction::After
     } else {
@@ -756,13 +849,17 @@ fn fetch_timeline(daemon: &Daemon, request: FetchTimelineRequest) -> Vec<Value> 
     let projection = request.projection.unwrap_or_default();
     let response = daemon.read(|store| {
         let agent = store.find_agent(&request.agent_id)?;
-        let page = store.timeline(&agent.id)?.fetch(
+        let timeline = store.timeline(&agent.id)?;
+        let mut page = timeline.fetch(
             direction,
             request.cursor.as_ref(),
             limit,
             request.whole_turns == Some(true),
             projection == Projection::Projected,
         );
+        if !shape.provider_switches {
+            (page.entries).retain(|entry| entry.item["type"] != "provider_switch");
+        }
         Some(FetchTimelineResponse {
             request_id: request.request_id.clone(),
             agent_id: request.agent_id.clone(),
@@ -778,6 +875,7 @@ fn fetch_timeline(daemon: &Daemon, request: FetchTimelineRequest) -> Vec<Value> 
             end_cursor: page.end_cursor,
             has_older: page.has_older,
             has_newer: page.has_newer,
+            active_segment_start_seq: timeline.active_segment_start(),
             entries: page.entries,
             error: None,
         })
@@ -801,6 +899,7 @@ fn fetch_timeline(daemon: &Daemon, request: FetchTimelineRequest) -> Vec<Value> 
         end_cursor: None,
         has_older: false,
         has_newer: false,
+        active_segment_start_seq: 0,
         entries: Vec::new(),
         error: Some(format!("Agent not found: {}", request.agent_id)),
     });
@@ -968,6 +1067,9 @@ fn release(daemon: &Daemon, subs: &mut Subscriptions, request: ReleaseRequest) -
     subs.release(&request.subscription_id);
     daemon
         .terminals
+        .release(subs.connection(), &request.subscription_id);
+    daemon
+        .diffs
         .release(subs.connection(), &request.subscription_id);
     daemon
         .clients

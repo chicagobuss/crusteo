@@ -45,6 +45,23 @@ pub(super) fn assistant_blurb(timeline: &fleet::timeline::Timeline) -> Option<St
         })
 }
 
+/// When a card's agent last did something: its conversation's last item
+/// when that is loaded, else when the daemon last updated it, else when it
+/// was made. The daemon's time moves on any change to the agent, a label
+/// written to move it to another lane too; its conversation's does not.
+fn last_active(store: &crate::app::FleetStore, card: &LaneCard, cx: &App) -> Option<String> {
+    let said = store
+        .session(&card.host, &card.agent_id)
+        .and_then(|session| {
+            (session.read(cx).timeline.items().last())
+                .map(|item| item.timestamp.clone())
+                .filter(|at| !at.trim().is_empty())
+        });
+    said.or_else(|| card.updated_at.clone()).or_else(|| {
+        (store.fleet.agent(&card.host, &card.agent_id)).and_then(|agent| agent.created_at.clone())
+    })
+}
+
 fn blurb(store: &crate::app::FleetStore, card: &LaneCard, cx: &App) -> Option<String> {
     if let Some(session) = store.session(&card.host, &card.agent_id) {
         let text = assistant_blurb(&session.read(cx).timeline);
@@ -77,6 +94,22 @@ fn card_age(age: String) -> AnyElement {
         .text_color(palette().extra_muted)
         .child(age)
         .into_any_element()
+}
+
+/// A card's footer line: the blurb on the left, and how long ago its agent
+/// last did something always at the right edge, so ages line up down a lane
+/// whether or not a card has a blurb. With no time known, the left says so.
+fn card_footer(at: Option<&str>, blurb: Option<String>) -> (Option<String>, String) {
+    let known = at.and_then(crate::app::store::parse_iso).is_some();
+    let age = known.then(|| activity::label(at, now_millis()));
+    let footer = blurb.unwrap_or_else(|| {
+        if known {
+            String::new()
+        } else {
+            activity::label(None, 0)
+        }
+    });
+    (age, footer)
 }
 
 /// Marks a subagent's row as started by the row above.
@@ -262,12 +295,8 @@ impl Lanes {
         let host = card.host.clone();
         let agent_id = card.agent_id.clone();
         let scope = element_scope(&[&lane.key, card.host.as_str(), &card.agent_id]);
-        let at = (card.updated_at.as_deref())
-            .or_else(|| agent.and_then(|agent| agent.created_at.as_deref()));
-        let activity = activity::label(at, now_millis());
-        // A blurb takes the line, and the age keeps to its right edge.
-        let age = (blurb.is_some() && at.is_some()).then(|| activity.clone());
-        let footer = blurb.clone().unwrap_or(activity);
+        let at = last_active(store, card, cx);
+        let (age, footer) = card_footer(at.as_deref(), blurb.clone());
         let actions = agent.and_then(|agent| {
             crate::widgets::agent_controls::permission_buttons(
                 &self.core, &card.host, agent, &scope,
@@ -664,16 +693,9 @@ impl Lanes {
         let agent_id = card.agent_id.clone();
         let alone = matches!(frame, Frame::Alone);
         // How long ago it last did something, as a conversation's turns say.
-        let ago = {
-            let store = self.core.store.read(cx);
-            (card.updated_at.clone())
-                .or_else(|| {
-                    (store.fleet.agent(&card.host, &card.agent_id))
-                        .and_then(|agent| agent.created_at.clone())
-                })
-                .map(|at| crate::app::store::time_ago(&at))
-                .filter(|ago| !ago.is_empty())
-        };
+        let ago = last_active(self.core.store.read(cx), card, cx)
+            .map(|at| crate::app::store::time_ago(&at))
+            .filter(|ago| !ago.is_empty());
         let content = div()
             .pl(px(8. + SUBAGENT_INDENT * depth.saturating_sub(1) as f32))
             .pr(px(8.))
@@ -773,11 +795,8 @@ impl Lanes {
         let blurb = blurb(store, card, cx);
         let focused = self.card_focused(&lane.key, card);
         let scope = element_scope(&[&lane.key, card.host.as_str(), &card.agent_id]);
-        let at = (card.updated_at.as_deref())
-            .or_else(|| agent.and_then(|agent| agent.created_at.as_deref()));
-        let activity = activity::label(at, now_millis());
-        let age = (blurb.is_some() && at.is_some()).then(|| activity.clone());
-        let footer = blurb.clone().unwrap_or(activity);
+        let at = last_active(store, card, cx);
+        let (age, footer) = card_footer(at.as_deref(), blurb.clone());
         let actions = agent.and_then(|agent| {
             crate::widgets::agent_controls::permission_buttons(
                 &self.core, &card.host, agent, &scope,
@@ -964,20 +983,9 @@ impl Lanes {
             .fleet
             .agent(host, agent)
             .and_then(|agent| agent.workspace_id.clone());
-        let supported = self
-            .core
-            .store
-            .read(cx)
-            .fleet
-            .host(host)
-            .is_some_and(|host| host.has("workspaceLabels"));
-        // Inside its workspace's box, the box's header relabels it; in reef
-        // mode labels are the agent's own, so its card has a tag too, and
-        // any host can carry them.
-        let reef_mode = self.core.store.read(cx).fleet.labels.is_some();
+        // Its lane is its tiers, its own labels, which any host carries.
         let picker = workspace
             .clone()
-            .filter(|_| reef_mode || (supported && framed))
             .map(|workspace| self.label_picker(&lane.key, host, agent, &workspace, window, cx));
         // Closing the tab archives the agent; for a workspace's last agent it
         // offers to archive the workspace instead.
@@ -1010,33 +1018,7 @@ impl Lanes {
                 crate::workspace_archive::close_agent(&core, &host, &agent, window, cx);
             })
         };
-        // Labels belong to the workspace: say so, and how many agents move.
-        let relabel_tip = {
-            let store = self.core.store.read(cx);
-            let workspace = workspace
-                .as_deref()
-                .and_then(|workspace| store.fleet.workspace(host, workspace));
-            let name = workspace
-                .map(|w| w.title.clone().unwrap_or_else(|| w.name.clone()))
-                .unwrap_or_default();
-            let agents = workspace.map_or(0, |w| {
-                store.fleet.host(host).map_or(0, |h| {
-                    h.directory
-                        .agents
-                        .values()
-                        .filter(|a| a.workspace_id.as_deref() == Some(w.id.as_str()))
-                        .count()
-                })
-            });
-            match agents {
-                // In reef mode labels are the agent's own.
-                _ if store.fleet.labels.is_some() => "Relabel this agent".to_string(),
-                0 | 1 => format!("Relabel the workspace \"{name}\""),
-                n => {
-                    format!("Relabel the workspace \"{name}\": all {n} of its agents move together")
-                }
-            }
-        };
+        let relabel_tip = "Move this agent to another lane (its tiers)".to_string();
         let place = framed.then(|| {
             let store = self.core.store.read(cx);
             let name = (workspace.as_deref())
@@ -1164,9 +1146,25 @@ impl Lanes {
                         }
                     })
                     // Outside its box it says where it is, as the box's
-                    // header would.
-                    .when_some(place, |bar, place| {
-                        bar.child(place_label(&self.core, host, agent, place, px(180.), cx))
+                    // header would, and that opens its details; in its box
+                    // an info button does.
+                    .map(|bar| match place {
+                        Some(place) => bar.child(place_label(
+                            eid_parts("lane-card-place", &[&lane.key, host.as_str(), agent]),
+                            &self.core,
+                            host,
+                            agent,
+                            place,
+                            px(180.),
+                            Anchor::TopRight,
+                            cx,
+                        )),
+                        None => bar.child(details_button(
+                            eid_parts("lane-card-details", &[&lane.key, host.as_str(), agent]),
+                            &self.core,
+                            host,
+                            agent,
+                        )),
                     })
                     .children(relabel_popover)
                     .child({

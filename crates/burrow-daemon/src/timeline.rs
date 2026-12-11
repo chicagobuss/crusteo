@@ -101,6 +101,15 @@ impl Timeline {
         row
     }
 
+    /// Where the history the chat's current provider has begins: the seq of
+    /// its latest `provider_switch` row, 0 when it never switched (Paseo's
+    /// `activeSegmentStartSeq`).
+    pub fn active_segment_start(&self) -> u64 {
+        (self.rows.iter().rev())
+            .find(|row| row.item["type"] == "provider_switch")
+            .map_or(0, |row| row.seq)
+    }
+
     /// The rows as history reads serve them, folded.
     pub fn entries(&self) -> &[TimelineEntry] {
         self.projection.entries()
@@ -320,12 +329,25 @@ pub(crate) fn continues_turn_of(previous: Option<&str>, next: Option<&str>, item
     }
 }
 
-/// A prompt, a message from another agent, or a heartbeat: what a turn
-/// opens with (Paseo's `isTimelineTurnTrigger`).
-fn starts_turn(item: &Value) -> bool {
+/// A prompt, a message from another agent, a heartbeat, or a switch of
+/// provider: what a turn opens with (Paseo's `isTimelineTurnTrigger`,
+/// `timeline-turn.ts:25-32` at v0.19.1).
+pub(crate) fn starts_turn(item: &Value) -> bool {
     match item["type"].as_str() {
-        Some("user_message") => true,
-        Some("tool_call") => item.get("agentMessage").is_some() || item["name"] == "heartbeat",
+        Some("user_message" | "provider_switch") => true,
+        Some("tool_call") => {
+            item.get("agentMessage").is_some()
+                || matches!(
+                    item["name"].as_str(),
+                    Some(
+                        "heartbeat"
+                            | "agent_finished"
+                            | "agent_errored"
+                            | "agent_needs_permission"
+                            | "agent_closed"
+                    )
+                )
+        }
         _ => false,
     }
 }
@@ -468,6 +490,27 @@ mod tests {
             }
         }
         timeline
+    }
+
+    /// A switch's row opens a turn of its own: a whole-turn page that ends
+    /// at it does not reach back into the source's last turn
+    /// (`timeline-turn.ts:25-32` at v0.19.1).
+    #[test]
+    fn a_switch_row_starts_a_turn() {
+        let mut timeline = Timeline::new();
+        let at = || "2026-01-01T00:00:00.000Z".to_string();
+        let prompt = json!({"type": "user_message", "text": "go"});
+        timeline.append("a", prompt, None, at());
+        let reply = json!({"type": "assistant_message", "text": "done"});
+        timeline.append("a", reply, None, at());
+        let marker = json!({"type": "provider_switch", "fromProvider": "a", "toProvider": "b"});
+        timeline.append("b", marker, None, at());
+        let before = cursor(&timeline, 4);
+        for projected in [false, true] {
+            let page = timeline.fetch(Direction::Before, Some(&before), 1, true, projected);
+            let seqs: Vec<u64> = page.entries.iter().map(|e| e.seq_start).collect();
+            assert_eq!(seqs, [3], "projected: {projected}");
+        }
     }
 
     #[test]

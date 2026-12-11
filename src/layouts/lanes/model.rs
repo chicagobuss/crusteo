@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use fleet::lanes::{
-    LabelLaneMode, Lane, LaneCard, LaneGrouping, LaneModel, LaneState, Placement, group_workspaces,
+    Lane, LaneCard, LaneGrouping, LaneModel, LaneState, Placement, group_workspaces,
     next_visible_lane, visible_focus_lane,
 };
 use gpui_kit::gpui::{App, Context, Window};
@@ -18,20 +18,18 @@ use super::*;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct LaneModelKey {
-    /// Grouping, label mode, and whether background workspaces are left out.
-    pub(super) membership: (LaneGrouping, LabelLaneMode, bool),
+    /// Grouping, and whether background workspaces are left out.
+    pub(super) membership: (LaneGrouping, bool),
     pub(super) order: Vec<String>,
     pub(super) collapsed: BTreeSet<String>,
-    pub(super) bands: BTreeSet<String>,
     pub(super) colors: BTreeMap<String, String>,
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct LaneModelKeyRef<'a> {
-    pub(super) membership: (LaneGrouping, LabelLaneMode, bool),
+    pub(super) membership: (LaneGrouping, bool),
     pub(super) order: &'a [String],
     pub(super) collapsed: &'a BTreeSet<String>,
-    pub(super) bands: &'a BTreeSet<String>,
     pub(super) colors: &'a BTreeMap<String, String>,
 }
 
@@ -41,7 +39,6 @@ impl LaneModelKey {
             membership: self.membership,
             order: &self.order,
             collapsed: &self.collapsed,
-            bands: &self.bands,
             colors: &self.colors,
         }
     }
@@ -52,14 +49,9 @@ impl LaneModelKey {
 
 fn lane_model_key_ref(nav: &crate::app::Nav) -> LaneModelKeyRef<'_> {
     LaneModelKeyRef {
-        membership: (
-            nav.lane_grouping,
-            nav.lane_label_mode,
-            !nav.show_background(),
-        ),
+        membership: (nav.lane_grouping, !nav.show_background()),
         order: &nav.lane_order,
         collapsed: &nav.lane_collapsed,
-        bands: &nav.lane_bands,
         colors: &nav.lane_color_choices,
     }
 }
@@ -70,7 +62,6 @@ pub(super) fn lane_model_key(nav: &crate::app::Nav) -> LaneModelKey {
         membership: key.membership,
         order: key.order.to_vec(),
         collapsed: key.collapsed.clone(),
-        bands: key.bands.clone(),
         colors: key.colors.clone(),
     }
 }
@@ -189,11 +180,9 @@ impl Lanes {
         } else {
             let nav = self.core.nav.read(cx);
             let state = LaneState {
-                label_mode: nav.lane_label_mode,
                 order: nav.lane_order.clone(),
                 collapsed: nav.lane_collapsed.clone(),
                 hide_background: !nav.show_background(),
-                bands: nav.lane_bands.clone(),
             };
             *slot = Some(LaneCache {
                 model: LaneModel::build(&store.fleet, nav.lane_grouping, &state),
@@ -396,14 +385,12 @@ impl Lanes {
 
     pub(super) fn reveal_lane(&mut self, key: &str, cx: &mut Context<Self>) {
         // A lane in a collapsed band shows with its band.
-        let band = (self.current_lanes(cx).iter())
-            .find(|lane| lane.key == key)
-            .and_then(|lane| lane.band.as_ref().filter(|band| band.collapsed))
-            .map(|band| fleet::lanes::band_collapse_key(&band.key));
         self.core.nav.update(cx, |nav, cx| {
             nav.set_lane_collapsed(key, false, cx);
-            if let Some(band) = &band {
-                nav.set_lane_collapsed(band, false, cx);
+            for band in fleet::bands::bands_of(key) {
+                if nav.lane_collapsed.contains(&band) {
+                    nav.set_lane_collapsed(&band, false, cx);
+                }
             }
         });
         let lanes = self.visible_lanes(cx);
@@ -465,7 +452,7 @@ impl Lanes {
         }
         let lanes = self.current_lanes(cx);
         if let Some((lane, host, agent)) = self.pending.clone()
-            && let Some(index) = placement::destination(&lanes, &lane, &host, &agent, &[], false)
+            && let Some(index) = placement::destination(&lanes, &lane, &host, &agent, None)
         {
             let found = &lanes[index];
             if found.key != lane {
@@ -668,7 +655,7 @@ impl Lanes {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
-    use fleet::lanes::{BACKGROUND, LaneKind, LaneWorkspace, UNLABELLED};
+    use fleet::lanes::{BACKGROUND, LaneKind, LaneWorkspace, UNPLACED};
 
     fn card(host: &str, provider: &str, workspace: &str) -> LaneCard {
         LaneCard {
@@ -692,9 +679,8 @@ mod filter_tests {
             kind: LaneKind::Label,
             title: key.into(),
             color: None,
-            label_keys: vec![key.into()],
+            path: vec![Some(key.into())],
             collapsed: false,
-            band: None,
             hosts: vec![HostId::new("mac"), HostId::new("box")],
             cards,
             workspaces: workspaces
@@ -723,7 +709,7 @@ mod filter_tests {
             match workspace {
                 Some("w1") => vec!["infra".into()],
                 Some("w3") => vec![BACKGROUND.into()],
-                _ => vec![UNLABELLED.into()],
+                _ => vec![UNPLACED.into()],
             }
         };
         let none = LaneFilter::default();
@@ -751,7 +737,7 @@ mod filter_tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].workspaces.len(), 1);
 
-        // A label: by the workspace's labels.
+        // A label: by what the card matches by.
         let infra = LaneFilter {
             labels: ["infra".to_string()].into(),
             ..Default::default()
@@ -760,8 +746,8 @@ mod filter_tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].cards[0].workspace_id.as_deref(), Some("w1"));
 
-        // Background: exactly the background workspace, and Unlabelled the
-        // others with no label, empty ones included.
+        // Background: exactly the background workspace, and Unplaced the
+        // others with no tier, empty ones included.
         let background = LaneFilter {
             labels: [BACKGROUND.to_string()].into(),
             ..Default::default()
@@ -769,11 +755,11 @@ mod filter_tests {
         let shown = filter_lanes(&lanes, &background, labels);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].key, "b");
-        let unlabelled = LaneFilter {
-            labels: [UNLABELLED.to_string()].into(),
+        let unplaced = LaneFilter {
+            labels: [UNPLACED.to_string()].into(),
             ..Default::default()
         };
-        let shown = filter_lanes(&lanes, &unlabelled, labels);
+        let shown = filter_lanes(&lanes, &unplaced, labels);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].cards.len(), 1);
         assert_eq!(shown[0].workspaces.len(), 2, "w2 and the empty one");
@@ -799,12 +785,11 @@ mod collapsed_tab_tests {
             title: key.into(),
             kind: LaneKind::Other,
             color: None,
-            label_keys: Vec::new(),
+            path: Vec::new(),
             hosts: Vec::new(),
             cards: Vec::new(),
             workspaces: Vec::new(),
             collapsed,
-            band: None,
         })
     }
 

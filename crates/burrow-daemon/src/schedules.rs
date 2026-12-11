@@ -11,7 +11,8 @@
 //!   schedule. A slot missed while Burrow was down is skipped, and a run it
 //!   was in the middle of is failed at the next start.
 //! - **An agent target** gets the prompt as a system notice (a
-//!   `<paseo-system>` envelope, a `heartbeat` row in its timeline), which
+//!   `<paseo-message kind="schedule" …/>` marker after it, a `heartbeat`
+//!   row in its timeline), which
 //!   steers a running turn; the run waits for the turn to end. An agent
 //!   that is busy fails the run; one that is gone or archived completes the
 //!   schedule, as does archiving it later.
@@ -193,7 +194,14 @@ pub struct Cron {
     day_of_month: u64,
     month: u64,
     day_of_week: u64,
+    /// Whether a day field starts with `*`. When neither does, a day that
+    /// matches either one runs, as in standard cron and in Paseo.
+    day_of_month_wild: bool,
+    day_of_week_wild: bool,
 }
+
+/// The cron fields' names, in order, as Paseo's messages give them.
+const FIELD_NAMES: [&str; 5] = ["minute", "hour", "day-of-month", "month", "day-of-week"];
 
 /// Paseo's `parseCronExpression`, with its messages.
 pub fn parse_cron(expression: &str) -> Result<Cron, String> {
@@ -207,7 +215,29 @@ pub fn parse_cron(expression: &str) -> Result<Cron, String> {
         day_of_month: field(parts[2], 1, 31, "day-of-month")?,
         month: field(parts[3], 1, 12, "month")?,
         day_of_week: field(parts[4], 0, 6, "day-of-week")?,
+        day_of_month_wild: parts[2].starts_with('*'),
+        day_of_week_wild: parts[4].starts_with('*'),
     })
+}
+
+/// Paseo's `validateCronExpression` on top of parsing: a step needs `*` or a
+/// range before it. `0/15` still parses, as the single value 0, so schedules
+/// saved before this keep running as they did; only a new or changed
+/// schedule is refused.
+fn refuse_numeric_steps(expression: &str) -> Result<(), String> {
+    for (name, source) in FIELD_NAMES.iter().zip(expression.split_whitespace()) {
+        let numeric_step = |part: &str| {
+            part.split_once('/').is_some_and(|(base, _)| {
+                !base.is_empty() && base.bytes().all(|b| b.is_ascii_digit())
+            })
+        };
+        if source.split(',').any(numeric_step) {
+            return Err(format!(
+                "Invalid cron {name} step: use * or a range before /"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn field(source: &str, min: u32, max: u32, name: &str) -> Result<u64, String> {
@@ -277,6 +307,7 @@ pub fn validate(cadence: &Cadence) -> Result<(), String> {
             timezone,
         } => {
             parse_cron(expression)?;
+            refuse_numeric_steps(expression)?;
             time_zone(timezone.as_deref()).map(|_| ())
         }
     }
@@ -300,14 +331,20 @@ pub fn next_run(cadence: &Cadence, after: i64) -> Result<i64, String> {
             .map_err(|err| err.to_string())?
             .to_zoned(tz.clone());
         let matches = |set: u64, value: i64| set & (1 << value) != 0;
+        let day_of_month = matches(cron.day_of_month, at.day().into());
+        let day_of_week = matches(
+            cron.day_of_week,
+            at.weekday().to_sunday_zero_offset().into(),
+        );
+        let day = if cron.day_of_month_wild || cron.day_of_week_wild {
+            day_of_month && day_of_week
+        } else {
+            day_of_month || day_of_week
+        };
         if matches(cron.minute, at.minute().into())
             && matches(cron.hour, at.hour().into())
-            && matches(cron.day_of_month, at.day().into())
+            && day
             && matches(cron.month, at.month().into())
-            && matches(
-                cron.day_of_week,
-                at.weekday().to_sunday_zero_offset().into(),
-            )
         {
             return Ok(cursor);
         }
@@ -607,7 +644,7 @@ fn finish(schedule: &mut Schedule, run_id: &str, outcome: &Outcome, manual: bool
 fn recover(schedule: &mut Schedule, now: i64) -> Vec<String> {
     let mut archive = Vec::new();
     let keep_workspace = match &schedule.target {
-        Target::NewAgent { config } => config["archiveOnFinish"] == false,
+        Target::NewAgent { config } => config.get("archiveOnFinish") == Some(&false.into()),
         Target::Agent { .. } => true,
     };
     let stamp = clock::iso_from_ms(now);
@@ -810,11 +847,13 @@ async fn to_agent(
         Ok(sent) => sent,
         Err(error) => return failed(error, false),
     };
-    // A turn that began since the look above: the run waits behind it.
+    // A turn that began since the look above: the run waits for its end. A
+    // Stop meanwhile holds what waits; the run gives up then, and takes its
+    // prompt back, so it does not start with some later prompt.
     let mut turn = sent.turn_id.clone();
-    if matches!(sent.delivery, agents::Delivery::Queued { .. }) {
-        match agents::wait_started(daemon, agent_id, &sent.message_id, None).await {
-            agents::Waited::Started { turn: started } => turn = started,
+    if sent.delivery == agents::Delivery::Queued {
+        match agents::wait_bound_unless_held(daemon, agent_id, &sent.message_id).await {
+            agents::Waited::Bound { turn: started } => turn = started,
             _ => return failed(format!("Agent {agent_id} was stopped first"), false),
         }
     }
@@ -1403,6 +1442,45 @@ mod tests {
             validate(&cron("0 9 * * *", Some("Mars/Olympus"))).unwrap_err(),
             "Invalid cron time zone: Mars/Olympus"
         );
+        // A step needs * or a range before it, for a new schedule; one saved
+        // before still parses, as minute 0.
+        assert_eq!(
+            validate(&cron("0/15 * * * *", None)).unwrap_err(),
+            "Invalid cron minute step: use * or a range before /"
+        );
+        assert_eq!(
+            validate(&cron("0 9 * * 1,2/2", None)).unwrap_err(),
+            "Invalid cron day-of-week step: use * or a range before /"
+        );
+        assert!(parse_cron("0/15 * * * *").is_ok());
+        assert!(validate(&cron("*/15 * * * *", None)).is_ok());
+        assert!(validate(&cron("0-30/15 * * * *", None)).is_ok());
+    }
+
+    #[test]
+    fn either_restricted_day_runs() {
+        // 18 October 2026 is a Sunday; 1 November 2026 is a Sunday too, so
+        // the 1st matches and Monday does not. Both days restricted: either.
+        let after = ms("2026-10-18T00:00:00.000Z");
+        assert_eq!(
+            next_run(&cron("0 0 1 * 1", None), after),
+            Ok(ms("2026-10-19T00:00:00.000Z")),
+            "Monday 19 October, by the day of the week"
+        );
+        assert_eq!(
+            next_run(&cron("0 0 1 * 1", None), ms("2026-10-26T00:00:00.000Z")),
+            Ok(ms("2026-11-01T00:00:00.000Z")),
+            "Sunday 1 November, by the day of the month"
+        );
+        // A day field starting with * leaves the other to decide.
+        assert_eq!(
+            next_run(&cron("0 0 */2 * 1", None), after),
+            Ok(ms("2026-10-19T00:00:00.000Z"))
+        );
+        assert_eq!(
+            next_run(&cron("0 0 1 * *", None), after),
+            Ok(ms("2026-11-01T00:00:00.000Z"))
+        );
     }
 
     #[test]
@@ -1542,6 +1620,23 @@ mod tests {
             Some("Daemon restarted before the scheduled run completed")
         );
         assert_eq!(s.next_run_at.as_deref(), Some("2026-10-18T14:00:00.000Z"));
+    }
+
+    #[test]
+    fn a_new_agent_schedule_without_archive_on_finish_recovers() {
+        let mut s = schedule(cron("0 * * * *", None), "2026-10-18T10:00:00.000Z");
+        let config = json!({"provider": "claude", "cwd": "/tmp"});
+        s.target = Target::NewAgent {
+            config: config.as_object().unwrap().clone(),
+        };
+        let run = claim(&mut s, ms("2026-10-18T10:00:02.000Z"))
+            .unwrap()
+            .unwrap();
+        let cut = s.runs.iter_mut().find(|r| r.id == run).unwrap();
+        cut.workspace_id = Some("ws-1".into());
+        cut.agent_id = Some("agent-1".into());
+        let archive = recover(&mut s, ms("2026-10-18T13:20:00.000Z"));
+        assert_eq!(archive, vec!["ws-1".to_string()]);
     }
 
     #[test]

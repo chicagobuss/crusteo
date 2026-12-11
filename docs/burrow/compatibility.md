@@ -17,12 +17,20 @@ Claude and Codex sessions and advertises `importSessionWorkspaceTarget` and `imp
 ([below](#importing-a-session)). It advertises only the feature flags it implements (`server_info.features`), and
 clients hide or refuse the rest.
 
+**Shims, and when they go.** Code that exists only so an older client, daemon or file keeps
+working carries a `COMPAT(<name>)` comment saying what it is for and the release it is removed
+in, as Paseo marks its own (`COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove after
+…`). A newer peer is told apart by a feature flag or a capability it announces (`host.has(…)`,
+`server_info.features`), never by the words of an error. Removing a shim is a line under
+"Removed" in the CHANGELOG.
+
 ## At a glance
 
 | Direction | Versions | State | How it was checked |
 |---|---|---|---|
 | Paseo's CLI → Burrow | 0.11.4, 0.12.0, 0.13.2, 0.14.0-beta.2 | Every agent command works, with or without `--host`, from a shell or from inside an agent. `paseo host …` (connected hosts), schedules and terminals do not ([below](#what-agents-and-tools-on-the-host-rely-on)) | [`scripts/paseo-cli-compat.sh`](../../scripts/paseo-cli-compat.sh) against a Burrow with the echo provider: 19 of 19 as expected on each version (0.12.0 and 0.13.2 on 2026-10-27, 0.14.0-beta.2 on 2026-10-28). Real Claude and Codex agents running the CLI inside their own sessions, on two hosts (2026-10-28) |
-| Paseo's app → Burrow | 0.13.2 (its web build), 0.15.4 (the Windows desktop app) | The core flows work ([below](#paseos-app-against-burrow)), workspace terminals too. Diffs, file editing, voice, connected hosts and relay pairing do not | 0.13.2 walked through by hand against a throwaway Burrow (2026-10-27). 0.15.4 in daily use against the fleet's Burrows from 2026-11-11. 0.14's app was not walked through; what it adds that Burrow serves (whole-turn pages) is covered by `burrow-daemon` tests |
+| Paseo's app and CLI → Burrow 0.3.0 | 0.19.1 | The host queue and its receipts, agents' sends, finish notices, provider switching, message markers and the daemon password, as 0.19.1 has them ([below](#paseo-0191-the-target-for-030)) | Ported from Paseo's source at `v0.19.1`, cited by file and line, and covered by `burrow-daemon` and `reef` tests |
+| Paseo's app → Burrow | 0.13.2 (its web build), 0.15.4 (the Windows desktop app) | The core flows work ([below](#paseos-app-against-burrow)), workspace terminals too, and the working-tree diff (Changes and review). File editing, voice, connected hosts and relay pairing do not. Commit, branch and pull-request diffs are not served | 0.13.2 walked through by hand against a throwaway Burrow (2026-10-27). 0.15.4 in daily use against the fleet's Burrows from 2026-11-11. 0.14's app was not walked through; what it adds that Burrow serves (whole-turn pages) is covered by `burrow-daemon` tests. Working-tree diffs are covered by `burrow-daemon/tests/checkout_diff.rs` |
 | crusteo and Reef → Paseo's daemon | 0.11.0, 0.12.0, 0.13.2 in daily use | Everything crusteo and Reef use | Daily use on a mixed fleet; `fleet` and `reef` tests against fake daemons in Paseo's shapes |
 | crusteo and Reef → Burrow | Burrow | Everything, and what Burrow adds (prompt images kept for every client, the label catalog in reef mode) | `burrow-daemon` tests drive Burrow with crusteo's own `paseo-client` and `fleet`; `reef` tests run a real Burrow; daily use |
 | Paseo's state (`~/.paseo`) → Burrow | 0.11.4, 0.13.0, and a desktop-app install | `burrow import-paseo` brings Claude, Codex, Cursor, pi and Antigravity agents (sessions resume), projects, workspaces and labels | Hosts moved over, one with 83 agents from 0.13.0; `burrow-daemon/tests/import_paseo.rs` |
@@ -49,9 +57,23 @@ own and start a Burrow that runs no model.
 | `status`, `daemon status`, `provider models`, `provider diagnostic`, `agent update --thinking` | n/c | n/c | works |
 | `host ls` | no such command | refused: "Update the managing daemon to use connected hosts" | refused, the same |
 
+The 0.16 and 0.17 CLIs have not been run through the script yet; what changed for Burrow is
+tracked in the crusteo roadmap. From inside an agent, `paseo send --behavior steer` was refused by
+the 0.17 client itself ("Update the Paseo host to steer a running turn from an agent") until Burrow
+advertised `agentActiveTurnBehaviors`, which it does from 0.3.0.
+
 n/c: not checked. The script passes `--host` to every command and sets `PASEO_AGENT_ID` itself for
 the two "inside an agent" rows, so it says nothing about what an agent's own environment gives it.
 That is checked separately ([below](#what-agents-and-tools-on-the-host-rely-on)).
+
+The script runs neither `run --workspace <id>` nor a bare `run` in one of Burrow's terminals,
+where `PASEO_WORKSPACE_ID` is set. Both failed with "Workspace not found" until 0.3.0: the CLI
+asks for the workspaces matching the id (`fetch_workspaces_request`, `filter.query`) and takes
+the one with that id, and Burrow matched a query against workspace names only. It now matches
+the id, folder, title, project and labels too, and a background workspace asked for by its id is
+found, as in Paseo (`workspace-directory.ts`). Covered by `burrow-daemon/tests/workspaces.rs`, not
+run with Paseo's CLI. A branch other than the workspace's name, and Paseo's ranking of matches,
+are not part of it.
 
 Burrow's own CLI covers what agents use most, with Paseo's flag names, so an agent can use
 `burrow` alone: `ls` (`--label <name>` for a workspace label, `--label k=v` for an agent's own),
@@ -76,9 +98,9 @@ to Burrow lost messages to each other.
 
 | What | Paseo | Burrow |
 |---|---|---|
-| An agent's environment | `PASEO_AGENT_ID`, `PASEO_AGENT_CWD`, and the daemon's `PASEO_HOME` | The two ids, and `PASEO_HOST` at Burrow's own loopback address in place of `PASEO_HOME` (both set makes the CLI refuse to choose). `PASEO_HOME` and what a Paseo agent, terminal or the desktop app sets are taken out, as Paseo takes them out. On macOS, the Paseo app's CLI folder is put on `PATH` when no `paseo` is on it. Burrow's own folder is put on `PATH` when no `burrow` is on it, so an agent's `burrow` command is the Burrow it runs under |
-| What that changes for a `paseo` command an agent runs | It reaches its daemon with no `--host`; `send` is from that agent and steers a busy target; `run` makes a child of it in its workspace; `heartbeat` works | The same. Without the ids a send arrived from nobody and *interrupted* a busy target's turn, and `run` made an unparented agent in a new workspace |
-| `paseo run --env K=V` | Set in the agent's environment | The same, kept with the agent for its next start |
+| An agent's environment | `PASEO_AGENT_ID`, `PASEO_AGENT_CWD`, `PASEO_WORKSPACE_ID` for an agent in a workspace, and the daemon's `PASEO_HOME` | The ids, `PASEO_WORKSPACE_ID` too, and `PASEO_HOST` at Burrow's own loopback address in place of `PASEO_HOME` (both set makes the CLI refuse to choose). `PASEO_HOME` and what a Paseo agent, terminal or the desktop app sets are taken out, as Paseo takes them out. On macOS, the Paseo app's CLI folder is put on `PATH` when no `paseo` is on it. Burrow's own folder is put on `PATH` when no `burrow` is on it, so an agent's `burrow` command is the Burrow it runs under |
+| What that changes for a `paseo` command an agent runs | It reaches its daemon with no `--host`; `send` is from that agent (since 0.17 it waits for a busy target's turn to end, unless told to steer or interrupt); `run` makes a child of it in its workspace; `heartbeat` works | The same. An agent's send with no behavior steers a busy target on Claude, Codex and Pi, and waits on providers that cannot steer, as Paseo 0.19.1's does (0.17 and 0.18 waited); a steer the turn will not take waits for its end instead of replacing it. Without the ids a send arrived from nobody and *interrupted* a busy target's turn, and `run` made an unparented agent in a new workspace |
+| `paseo run --env K=V` | Set in the agent's environment | The same from 0.3.0, kept with the agent for its next start. Before, Burrow read only `config.env`, where `burrow run` put it and Paseo's CLI does not: Paseo's `--env` was dropped, and so was `burrow run --env` against Paseo's daemon. Burrow now reads the request's own `env`, and `burrow run` sends it there (`COMPAT(configEnv)`: also in `config`, for a Burrow before 0.3.0) |
 | The desktop's session bus (`DBUS_SESSION_BUS_ADDRESS`), which a CLI keeping its login in the desktop keyring needs (Antigravity's `agy`) | Inherited from wherever the daemon started: the desktop app or a login shell has it | Looked up for each CLI as it starts (Linux): Burrow's own while its socket exists, else `$XDG_RUNTIME_DIR/bus`, else the user's running keyring's or desktop session's. So a Burrow started at boot, or before the latest desktop login, still gives `agy` the live bus. `burrow status` shows it. With nobody logged in to the desktop there is none |
 | `$PASEO_HOME/paseo.pid` | Written by the supervisor; every CLI command without `--host` finds the daemon through it (0.13 on) | Written while Burrow runs, in Paseo's format, and removed when it stops ([install.md](install.md#paseos-daemon-lock)). Never over a live Paseo daemon's lock. Without it every bare command said "Daemon is not running … Start with: `paseo daemon start`" |
 | `paseo daemon start` | Starts the daemon | Finds Burrow running and starts nothing |
@@ -104,8 +126,10 @@ Still missing, by how often they come up:
   `--host`.
 - **`run --output-schema`** is not enforced by the provider; only the CLI's own retry applies.
 - **Paseo's daemon settings** in `~/.paseo/config.json` are not read: a daemon-wide system
-  prompt, per-provider `env` and `command` overrides, and `daemon.auth.password`. A password
-  set for Paseo does not protect Burrow, which accepts every client.
+  prompt, per-provider `env` and `command` overrides, `daemon.cors.allowedOrigins`, and
+  `daemon.auth.password`, a bcrypt hash Burrow cannot check. Burrow takes its password from
+  `PASEO_PASSWORD` or `--password-file` instead, and says at start when Paseo's config has one
+  and Burrow has none ([the daemon password](#the-daemon-password-and-origins)).
 - **MCP servers** a client asks for are not passed to the agent (Burrow's own `paseo` server is;
   [below](#agent-tools-mcp)); Burrow does not say it supports them.
 - **Paseo's orchestration skills** in `~/.claude`, `~/.codex` and `~/.agents` are not kept up to
@@ -164,8 +188,7 @@ made a child with `create_agent` and was told mid-session when it finished.
   catalogue, sends the token Burrow writes to `<home>/mcp-token` (readable by its user alone, kept
   across restarts). A request with no token, or one Burrow did not issue, is refused. Before 0.2.0
   a request with no token was a top-level client, so any program on the host could create and prompt
-  agents. `--mcp-tokenless` (`BURROW_MCP_TOKENLESS=1`) brings that back for a script not yet
-  changed. No client Burrow supports called it with no token, which was checked before it was
+  agents; 0.3.0 removed the `--mcp-tokenless` switch that brought that back. No client Burrow supports called it with no token, which was checked before it was
   required: every provider's entry carries the agent's own token (the pi extension's servers and
   Antigravity's plugin too, through `burrow mcp-bridge`, which is only given one); Paseo's apps and
   CLI use the WebSocket, and these protocol notes list no use of this server by them; and its
@@ -184,8 +207,10 @@ made a child with `create_agent` and was told mid-session when it finished.
   list's `_count` and `_ids`, then the JSON); errors are their message, as a thrown error is.
 - **Scoped to the calling agent,** as Paseo's are: what it makes is its child in its workspace,
   paths resolve against its directory, `list_agents` defaults to its directory, heartbeats are its
-  own, and `send_agent_prompt` is a message from it (steering a running turn), answered with a
-  receipt.
+  own, and `send_agent_prompt` is a message from it (steering a running turn), answered at
+  admission with Paseo 0.19.1's receipt. Its description and behaviours are 0.19.1's
+  (`tools/paseo-tools.ts`); the other tools' are 0.14's, as 0.19's changes are to inputs Burrow
+  does not take yet.
 - **Burrow's own `list_agents` filter:** `workspaceLabels` keeps the agents whose workspace has
   every label named (any case), across all directories unless `cwd` is given, and each agent
   listed carries its `workspaceLabels`. Paseo's agents have only their own `key=value` labels, and
@@ -193,9 +218,51 @@ made a child with `create_agent` and was told mid-session when it finished.
   (`--label key=value` still matches an agent's own). `fleet: true` lists every connected host's
   agents through the Reef, each with its `host` and `serverId` (`burrow ls --fleet`).
 - **Finish notices:** `create_agent` and `send_agent_prompt` with `notifyOnFinish` (the agent
-  default) tell the caller when the other agent finishes, errors, needs permission (once per
-  request) or closes, in Paseo's `agent-notification` envelope and wording; kept in
-  `finish-subscriptions.json` across restarts.
+  default) tell the caller how the other agent gets on, by Paseo 0.19.1's rule
+  (`finish-subscriptions/`, `following.ts` `decide`): an error, a close, a cancel or a
+  permission request (once per request) as it happens; each turn's end as `finished` with its
+  reply, at once; while work that will start the child's next turn is pending (a turn, background
+  work, queued messages, agents it waits on), the notice names it and the watch follows the child
+  until it settles (a last `finished`) or 24 hours pass, the limit running during a followed turn
+  too. A turn the child reported itself (it messaged its caller, the message saved, and started no
+  tool since; another agent's message steered into its turn is not its work, #11583) is not
+  told. Subscriptions are Paseo's records, kept in `finish-subscriptions.json` (written whole,
+  through a file beside it; one that cannot be read is kept aside and logged, not taken for an
+  empty list; 0.2's records are read as subscriptions to the child as a whole). A prompt's
+  subscription is pending until the child's CLI takes the prompt up, then replaces the earlier
+  ones of the same caller and child; a prompt that never gets a turn (refused, withdrawn, not
+  delivered) removes its own and leaves them, and a withdrawal is answered once its
+  subscription is gone from the file; who watches the caller then looks again. A turn that ends
+  while a newer prompt of the pair waits for its dispatch is decided once that prompt is; a turn
+  cut off for a prompt that takes its place is not an end. `create_agent` registers its
+  subscription once the child exists, before its first prompt goes, and it stops once the child
+  is detached from its caller. The watch reads what the child did in order (its report among it),
+  from where the CLI took the prompt up. The reply a notice carries is the child's latest
+  assistant message as the turn left it, read as Paseo reads one. A notice is a message to the
+  caller under `<subscription>:final` or `<subscription>:permission:<request>` (one that leaves
+  the watch following has its own id, as in Paseo), naming the child's title and host, so a
+  repeat is a duplicate the caller's queue refuses; it steers (queued behind a turn that cannot be
+  steered), after the quiet window, and never unarchives the caller; it counts as told once the
+  caller's CLI took it up, or its user withdrew it. A caller with a subscription keeps its CLI
+  through an idle release. A child on another host is followed by the Reef, which sends its
+  notices here; the caller's subscription to it is saved before the prompt goes, kept as work its
+  caller waits on, and ended by that route's notice (also by the notice of a route this host does
+  not keep, which the Reef kept and so retired the pair's earlier ones), or once its caller is
+  gone. The Reef's answer says whether it follows the route (`followed`): the route it took last
+  retired the pair's others, so the answers' order decides, not the prompts'; one not followed
+  ends at once, and one followed ends the pair's other subscriptions. A route replaced while its
+  notice waited to be queued, or waited in the caller's queue unsent, says nothing more: the
+  notice is taken back. The Reef keeps the turn that asked for a permission with the route before
+  it tells of the question, and asks of that turn after a restart too; that turn cut off for a
+  prompt that took its place leaves the target followed as a whole. A wait for a turn reads its
+  error from Burrow's own error row, never from a prompt a sender gave a like id. After a
+  restart every agent is closed until
+  its CLI starts again, so a subscription resumed then may tell `was closed` where Paseo's stored
+  status would say how the child's last turn ended. `wait_for_finish` waits for what was queued
+  for the agent when it was asked to go first, a person's prompt still being sent included, and
+  reads the agent after that, as Paseo's does; a timeout carries no reply, and Burrow's `outcome`
+  is only ever that of the turn the answer is of. A Stop is answered once the queue it holds is
+  on disk.
 - **Not served:** the terminal tools (Burrow's terminals are for clients, not yet for agents),
   the workspace script tools and `speak` (Burrow has no scripts or voice), checking out a pull request in `create_workspace`, provider
   features in `create_agent` and `update_agent` (refused with a message), and `serverId` for
@@ -222,9 +289,10 @@ throwaway Burrow: create with `--every` and `--run-now`, `ls`, `inspect`, `logs`
   at a time per schedule. A slot missed while Burrow was down is skipped. A run under way when
   Burrow stops is failed at the next start ("Daemon restarted before the scheduled run
   completed").
-- **An agent target** gets the prompt in a bare `<paseo-system>` envelope headed `Schedule "name"
-  fired (id=…, run=…).`; its timeline shows a `heartbeat` call (`callId` `paseo-system:<sha256>`,
-  sparkles icon), not a user prompt, and it does not title the agent. A busy agent fails the run;
+- **An agent target** gets the prompt headed `Schedule "name" fired (id=…, run=…).`, followed by a
+  `<paseo-message kind="schedule" …/>` marker ([below](#agent-message-markers)); its timeline shows
+  a `heartbeat` call (`callId` `paseo-system:<message id>`, sparkles icon; before 0.3.0 the id was
+  the sha256 of the old envelope), not a user prompt, and it does not title the agent. A busy agent fails the run;
   a deleted or archived one completes the schedule, as archiving it later does. The run waits for
   the turn: a permission request or an error fails it; its output is the last reply.
 - **A new-agent target** gets a new workspace for its `cwd` (a new worktree with `isolation:
@@ -247,7 +315,7 @@ folder and connected to a throwaway Burrow by **Direct connection**. Burrow was 
 
 | What | Works | Note |
 |---|---|---|
-| Direct connection: host and port, no password | yes | |
+| Direct connection: host and port | yes | With a password too, from 0.3.0: the app's password field, as for Paseo's daemon ([below](#the-daemon-password-and-origins)) |
 | Sidebar: projects and workspaces | yes | |
 | Sort by **Created** and **Last prompt** | yes | Needs `workspaceSortTimes`, which every host must have, or the app turns these sorts off everywhere |
 | History, Search | yes | |
@@ -257,11 +325,12 @@ folder and connected to a throwaway Burrow by **Direct connection**. Burrow was 
 | A permission prompt, **Accept** | yes | |
 | A workspace's **Setup** panel | yes | Needs `workspaceSetupObservation` |
 | Terminals | yes | Workspace terminals: list, watch, create, attach with the screen restored (one Restore frame, or replay chunks for a client advertising `terminal_chunked_replay`), input, resize with size ownership, rename, capture, kill. Not kept across a restart of Burrow; terminal activity (`activity`, attention notices) is not tracked |
-| Changes (diffs) and review, file editing | no | Not served |
+| Changes (diffs) and review | yes | Working-tree diffs: `subscribe_checkout_diff_request` answers with the snapshot and `checkout_diff_update` follows while the tree changes, for uncommitted, base, and all (`checkoutDiffAll`). `unsubscribe_checkout_diff_request` and `subscription.release.request` both end it, and so does the socket closing. A checkout's status (`checkout_status_request`: dirty, branch, upstream, base) names the default branch as `baseRef` on an ordinary repo, so All changes has a ref to send; `baseRefExact` stays the stored worktree base. Not served: commit, branch and pull-request diffs, discard, commit, and `checkout_status_update` |
+| File editing | no | Not served |
 | Schedules | served, not walked through | Burrow answers every `schedule/*` request ([below](#schedules)); the app's page was not tried against it |
 | Voice | no | |
 | Hosts management, connected hosts | no | |
-| Pairing link, relay | no | Direct connection only: Burrow has neither a relay nor passwords |
+| Pairing link, relay | no | Direct connection only: Burrow has no relay |
 | Import a session | served, not walked through | Claude and Codex sessions only ([below](#importing-a-session)); the app's sheet was not tried against it |
 
 This walkthrough found and fixed `providersSnapshot`. Burrow answered the request, but did not
@@ -313,9 +382,9 @@ Read from `git diff v0.12.0 v0.13.2` and `git diff v0.13.2 v0.14.0-beta.2` of Pa
 | `workspaceSortTimes`: `createdAt`, `lastUserMessageAt` on workspaces | App sidebar | Done |
 | `workspaceSetupObservation`: `workspace.setup.subscribe.request`, `setupStatus` on workspaces | App setup panel | Done |
 | `connectedHosts`, `hostMultiplexing`: `hosts.*` requests, host routing | CLI `host`, app, daemon-to-daemon | Not done |
-| `agentMessageBatching`, `sourceAgentServerId` | Daemon-to-daemon only | Not done; the CLI never sets them |
-| `deliveryStatus: "queued"` on a send's reply | CLI prints "queued" | Not sent; the CLI prints "sent" |
-| `checkoutDiffAll` ("All changes" in review) | App | Not done; Burrow serves no diffs |
+| `agentMessageBatching`, `sourceAgentServerId` | Daemon-to-daemon only | `sourceAgentServerId` done in 0.3.0: the sender is named with its host (marker `source-server-id`, `sender.serverId`) and not looked up here. `agentMessageBatching` not done |
+| `deliveryStatus: "queued"` on a send's reply | CLI prints "queued" | Done: from 0.3.0 every send admitted to the queue is answered at admission and says "queued"; a person's steer or interrupt leaves it out ([the host queue](#the-host-queue-on-the-wire)) |
+| `checkoutDiffAll` ("All changes" in review) | App | Done. `compare.mode` `all` is the worktree, untracked files included, against the merge base; `uncommitted` is the worktree against `HEAD`; `base` is `HEAD` against that merge base and leaves the worktree out. Burrow reads again every second (Paseo watches the filesystem and waits 1s). Line `tokens` are omitted. A file removed from the index but still on disk can show as a deletion and an untracked add; Paseo hides that pair with a private index |
 | `fileByteWrites` | App file editor | Not done; Burrow edits no files |
 | Hello `sessionPermissions`, `routed`, `producer` | Connected hosts | Ignored |
 | 0.14: `wholeTurnTimeline`, `wholeTurns` on `fetch_agent_timeline_request` | App: folding finished turns (its client asks only a host that advertises it) | Done: a tail or older page starts at a turn's first row, and an older page runs to the end of its last turn. A turn is rows with one turn id, or without ids, a prompt, an agent message or a heartbeat and what follows |
@@ -334,11 +403,332 @@ No timeline item types or agent snapshot fields changed in that range.
 crusteo's desktop and Reef read Paseo daemons of 0.11.0, 0.12.0 and 0.13.2 every day, alongside
 Burrows. They use the feature flags each host advertises (`directorySync`,
 `backgroundWorkspaces`, `providersSnapshot`, `workspaceLabels`, ...) and send nothing a host
-does not advertise. Nothing in 0.13 breaks them. Two small gaps:
-- a prompt carrying several agent messages batched in one envelope shows as raw text, where it
-  reaches crusteo unprojected;
-- an agent message's `sender.serverId` (a sender on another host) is ignored, so the sender's
-  title is looked up on the wrong host.
+does not advertise. Nothing in 0.13 breaks them. One small gap: an agent message's
+`sender.serverId` (a sender on another host) is ignored, so the sender's title is looked up on the
+wrong host. (A prompt carrying several agent messages, which used to show as raw text, is shown
+as one item per message since 0.3.0, in both marker forms.)
+
+## Paseo 0.19.1, the target for 0.3.0
+
+0.3.0 follows Paseo **0.19.1** (2026-12-03), held there until the cut. The plan is the 0.3.0
+north-star (`crusteo/design-030-northstar.md` in the crusteo folio); its milestones are M1 to M9.
+Read against `v0.18.1` (`packages/protocol/src/messages.ts`, and the server where noted).
+
+| 0.19 addition | What it is | Burrow |
+|---|---|---|
+| `features.agentMessageQueue`, `nonAgentMessageQueue`, `agentActiveTurnBehaviors`; `activeTurnBehavior: "queue"` for every sender | The queue lives on the host, saved, for agents' messages and people's prompts alike | Done (M2 to M4): Burrow's inbox, re-ported to 0.19.1, saved to disk, on the wire, all three flags advertised. [Below](#the-host-queue-on-the-wire) |
+| `agent.queue.sync`, `agent.queue.update` | The queue as a synced collection | Done (M4), incremental |
+| `agent.queue.withdraw`, `agent.queue.promote` | Drop a queued message; send one, and everything before it, now | Done (M4); the desktop and Skiff use them from M5, and their own queues go |
+| Receipts at admission on `send_agent_message_response` and `send_agent_prompt` | `deliveryStatus: "queued"`, `messageId`, `activeTurnBehavior`, `guidance` | Done (M4), [below](#the-host-queue-on-the-wire) |
+| Agent senders default to `steer`, queued on a provider that cannot steer (0.19.1, #11915) | What Burrow's `auto` already does (`agents/receipt.rs`) | Kept; the planned change to `queue` is dropped |
+| Notices: `finished` at every turn end, none when the child already messaged its caller (#11583); the `message` event is gone | | Done (M6), `finish-subscriptions/` ported as written (M6b): replacement on dispatch, parent ownership, the ordered observation. [Above](#agent-tools-mcp) |
+| `features.providerSwitching`; `agent.provider.switch.request/response`; the `provider_switch` timeline item; `expectedProvider`; `activeSegmentStartSeq`; client capability `timeline_provider_switches` | Switch a chat to another provider and keep the conversation | Done (M7), [below](#provider-switching) |
+| `<paseo-message …/>` markers after an agent's message, instead of the `<paseo-system>` envelope | What agents read | Done (M4): [below](#agent-message-markers) |
+| `agent.timeline.rewind`, `retirements`; capability `timeline_rewind_operations` | Conversation rewind | After 0.3.0; Burrow serves no rewind |
+| `archive_workspace_request.force`, `directoryLeftBehind`; `import_agent_request.newWorkspace` | Archive keeps a dirty worktree unless forced; import makes a new workspace | Not in 0.3.0. Burrow archives a worktree as 0.18 did, removing it whatever its state (Paseo's app reads `checkout_status_request` first and warns), and imports into the workspace asked for or the folder's |
+| `daemonToolsConfig`, `connectedClients`, workspace script tunnels, tunnel providers, plugin scorecards, `usageReportUpdates`, `routedNetworkTunnel` | | Not asked for: Burrow does not advertise them, so Paseo's app hides them |
+| Relay end-to-end encryption; Node.js 22.16 | | Paseo's own relay and daemon only |
+
+A host still on an older Paseo is upgraded, not worked around (owner, 2026-12-04).
+
+### Provider switching
+
+Paseo 0.19.1's switch (`agent-manager.ts` `switchAgentProvider`, `provider-switch-turn.ts`,
+`session.ts:9924-10143`), ported as written (`agents/switch.rs`):
+
+- **Request.** `agent.provider.switch.request {agentId, provider, model?, modeId?,
+  thinkingOptionId?, providerOptions?, text, messageId, images?, activeTurnBehavior?: "queue"}`
+  answers `agent.provider.switch.response {requestId, agentId, accepted, agent?, error,
+  deliveryStatus?, messageId?}`: accepted with the agent once the first turn on the new provider
+  started; `deliveryStatus: "queued"` and the `messageId` when it waits in the queue (asked to, or
+  behind messages queued for the provider it leaves, which go first, as a queued message: the
+  queue's cap holds, and it takes its place's `seq`); refused with Paseo's words otherwise (a
+  running agent, pending permissions, an unknown or unavailable provider, the provider it is on),
+  with the agent (left out if it is gone) when the chat moved, or this request's first turn went
+  to the provider, and only that turn failed to start. `features.providerSwitching` is
+  advertised. Reef gives a phone's switch three and a half minutes, so a slow but valid switch is
+  not shown as failed.
+- **Retries.** One request of a `messageId` runs at a time; a retry waits for it. Its receipt is
+  kept with the agent (in its saved config, the last 256), as Paseo's message receipts: a
+  person's is pending once its prompt went to the provider, and completed once its turn began; a
+  queued one's has none until its turn began, then completed. A retry of a completed one is
+  accepted again and starts nothing (with `deliveryStatus: "queued"` and `messageId` when it asks
+  to queue), after a restart too; of a pending one is refused `agent_request_outcome_unknown`;
+  with other content (text, images, provider or settings, a setting absent counting as `null`;
+  not `activeTurnBehavior`) is refused `agent_request_key_conflict`. A model, mode or thinking
+  sent as `null` stays `null` in the queue entry; `providerOptions: null` is left out.
+- **Images.** Inline `images`, then each `attachments` entry of type `uploaded_file` with role
+  `image`, read as Paseo reads one: a regular file of at most 50 MB inside `<home>/uploads`, in
+  Paseo's words otherwise (Burrow takes no uploads itself, so such a file is put there by another
+  means). Sends to an agent are admitted in the order they came, each with its images kept first,
+  so none is sent or saved without them; a switch's image that cannot be written refuses it.
+- **Started means taken.** Each adapter says a prompt's turn started only once its CLI has the
+  prompt: Codex once `turn/start` is answered (or `turn/started` names it), Claude once the
+  prompt is in its input, pi once it answers `prompt` (or starts a run), Antigravity once the
+  prompt is written, and an ACP agent once it works on it (output, a tool call, a plan, a
+  permission, or its answer); a prompt refused or lost before then fails without starting. A
+  queued batch whose turn fails or closes before it started stays queued, held, as Paseo keeps a
+  message whose turn start was rejected.
+- **The move.** The new provider's session opens first, and one whose CLI opens a session by
+  itself (Codex, ACP) is waited for until it names it, or until it fails, with its CLI's own
+  error; one that fails, or ends before the commit, leaves the chat as it was, its session
+  untouched. A session let go of earlier is waited for to exit, as any opening waits. Then, under
+  the old session's event lock, the agent is looked at a last time (idle, asking nothing, not
+  deleted); the rows the old session held to run together are written, the old session goes
+  without closing the agent (a finish notice never says it closed, even when its CLI exits on the
+  switch's interrupt), and nothing it, or a session let go of earlier, says after that is the
+  chat's; a `provider_switch` row, the new provider's, is written with the agent's record moved
+  to the new provider and the switch's model, mode and thinking (nothing inherited; the session
+  it left is kept in its saved config as `previousSessions`), naming the new session and its model
+  when it named them as it opened. The prompt that starts the new provider's first turn, of any
+  kind, carries the chat's last 80 projected entries before the row, in whole turns, as text
+  ahead of the prompt (`handoff.rs`), the timeline's row only the prompt; until the provider takes
+  a turn up (a prompt it refused does not count), the next one carries them again, and none after;
+  a switch to that provider is retried as the first turn until then. A direct switch is answered
+  once that turn began (accepted), or with the error and the agent when it failed, closed or was
+  stopped before (its start allowance runs from when its prompt went); a queued one the provider
+  refused stays queued, held. A queued switch
+  released while a turn runs cuts it off (`canceled`, cause `switch`); a queued switch to the
+  provider the chat is on with a mode it lacks is not sent. A switch to a provider not found yet
+  at a start waits for discovery. Queue entries carry `providerSwitch`; a waiting switch counts as
+  queued work for waits and finish notices.
+- **Timeline.** `fetch_agent_timeline_response.activeSegmentStartSeq` is the latest
+  `provider_switch` row's seq, 0 for none. The row opens a turn for whole-turn pages, and tool
+  calls after it are not folded into ones before it with the same id. A client without
+  `timeline_provider_switches` is sent no such row, fetched or live.
+- **`expectedProvider`** on `set_agent_mode/model/thinking_request`: without it, a change is
+  refused while a switch is under way (the agents' `update_agent` and `set_agent_mode` tools too).
+  Every change is made under the agent's lock, so none lands across a switch: one with it waits
+  for the switch, and is refused when the chat is on another provider then. (Burrow serves no
+  `agent.config.apply` or features.) A permission answer goes to the CLI under the session's
+  event lock: a switch cuts the session off before it, and it finds nothing to answer, or after
+  it reached the CLI.
+- **A crash mid-switch.** The switch is kept as under way in the agent's saved config before the
+  old session goes, with where its timeline ended (read from disk if it is not loaded); at the
+  next start, one with a `provider_switch` row after that moves the record to the new provider
+  (closed), and one without is dropped, the chat where it was.
+- **Differences.** A provider whose CLI opens no session by itself (Claude, pi, Antigravity) names
+  its session once its first turn runs, so the row's `toSessionId` is null for it; Burrow has no
+  rewinds, so nothing is said of them; provider options are passed on to nothing. A new session
+  that does not name itself within 60 seconds fails the switch. An ACP agent's error answered
+  before it did anything for the prompt is a refusal, where Paseo counts the prompt sent as taken.
+  A switch is under way (for `expectedProvider`) from when its prompt's turn
+  is sent, not from when it was asked. Paseo's own end-to-end test that a Stop-held message goes
+  along with a switch to the new provider (`provider-switching.e2e.test.ts:943`) disagrees with
+  its delivery code and unit test (`delivery.ts:1375-1388`, `delivery.test.ts:3108`); Burrow
+  follows the code: the held message goes first, to the provider it was sent for.
+
+### The host queue on the wire
+
+- **Sync.** `agent.queue.sync.request {args: {agentId}, subscribe?: {}, sync?: {epoch, afterSeq}}`
+  answers `{sync: {mode, epoch, headSeq, reason?}, snapshot | delta, subscriptionId?, error}` as
+  Paseo's synced collections do (`packages/protocol/src/sync/`): items are
+  `QueuedAgentMessagePayloadSchema` entries, `meta` is `{held}`, one sequence covers both. A
+  cursor of this epoch gets the changes since (removals included, up to 5,000 remembered); none,
+  another epoch's or an expired one gets a snapshot with its `reason`. Each change after that is
+  one `agent.queue.update {subscriptionId, epoch, prevSeq, seq, event: {upserts, removals,
+  meta?}}`. The epoch is new with each daemon start. `subscription.release.request` ends it. An
+  unknown agent is the response's `error`. Entries carry no `attachments`: Paseo names images as
+  uploaded files with a size, which Burrow does not keep; a queued person's images still reach
+  the agent.
+- **Withdraw and promote** answer `withdrawn`/`promoted` with `reason` `not_found` or
+  `already_dispatching` (a batch is handing it to the provider), after the queue is saved and its
+  update sent. Promote sends the message and everything queued before it, with `steer` or
+  `interrupt`, and reopens a held queue.
+- **Receipts.** A message admitted to the queue (any but a person's steer or interrupt) is
+  answered at admission, once it is saved, with Paseo's receipt on `send_agent_message_response`:
+  `deliveryStatus: "queued"`, `messageId`, `activeTurnBehavior` (`queue`, `steer` or
+  `interrupt`, as resolved) and `guidance`, Paseo's words but "about 1 second" for Burrow's quiet
+  window. A retry of the send while it waits gets the same receipt. A person's steer or interrupt
+  is answered once it has its turn, with `turnId` (Burrow's, beside Paseo's fields). Agents'
+  `send_agent_prompt` is answered the same way, with Paseo 0.19.1's guidance (plus the
+  notification line when it will be told of the turn's end).
+- **Behaviours** are Paseo's (`AgentActiveTurnBehaviorSchema`: `interrupt`, `steer`, `queue`);
+  anything else does not validate. An agent's message with none steers (queued behind a turn whose
+  provider cannot steer); a person's interrupts. A client that does not send
+  `agent_active_turn_behaviors` gets Paseo's mapping for an agent's message: it queues unless it
+  asks to interrupt (older CLIs and hosts sent `steer` meaning "wait"; `session.ts:9913-9921`,
+  `COMPAT(agentActiveTurnBehaviors)`). Burrow's CLI, paseo-client (the desktop and Reef) and
+  Paseo's own clients since 0.17.2 send it.
+
+### Agent message markers
+
+What a provider is handed when a prompt is not simply its user's, as Paseo 0.19.1 writes it
+(`server/agent/agent-messages/envelope.ts`, `formatAgentMessage`). Burrow writes it from 0.3.0;
+anything that reads provider transcripts or prompts (the fleet's timeline, Reef's records, a
+classifier keyed on the old `<paseo-system` prefix) must read this form and the old one.
+
+```
+{text}
+
+<paseo-message kind="…" message-id="…" [source-agent-id="…"] [source-server-id="…"] [source-agent-title="…"] [event="…"] [source-url="…"] length="N"/>
+```
+
+- The text comes **first**, raw (not escaped), with its leading whitespace removed; then one blank
+  line; then the marker, last. `N` is the text's length in UTF-16 code units (JavaScript's
+  `length`), so a marker-like string inside the text can never be mistaken for the end.
+- Attribute values are XML-escaped (`&amp; &lt; &gt; &quot; &apos;`), in the order shown.
+- `kind`: `agent-message` (another agent's message: `source-agent-id`, `source-agent-title` when
+  it has a title), `agent-notification` (a notice about a child: also `event`, one of `finished`,
+  `errored`, `permission-required`, `closed`), `user-message` (a person's text, marked only when
+  it shares a provider prompt with other messages or itself holds `<paseo-message` or
+  `<paseo-system`), `schedule` (a schedule's firing), `change-request-update` (`source-url`; Paseo
+  only). A message from outside Burrow (`burrow send --from`) is an `agent-message` from
+  `external:<name>`.
+- A person's prompt alone, with no marker syntax in it, goes as typed, unmarked.
+- **Batches.** Several messages delivered in one turn are each marked and joined with a blank line;
+  a reader takes markers from the end, each claiming the `N` units before it. Text that is not
+  entirely marked messages is a person's prompt.
+- **The old form** (Paseo 0.12 to 0.18, Burrow before 0.3.0), still in older transcripts:
+  `<paseo-system version="1" kind="…" source-agent-id="…" message-id="…" …>\n{escaped text}\n</paseo-system>`,
+  several joined by newlines; a schedule's was a bare `<paseo-system>\n{text}\n</paseo-system>`.
+  Paseo 0.19.1 still reads it (`COMPAT(leadingPaseoSystemEnvelope)`), and so does the fleet
+  (`crates/fleet/src/agent_messages.rs`).
+
+The timeline rows Burrow writes for these prompts are Paseo 0.19.1's (`projectAgentMessage`): an
+`agent_message` tool call (`callId` `paseo-agent-message:<message id>`, `agentMessage: {event:
+"message", sender: {id, serverId?, title?}, text}`) for another agent's message; for a notice a
+plain call named for its event, `agent_finished`, `agent_errored`, `agent_needs_permission` or
+`agent_closed` (same `callId`, `detail: {type: "plain_text", label: <sender's title, else id>,
+text, icon: "bot"}`, no `agentMessage`; before 0.3.0 Burrow wrote notices as `agent_message` calls
+with the event, which the fleet still reads); a `user_message` for a person's; a `heartbeat` call
+for a schedule's.
+
+### The daemon password and origins
+
+Paseo 0.19.1's daemon password (`server/auth.ts`, `session-admission-auth.ts`,
+`local-credential.ts`, `websocket-server.ts` `verifyWsUpgrade`, `attachAuthenticatedSocket`,
+`rejectHello`), served from 0.3.0 (`auth.rs`; [install.md](install.md#give-it-a-password)). Checked
+by `burrow-daemon/tests/password.rs` with a bare WebSocket, crusteo's `paseo-client` and
+Burrow's own CLI client, and by `reef/tests/password.rs` with Reef in front.
+
+- **Opt-in.** With no password every client is the owner, as before. A password comes from
+  `PASEO_PASSWORD` (trimmed, as Paseo reads it; it wins) or the first line of `--password-file`
+  (`BURROW_PASSWORD_FILE`), a file only its owner can read on Unix.
+- **The hello.** `auth: {kind: "password", password}` is compared with the password, or
+  `{kind: "localCredential", token}` with this run's local credential. No `auth` is refused
+  `password_required`, a wrong one `incorrect_password`: a `hello.rejected {reason, accepts:
+  ["password"]}` frame to a client that sent `auth` or the `hello_rejection` capability, then close
+  4401 ("Password required" or "Incorrect password"). An `auth` of another shape fails Paseo's
+  hello schema: close 4002 "Invalid hello", with or without a password. Paseo's order holds:
+  protocol version, then auth, then the client id.
+- **The upgrade** (`COMPAT(headerAuth)` in Paseo): `Authorization: Bearer <password>`, else a
+  `paseo.bearer.<password>` subprotocol, stands for the hello's password; a wrong one is closed
+  with 4401 "Incorrect password" before any hello. The subprotocol answered is Paseo's: the first
+  offered without a password, the bearer one with a password, else none (Burrow answered none
+  before 0.3.0, which a browser offering one refuses).
+- **The local credential**: 32 random bytes, base64url (43 characters, the form Paseo's CLI
+  checks), new at each start, written owner-only through a temporary file to `local-credential`
+  in Burrow's state folder and, while Burrow holds Paseo's daemon lock, in Paseo's home; removed
+  at stop when it is still this run's. Written only when there is a password. Paseo's CLI reads
+  it when its target is the lock's address, as with Paseo's daemon; `burrow` commands read
+  Burrow's own lock's first.
+- **Differences.** Paseo keeps a bcrypt hash and Burrow the password's SHA-256, compared in
+  constant time; so Paseo's `config.json` hash is not read, and a password set with `paseo daemon
+  set-password` is given to Burrow again. Burrow serves no HTTP API beside `/ws` (and its MCP
+  server on loopback, which has its tokens), so Paseo's bearer check on HTTP routes has nothing
+  to guard. On Windows the password file's permissions are not checked.
+- **Origins** are Paseo's (`isDaemonOriginAllowed`): none; `paseo://app` (Paseo's fixed
+  origin); `http://<address>`, `http://localhost:<port>` and `http://127.0.0.1:<port>` for the
+  address the upgrade came in on; `--allow-origin` values, `*` among them allowing any, or
+  `https://app.paseo.sh` when none are given (Paseo's default `cors.allowedOrigins`, which a
+  configured list replaces there too); else the same origin as `Host` (`http://` or `https://` the host, or
+  loopback spelled two ways on one port). An `Origin: *` header, which Burrow took as any
+  before 0.3.0, is refused, as Paseo refuses it.
+- **Clients.** crusteo sends a host's saved password in its hello (Hosts, Add host), and shows
+  a refusal as the host's state without retrying; Reef sends each host's (`hosts.json`) and adds
+  it to the hello of a desktop it passes through. Both read a 4401 close as a refusal too.
+
+### Known gaps in 0.3.0
+
+Beyond what each section above says:
+
+- **Sends to one agent are admitted one at a time,** in the order they came, each with its
+  images written first, so none is queued or sent without them: a send with large images delays
+  the next send to that agent, not sends to others.
+- **Switch receipts are kept for the last 256 switches of an agent.** A retry of an older one runs
+  again. After a restart, an ordinary send that reuses a switch's message id is not checked
+  against the switch's receipt (Paseo keys both by agent and message id).
+- **An ACP agent's error before it did anything** for a prompt refuses the prompt, where Paseo
+  counts it taken. [Provider switching](#provider-switching) lists the switch's own differences.
+- **Finish notices across hosts.** A child on another host that reports to its caller with
+  `send_agent_prompt` still gets its caller Reef's notice of that turn: there is no way for the
+  report to reach the caller's subscription across hosts. Paseo's notices that a host became
+  unreachable or was removed are not ported. A cancel on a target on a stock Paseo daemon is told
+  as `finished`.
+- **Upgrading from an internal 0.3.0 build mid-switch.** A switch saved by a build before the
+  `providerSwitchHandoff` field can lose its history handoff, and a queued switch saved by one
+  can refuse an identical retry (`agent_request_key_conflict`). 0.2.x has no switches, so an
+  upgrade from a release is not affected.
+- **Antigravity's "started means taken"** (its turn starts once the prompt is written) has no
+  replay test; the other adapters' do.
+
+### Crash windows
+
+Places where Burrow killed at the wrong moment (out of memory, a power loss) can lose or repeat
+work, each needing the process to stop between two writes. A clean stop (SIGTERM,
+`paseo daemon stop`, a restart request) saves everything first.
+
+- **A prompt in the CLI's channel.** A batch's rows are written once the prompt is in the
+  channel to the CLI, not once the CLI has read it. Killed in between, the queue restored at the
+  next start counts the prompt delivered, though the CLI never got it. Paseo has the same window
+  between its provider call and its record.
+- **A switch's commit** writes the agent's record on the new provider and the `provider_switch`
+  row in separate saves: the record is synced, the timeline flushed. A timeline write that fails
+  while the record's succeeds, or a power loss between them, leaves the record on the new
+  provider with no row and no intent to recover from, so the first prompt there carries no
+  history.
+- **A switch's pending receipt** is saved by the writer thread, not awaited, before the prompt
+  goes to the new provider; killed in between, a retry finds no record that it was sent and sends
+  it again.
+- **A switch's history handoff** is cleared by an agent save that is not awaited once the new
+  provider takes its first turn; killed in between, the next prompt carries the history again.
+
+## Paseo 0.20.x (checked against 0.20.3)
+
+Read from `git diff v0.19.1 v0.20.3` of Paseo's `packages/protocol` and the server's auth and
+WebSocket code, then crusteo's clients were run against a real 0.20.3 ([below](#crusteos-clients-against-a-real-0203)).
+Steps 2 and 3 below, Paseo's clients against Burrow, have not been run. Nothing breaks in either
+direction: `WS_PROTOCOL_VERSION` is still 1, and every protocol change is additive.
+
+- **Login is unchanged.** A hello still carries `auth: {kind: "password"}` or
+  `{kind: "localCredential"}`, or the upgrade carries a bearer token.
+- **Rejections.** 0.20 has an open `hello.rejected` form, but sends it only to clients that list
+  `evolvable_hello_rejection`. crusteo lists only `hello_rejection`, so it gets the old frame.
+- **New closes.** Too many password checks at once close with 1013, and crusteo redials. A
+  password changed while connected closes password sessions with 4401, and crusteo shows it as
+  refused.
+- **Flags Burrow does not advertise:** `discoveryQuery` (so a 0.20 app does not send
+  `fetch_workspace_request` and finds workspaces the old way), `frameCodecs` (no compressed
+  frames), and `daemonPasswordManagement` (the app's set-password UI is hidden, and the client
+  says to update the host).
+- **`paseo daemon set-password` against Burrow** still writes a bcrypt hash into Paseo's
+  `config.json`, which Burrow does not read. Burrow refuses to start while that hash is there and
+  it has no password of its own (unless run with `--no-paseo-lock`).
+
+### crusteo's clients against a real 0.20.3
+
+Run on 2026-12-10, against a host running Paseo 0.20.3 and reached as Reef reaches it, through
+ssh. The `burrow` CLI (built on the same client code as Reef and the app) did all of this, and
+Reef was connected to the same host throughout:
+
+- `status`, `ls -a`, `inspect`, `rename` and `label`, and labels given at create.
+- A create with a first prompt, and a follow-up send, each answered.
+- A send with `--queue` while a turn runs: it waits behind the turn, does not interrupt it, and
+  runs when the turn ends.
+- `stop` mid-turn: the turn ends and never replies.
+- Reef's Find finds what the agent said; `archive` takes it out of `ls`.
+
+Two things it found, both fixed in 0.3.0:
+
+- **Request ids repeated across runs.** Paseo keys a create on its `requestId` when there is no
+  `idempotencyKey`, and keeps the key across restarts. The CLI counted its ids from 1 in every
+  process, so a second `burrow run` got `agent_request_key_conflict` (or, with the same prompt,
+  the first run's agent back). The app's and Reef's ids (a pid and a counter) could repeat the
+  same way. Every client now sends random ids. Burrow only echoes the key, so this never showed
+  against Burrow.
+- **`burrow status` called Paseo "Burrow".** A daemon without Burrow's own
+  `burrowFleetRouting` feature is now named Paseo.
 
 ## Checking a new Paseo release
 
@@ -362,7 +752,7 @@ client.
 | `background` on create together with `workspaceId` | Accepted | Refused | 0.12 |
 | Claude's `--version` probe | Any output | Only `x.y.z (Claude Code)` | 0.12 |
 | Background workspaces (`features.backgroundWorkspaces`) | Absent | Present | 0.12 ([below](#background-workspaces)) |
-| Agent-message provenance (`features.agentMessageProvenance`) | Absent | Present | 0.12: the prompt reaches the provider in Paseo's `<paseo-system kind="agent-message">` envelope and is recorded as an `agent_message` call from the sender |
+| Agent-message provenance (`features.agentMessageProvenance`) | Absent | Present | 0.12, marked as 0.19 marks it: the prompt reaches the provider with a `<paseo-message kind="agent-message" …/>` marker after it ([below](#agent-message-markers)) and is recorded as an `agent_message` call from the sender |
 
 ## What changed from 0.11.2 to 0.12.0
 
@@ -582,8 +972,10 @@ workspace; it leaves the directory with a `workspace_update` removal (with `empt
 project has no workspace left) and is kept, archived, in `workspaces.json`. A worktree Burrow
 made is then removed, once no other workspace uses it: `paseo.json`'s `worktree.teardown` runs
 first, then `git worktree remove --force`, the folder (retried), and `git worktree prune`. The
-branch stays. A teardown or removal that fails leaves the folder and logs why; the workspace stays
-archived. Archiving again answers the first `archivedAt`; an unknown id answers `Workspace not
+branch stays. The teardown commands share one deadline, as in Paseo: 60 seconds, or
+`worktree.teardownTimeoutMs` (whole milliseconds, 1 to 2147483647). A teardown or removal that
+fails or runs out of time leaves the folder and logs why; the workspace stays archived. The answer
+comes after the teardown, and Paseo's 0.17 app and CLI wait for it with no limit of their own. Archiving again answers the first `archivedAt`; an unknown id answers `Workspace not
 found: <id>`.
 
 **Removing a project** (`project.remove.request`) follows `handleProjectRemoveRequest`, which is
@@ -707,7 +1099,7 @@ often newer than the Burrow that runs it. Burrow follows without a release or a 
   newerInstalled}` (Burrow's, absent without a process). `newerInstalled` is true once the host's
   Claude is newer than the process the agent started: the agent keeps running its turn on the old
   binary, and its next prompt, when it is idle, restarts it on the same session with the new one
-  (`restart_if_superseded`). The field goes when the process is released or closed.
+  (`restart_superseded`). The field goes when the process is released or closed.
 
 Whether a headless `-p` launch checks for updates itself is not stated by Claude Code's docs,
 which say only that it "checks for updates on startup and periodically while running", and
@@ -784,7 +1176,7 @@ The daemon offers it when `agy --version` prints `x.y.z`, 1.1.15 or later (`--ag
 | Models | `agy models` (`id<TAB>label`), none default, no thinking options: effort is part of the id | Same. Read at startup, and again when a session starts while there are none (not signed in yet) |
 | Modes | One, `full-access` (`ShieldOff`, `dangerous`, `isUnattended`) | Same, without `isUnattended`, which Burrow's mode type lacks. Any other mode is refused |
 | Permissions and questions | None. The CLI cannot ask when another app drives it, so every tool runs | Same |
-| Opening notice | A warning `notification` each time a session opens | Same, recorded before the first prompt (the trait's `opening_items`) |
+| Opening notice | A warning `notification` each time a session opens ("Antigravity is running with full access") | None: full access is how agy runs when an app drives it, so saying so on every session was noise. The mode's description still says it |
 | Text | `assistant_message` deltas, `messageId` `<turn key>:<step index>` | Same |
 | Tools | `tool_call`, `callId` `<turn key>:<step index>`. Details `shell`, `read`, `write`, `edit`, `sub_agent`, `plain_text`, `unknown`. Tools still running end with the turn | Same, except that an MCP call is named `mcp__<server>__<tool>` with its arguments as input (Paseo: `call_mcp_tool`) |
 | Agent tools (MCP) | None | Burrow's `paseo` server, through its plugin ([Agent tools](#agent-tools-mcp)); checked with agy 1.4.11 |
@@ -827,7 +1219,15 @@ that provider when `cursor-agent` is on PATH, with the same shapes:
 - **Catalog.** At startup a throwaway session is opened (`initialize`, `session/new` in the home
   directory) and Cursor's `cursor/list_available_models` extension lists the models, each with its
   own thinking options. Modes are the session's (`agent`, `plan`, `ask` in 2026.10.01), without
-  icons; there is no default mode. Until the probe ends, the providers snapshot says `loading`;
+  icons; there is no default mode. Burrow adds one of its own, not in Paseo: **`full-access`**,
+  which starts that agent's CLI as `cursor-agent --force acp` and puts Cursor in `agent`. Cursor
+  then runs commands outside its configured allowlist without a permission request, while a
+  command its configuration's `deny` names is still refused, without asking (checked against
+  cursor-agent 2026.11.22). It is chosen when the agent is created: it needs a CLI started for it,
+  so a running session started otherwise refuses it and keeps its mode, and lists it only when it
+  was started that way. Such a session shows Cursor's `agent` as `full-access`, can switch to
+  `plan` or `ask` and back, and comes back in full access when its CLI restarts. It is the mode
+  marked unattended, so an unattended caller's Cursor child gets it. Until the probe ends, the providers snapshot says `loading`;
   then subscribers to `providers_snapshot_update` get the new snapshot, as Paseo pushes it when a
   probe lands (in each client's own encoding, without `requestId`).
 - **Agents.** Turn ids are UUIDs and permission request ids are bare UUIDs, as in Paseo. The
@@ -990,8 +1390,8 @@ them, on purpose:
 - **Not offered yet:** ACP agents other than Cursor, OpenCode and Gemini, checking out
   change requests and
   forge search ([above](#projects-and-workspaces)), `list_commands` content, search in the agent
-  history list (it lists every agent, unfiltered), rewind and fork, diffs and file
-  editing, voice, connected hosts, relay pairing and passwords.
+  history list (it lists every agent, unfiltered), rewind and fork, commit, branch and
+  pull-request diffs, file editing, voice, connected hosts and relay pairing.
 - **Antigravity:** the differences in [the table above](#antigravity): no `usage_updated`,
   Burrow turn ids, and no `isUnattended` on its mode. Antigravity's child conversations show only
   as `sub_agent` tool calls, as in Paseo.

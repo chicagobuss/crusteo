@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use super::live::ensure_live;
-use super::messages::send;
+use super::messages::{Asks, send};
 use super::placement::placement;
 use super::{capabilities, derive_title, modes};
 use crate::clock;
@@ -125,7 +125,21 @@ pub const PARENT_AGENT_LABEL: &str = "paseo.parent-agent-id";
 /// Creates an agent, starts its session and, with an initial prompt, its
 /// first turn. Returns the agent as it stands when the turn has started.
 pub async fn create(daemon: &Arc<Daemon>, request: CreateAgent) -> Result<AgentSnapshot, String> {
+    create_then(daemon, request, |_| Ok(()), |_, _| {}).await
+}
+
+/// [`create`], with `made` called once the agent exists and before its
+/// first prompt goes (where Paseo registers a creator's finish
+/// subscription, `create.ts:198-221`), and `sent` with what `made` gave and
+/// whether that prompt went. An error from `made` is the creation's.
+pub(crate) async fn create_then<R>(
+    daemon: &Arc<Daemon>,
+    request: CreateAgent,
+    made: impl FnOnce(&str) -> Result<R, String>,
+    sent: impl FnOnce(R, bool),
+) -> Result<AgentSnapshot, String> {
     daemon.agents.until_found(&request.provider).await;
+    crate::discovery::recheck_if_unavailable(daemon, &request.provider).await;
     let provider = daemon
         .agents
         .provider(&request.provider)
@@ -212,7 +226,7 @@ pub async fn create(daemon: &Arc<Daemon>, request: CreateAgent) -> Result<AgentS
         thinking_option_id: request.thinking_option_id.clone(),
         effective_thinking_option_id: request.thinking_option_id.clone(),
         created_at: now.clone(),
-        updated_at: now,
+        updated_at: now.clone(),
         last_user_message_at: None,
         status: AgentStatus::Initializing,
         active_turn: None,
@@ -238,6 +252,7 @@ pub async fn create(daemon: &Arc<Daemon>, request: CreateAgent) -> Result<AgentS
         archived_at: None,
         last_reply_preview: None,
         cli: None,
+        last_activity_at: Some(now),
     };
     let workspace_id = request.workspace_id.clone();
     let background = request.background;
@@ -272,6 +287,8 @@ pub async fn create(daemon: &Arc<Daemon>, request: CreateAgent) -> Result<AgentS
         (Ok(()), events)
     })?;
     ensure_live(daemon, &agent_id)?;
+    let made = made(&agent_id)?;
+    let mut went = false;
     if let Some(prompt) = request
         .initial_prompt
         .as_deref()
@@ -279,21 +296,26 @@ pub async fn create(daemon: &Arc<Daemon>, request: CreateAgent) -> Result<AgentS
     {
         // Paseo 0.12: a first prompt that fails does not undo the creation;
         // the failure shows on the agent's timeline.
+        went = true;
         if let Err(error) = send(
             daemon,
             &agent_id,
             prompt,
             request.client_message_id.clone(),
             request.images.clone(),
-            None,
+            // A new agent has no turn to wait for: its first prompt starts
+            // now, whoever it is from, not after the inbox's quiet window.
+            Asks::behavior(Some("interrupt")),
             // An agent another made hears its first prompt from it.
             request.caller_agent_id.as_deref(),
         )
         .await
         {
+            went = false;
             warn!(agent_id, %error, "the first prompt did not start");
         }
     }
+    sent(made, went);
     daemon
         .read(|store| store.agent(&agent_id).cloned())
         .ok_or_else(|| "The agent disappeared while starting".to_string())

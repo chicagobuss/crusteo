@@ -227,17 +227,18 @@
     {
       "name": "send_agent_prompt",
       "title": "Send agent prompt",
-      "description": "Send a task. Agent callers receive an immediate queued receipt; delivery follows after two quiet seconds per recipient. Completion reports include the target\u2019s last response by default. Paseo supplies caller identity.",
+      "description": "Send a message to another agent. The response returns at once. Its guidance says whether the message steers the running turn, waits for it to end, or interrupts it, and how to deliver a waiting message now. By default activeTurnBehavior is steer (or queue if the provider cannot steer); pass queue to wait for turn end. The recipient reads your messages in the order you sent them. A steer the recipient has not read is lost if its turn stops or is interrupted, along with the agent-queued messages it carried. Completion reports include the target\u2019s last response by default. Paseo supplies caller identity.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {
           "activeTurnBehavior": {
-            "description": "How to send into a running turn: \"steer\" joins it, falling back to interrupt when unavailable; \"interrupt\" replaces it. Defaults to steer for agent callers and interrupt otherwise.",
+            "description": "Default \"steer\": the message joins the running turn, or waits until the turn ends if the provider cannot steer. \"queue\": the message waits until the running turn ends. \"interrupt\": the running turn stops and a new turn starts with the message. A steer or interrupt carries earlier agent-queued messages ahead of it (never human-queued items), in order.",
             "type": "string",
             "enum": [
               "interrupt",
-              "steer"
+              "steer",
+              "queue"
             ]
           },
           "agentId": {

@@ -9,18 +9,19 @@
 mod actions;
 mod agents;
 mod guard;
+mod queue;
 mod recording;
 mod replies;
 mod routing;
 
-pub use actions::{QUEUE_MAX, Queued, Reply};
+pub use actions::Reply;
 pub use agents::NewAgent;
 pub use guard::{
     NAME_MAX, READ_REQUESTS, WRITE_REQUESTS, guarded, guarded_until, guarded_with_timeout,
-    labels_write, name_write,
+    labels_write, name_write, tiers_write,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -48,6 +49,8 @@ struct Link {
     /// again under the same name. The task reads it without a round trip
     /// through Reef; `sync` holds the same value for the work Reef applies.
     epoch: Arc<AtomicU64>,
+    /// Wakes waiters whenever [`Self::epoch`] moves.
+    epoch_moved: Arc<tokio::sync::Notify>,
     /// Link generation, epoch, held pushes and timeline subscription.
     sync: HostSync,
 }
@@ -64,11 +67,28 @@ pub struct Session {
     fetch: Fetch,
     viewers: usize,
     idle_since: Option<Instant>,
+    /// The agent's queue as its host keeps it (Paseo 0.19's host queue),
+    /// on a host that has one ([`queue`]).
+    pub queue: fleet::queue::AgentQueue,
+    /// The queue's syncs asked so far: only the latest one's answer counts.
+    queue_sync: u64,
+    /// That sync's answer is on its way.
+    queue_syncing: bool,
+    /// Another sync was asked for meanwhile: it goes once this one lands.
+    queue_again: bool,
+    /// The last sync failed: what Reef shows may be behind the host.
+    queue_failed: bool,
 }
 
 impl Session {
     pub fn fetching(&self) -> bool {
         self.fetch.in_flight()
+    }
+
+    /// The queue is to be synced again: it never was, or its last sync
+    /// failed, and none is on its way.
+    fn unsynced(&self) -> bool {
+        (self.queue.subscription.is_none() || self.queue_failed) && !self.queue_syncing
     }
 }
 
@@ -85,8 +105,6 @@ pub struct Upstream {
     pub dirty_fleet: bool,
     /// Conversations that changed since Reef last looked.
     pub dirty_sessions: HashSet<(String, String)>,
-    /// Messages sent while their agent was busy, sent one per idle edge.
-    pub queues: HashMap<(String, String), Vec<Queued>>,
     /// Answers for phones, by connection, for Reef to deliver.
     pub outbox: Vec<(u64, Value)>,
     /// Agents whose turn just ended, and whether it failed. Reef
@@ -98,11 +116,6 @@ pub struct Upstream {
     /// after one was, so the same end seen two ways (directory and
     /// stream) is reported once, and a while after the phone stopped it.
     quiet_until: HashMap<(String, String), Instant>,
-    /// Agents with a message on its way to their daemon.
-    sending: HashSet<(String, String)>,
-    /// Agents whose idle edge came while a message was on its way; their
-    /// queue is looked at again when it lands.
-    missed_edges: HashSet<(String, String)>,
     next_notice: u64,
     /// Each agent's latest reply, for list rows.
     pub replies: replies::Replies,
@@ -125,6 +138,14 @@ pub struct Upstream {
     pub record: crate::record::Recorder,
     /// Whether Reef routes prompts between hosts, and the routes under way.
     routes: routing::Routes,
+    /// Pause points for tests ([`crate::config::ReefConfig::barriers`]).
+    pub barriers: burrow_protocol::barrier::Barriers,
+    /// Each host's `agent.queue.update`s that came before the sync answer
+    /// naming their subscription ([`queue`]).
+    early_queue_updates: HashMap<String, VecDeque<Value>>,
+    /// Find's search core, shared with the HTTP listener so Burrows can ask
+    /// Find over the routing channel when routing is on.
+    search: Option<Arc<crate::search::Search>>,
 }
 
 impl Upstream {
@@ -146,13 +167,10 @@ impl Upstream {
             apply,
             dirty_fleet: true,
             dirty_sessions: HashSet::new(),
-            queues: HashMap::new(),
             outbox: Vec::new(),
             finished: Vec::new(),
             notices: Vec::new(),
             quiet_until: HashMap::new(),
-            sending: HashSet::new(),
-            missed_edges: HashSet::new(),
             next_notice: 0,
             replies: replies::Replies::default(),
             host_since: HashMap::new(),
@@ -163,7 +181,16 @@ impl Upstream {
             providers: HashMap::new(),
             cli: fleet::cli_watch::Watch::default(),
             routes: routing::Routes::default(),
+            barriers: Default::default(),
+            early_queue_updates: HashMap::new(),
+            search: None,
         }
+    }
+
+    /// Gives the upstream access to Reef's Find core so connected Burrows can
+    /// run `fleet_search` / `fleet_ask` when routing is on.
+    pub fn set_search(&mut self, search: Arc<crate::search::Search>) {
+        self.search = Some(search);
     }
 
     /// Sets, or with `None` clears, the usage reading under `key`, as
@@ -262,8 +289,8 @@ impl Upstream {
     }
 
     /// Agents that were running before a change and are not now: their
-    /// turn ended. Each gets its queue drained by one message and is
-    /// reported as finished.
+    /// turn ended. Each is reported as finished (what waits for it is its
+    /// host's to send).
     fn turn_edges(&mut self, host: &str, before: &HashMap<String, bool>) {
         let ended: Vec<(String, bool)> = before
             .iter()
@@ -288,7 +315,6 @@ impl Upstream {
             self.finished
                 .push((host.to_string(), agent.to_string(), failed));
         }
-        self.drain_queue(host, agent);
     }
 
     /// Dials every saved host. Call once, inside Reef's runtime.
@@ -331,10 +357,7 @@ impl Upstream {
         self.links.remove(name);
         self.sessions.retain(|key, _| key.0 != name);
         self.dirty_sessions.retain(|key| key.0 != name);
-        self.queues.retain(|key, _| key.0 != name);
         self.quiet_until.retain(|key, _| key.0 != name);
-        self.sending.retain(|key| key.0 != name);
-        self.missed_edges.retain(|key| key.0 != name);
         self.finished.retain(|(host, _, _)| host != name);
         self.host_since.remove(name);
         self.usage_asked.remove(name);
@@ -375,6 +398,7 @@ impl Upstream {
             Link {
                 client,
                 epoch: Arc::new(AtomicU64::new(epoch)),
+                epoch_moved: Arc::new(tokio::sync::Notify::new()),
                 sync: HostSync::new(generation),
             },
         );
@@ -432,6 +456,7 @@ impl Upstream {
                 self.watch_providers(name);
                 self.bootstrap(name, epoch);
                 self.resubscribe_timelines(name, true);
+                self.resubscribe_queues(name);
                 self.ask_usage();
                 self.announce_routing(name);
                 self.dirty_fleet = true;
@@ -491,6 +516,17 @@ impl Upstream {
             .collect()
     }
 
+    /// Each host's link health, keyed by name, for the hosts lists.
+    pub fn link_reports(&self) -> HashMap<String, Value> {
+        self.links
+            .iter()
+            .map(|(name, link)| {
+                let report = serde_json::to_value(link.client.link()).unwrap_or(Value::Null);
+                (name.clone(), report)
+            })
+            .collect()
+    }
+
     fn on_push(&mut self, name: &str, message: Value) {
         let kind = message["type"].as_str().unwrap_or_default().to_string();
         let payload = &message["payload"];
@@ -538,6 +574,10 @@ impl Upstream {
             "agent.timeline.replacement" => {
                 let agent = payload["agentId"].as_str().unwrap_or_default().to_string();
                 self.follow(name, &agent, Follow::Reload);
+            }
+            burrow_protocol::queue::UPDATE => {
+                let payload = payload.clone();
+                self.on_queue_update(name, &payload);
             }
             // Push notifications come later; the directory push that
             // goes with it already moves the agent into needs-you.
@@ -606,15 +646,11 @@ impl Upstream {
         }
     }
 
-    /// Drops what Reef keeps for an agent that is gone: its queue, its
-    /// quiet time, its latest reply.
+    /// Drops what Reef keeps for an agent that is gone: its quiet time, its
+    /// latest reply.
     fn forget_agent(&mut self, host: &str, agent: &str) {
         let key = (host.to_string(), agent.to_string());
-        if self.queues.remove(&key).is_some() {
-            self.dirty_sessions.insert(key.clone());
-        }
         self.quiet_until.remove(&key);
-        self.missed_edges.remove(&key);
         self.forget_agent_reply(&key);
     }
 
@@ -639,6 +675,7 @@ impl Upstream {
         let link = self.links.get(name)?;
         self.next_epoch += 1;
         link.epoch.store(self.next_epoch, Ordering::SeqCst);
+        link.epoch_moved.notify_waiters();
         Some(self.next_epoch)
     }
 
@@ -761,6 +798,11 @@ impl Upstream {
         if let Some(session) = self.sessions.get_mut(&key) {
             session.viewers += 1;
             session.idle_since = None;
+            // A queue whose sync failed is tried again on reopening
+            // (Gemini's M5 review 9, Grok's 3).
+            if session.unsynced() {
+                self.subscribe_queue(host, agent);
+            }
             return;
         }
         let mut session = Session {
@@ -778,6 +820,7 @@ impl Upstream {
         }
         self.resubscribe_timelines(host, false);
         self.fetch(host, agent, Page::Tail);
+        self.subscribe_queue(host, agent);
     }
 
     /// A phone closed it. It keeps streaming a while in case it reopens.
@@ -802,7 +845,10 @@ impl Upstream {
             .collect();
         let mut hosts = BTreeSet::new();
         for (host, agent) in stale {
-            self.sessions.remove(&(host.clone(), agent.clone()));
+            let session = self.sessions.remove(&(host.clone(), agent.clone()));
+            if let Some(subscription) = session.and_then(|s| s.queue.subscription) {
+                self.release_queue(&host, &subscription);
+            }
             if let Some(link) = self.links.get_mut(&host) {
                 link.sync.watched.remove(&agent);
             }

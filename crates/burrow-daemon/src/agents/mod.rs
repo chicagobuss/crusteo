@@ -10,8 +10,13 @@
 //!   provider, continued across restarts from the stored timeline). The
 //!   manager announces `turn_started` and records the `user_message` itself,
 //!   so the provider's own turn start for that turn is ignored.
-//! - **Sends while a turn runs** interrupt it (the default) or steer into it
-//!   when the provider can. There is no daemon-side queue.
+//! - **Sends** go into the agent's inbox (Paseo 0.19.1's delivery, `inbox`).
+//!   While a turn runs, a person's prompt replaces it (the default) or is
+//!   steered into it when the provider can, and runs alone; an agent's is
+//!   steered in where the provider can and else waits for the turn's end,
+//!   when everything queued goes as one prompt. An agent's steer or
+//!   interrupt carries what other agents queued before it; a Stop holds
+//!   what is queued until the agent's next prompt.
 //! - **Coalescing:** text and tool updates go through
 //!   [`crate::coalesce::Coalescer`].
 //! - **Attention** latches: `finished` when a turn ends (cancels included),
@@ -23,21 +28,39 @@
 //!
 //! The work is split by seam: this module keeps the registry ([`Agents`]) and
 //! the store helpers every part shares; `create` makes an agent,
-//! `placement` decides where it lives, `live` runs one session, `messages`
-//! delivers prompts, `permissions` answers and announces them, `requests`
+//! `placement` decides where it lives, `live` runs one session, `cell` holds
+//! what of an agent outlives its sessions (its run, its `inbox`, and where
+//! its `prompts` stand), `messages` takes prompts in, `envelope` makes
+//! their text, `dispatch` sends a turn's commands, `pump` sends what the
+//! inbox releases, `permissions` answers and announces them, `requests`
 //! serves the other agent requests, `providers` builds the providers
 //! snapshot, `idle` lets CLI sessions go, and `import` makes an agent of a
-//! session the provider's CLI started elsewhere.
+//! session the provider's CLI started elsewhere. `queue` keeps each queue
+//! across restarts; `queue_sync` and `queued` serve it on the wire.
+//! `switch` moves a chat to another provider.
 
+mod cell;
 mod create;
+mod dispatch;
+mod envelope;
 mod idle;
 mod import;
+mod inbox;
 mod live;
 mod messages;
+pub(crate) mod observe;
 mod permissions;
 pub(crate) mod placement;
+mod prompts;
 mod providers;
+mod pump;
+mod queue;
+mod queue_sync;
+mod queued;
+mod receipt;
 mod requests;
+mod switch;
+mod turn;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
@@ -52,22 +75,32 @@ use crate::clock;
 use crate::daemon::Daemon;
 use crate::store::{Store, StoreEvent};
 
+pub(crate) use create::create_then;
 pub use create::{CreateAgent, PARENT_AGENT_LABEL, create};
+pub use envelope::OUTSIDE_PREFIX;
 pub use idle::{close, release_idle, release_idle_loop};
 pub use import::{ImportSession, import_session};
+pub use inbox::Switch;
 pub use messages::{
-    Busy, Delivered, Delivery, OUTSIDE_PREFIX, QUEUE_LIMIT, Waited, send, send_from_outside,
-    wait_started, wait_started_within,
+    Asks, Busy, Delivered, Delivery, Receipt, Waited, send, send_from_outside, wait_bound,
+    wait_bound_within,
 };
-pub(crate) use messages::{send_notice, send_notice_once, send_system};
+pub(crate) use messages::{send_notice_once, send_switch, send_system, wait_bound_unless_held};
 pub use permissions::{clear_attention, respond_permission};
 pub(crate) use placement::{NewWorkspace, find_or_create_project, new_workspace, placement};
 pub use providers::{announce_when_loaded, providers_snapshot, publish_providers};
+pub(crate) use queue::{restore as restore_queues, resume as resume_queues};
+pub use queue_sync::Change as QueueChange;
+pub(crate) use queued::withdraw_notice;
+pub use queued::{promote_queued, read_queue, withdraw_queued};
 pub use requests::{
-    Setting, archive, cancel, configure, delete, detach, refresh, rename_and_label,
+    Setting, archive, cancel, check_mode, configure, delete, detach, refresh, rename_and_label,
     wait_for_finish, wait_for_turn,
 };
+pub(crate) use switch::recover_all as recover_switches;
+pub(crate) use switch::sent as switch_sent;
 
+use cell::AgentCell;
 use live::Live;
 
 /// Paseo's title limit.
@@ -76,24 +109,116 @@ const TITLE_LIMIT: usize = 60;
 const PREVIEW_LIMIT: usize = 220;
 
 /// The providers this daemon offers, and the agents running right now.
+///
+/// # Lock order
+///
+/// Every path that holds more than one of these takes them in this order,
+/// and never one higher up the list while it holds one lower down:
+///
+/// 1. [`AgentCell::op`](cell::AgentCell), the agent's operation lock
+///    (async, held across awaits; taken while holding nothing below).
+/// 2. [`Agents::cells`], the registry: [`ensure_live`](live::ensure_live)
+///    holds it while a session starts, and takes what follows under it.
+///    So whoever holds a run, an inbox, the store or a cell's log reaches
+///    a cell only through what it holds (`Live::cell`), never through
+///    `cell`, `known_cell`, `live`, `forget`, `remove_cell` or `sessions`.
+/// 3. A session's gate (`Live::gate`): its event loop holds it for each
+///    event, and a provider switch's commit takes it under the registry.
+/// 4. The agent's run (`Live::run`, the cell's `run`).
+/// 5. The agent's inbox (the cell's `delivery`).
+/// 6. The store ([`Daemon::read`](crate::daemon::Daemon::read) and
+///    `apply`): its closures take none of the above.
+/// 7. Leaves, which take nothing while held: the cell's session slot, its
+///    log of happenings and its outcomes, the retiring watch, the finish
+///    notices' state ([`crate::mcp::finish`]), the providers' list.
 #[derive(Default)]
 pub struct Agents {
     providers: RwLock<BTreeMap<String, Arc<dyn Provider>>>,
-    live: Mutex<HashMap<String, Arc<Live>>>,
-    /// Sessions let go of for being idle, until their CLI has exited: a
-    /// send waits for that before it resumes the session in a new one.
-    released: Mutex<HashMap<String, watch::Receiver<bool>>>,
+    /// Every agent touched since start, each with what outlives its CLI.
+    cells: Mutex<HashMap<String, Arc<AgentCell>>>,
+    /// The timers each agent's inbox keeps ([`crate::daemon::Timing`]).
+    inbox: inbox::Timing,
+    /// Where each agent's inbox is saved, when the daemon has a home.
+    persist: Option<crate::persist::Persist>,
+    /// Where each agent's cell publishes its queue's changes.
+    events: Option<cell::Events>,
+    /// The agents whose queues were restored at start, until their pumps
+    /// are started ([`queue::resume`]).
+    restored: Mutex<Vec<String>>,
+    /// The agents' pumps running now ([`pump`]): one per agent that has had
+    /// a CLI session or a prompt, until the agent is deleted or the daemon
+    /// stops.
+    pumps: Arc<std::sync::atomic::AtomicUsize>,
     /// How each provider is found again ([`crate::discovery`]).
     pub(crate) watched: tokio::sync::Mutex<Vec<crate::discovery::Watched>>,
+    /// When each unavailable provider was last probed again on demand
+    /// ([`crate::discovery::recheck_if_unavailable`]).
+    pub(crate) rechecked: Mutex<HashMap<String, std::time::Instant>>,
     /// True while the providers are first looked for at startup
     /// ([`crate::discovery::start`]), which runs while Burrow already
     /// listens, until their models are in and pushed to subscribers. Each
     /// registration also wakes its receivers, so
     /// [`until_found`](Self::until_found) can wait for one provider.
     discovering: watch::Sender<bool>,
+    /// One provider switch request of an agent's message id at a time
+    /// ([`messages::send_switch`]), while any is under way. Taken before any
+    /// lock above.
+    requests: Mutex<HashMap<(String, String), RequestLock>>,
 }
 
+/// [`Agents::request_lock`].
+type RequestLock = Arc<tokio::sync::Mutex<()>>;
+
 impl Agents {
+    /// The lock a switch request of `message_id` to `agent_id` holds while it
+    /// is under way. Locks no request is using any more are let go of.
+    fn request_lock(&self, agent_id: &str, message_id: &str) -> RequestLock {
+        let mut requests = self.requests.lock().unwrap_or_else(|p| p.into_inner());
+        requests.retain(|_, lock| Arc::strong_count(lock) > 1);
+        let key = (agent_id.to_string(), message_id.to_string());
+        requests.entry(key).or_default().clone()
+    }
+
+    /// The registry of a daemon whose agents' inboxes close their quiet
+    /// window after `quiet` without an arrival, and after `cap` at most.
+    pub(crate) fn with_inbox(quiet: Duration, cap: Duration) -> Self {
+        Self {
+            inbox: inbox::Timing {
+                quiet,
+                cap,
+                // As Paseo, which looks again as often as the window is long.
+                retry: quiet,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The registry, saving each agent's inbox through `persist`.
+    pub(crate) fn saved_by(mut self, persist: Option<crate::persist::Persist>) -> Self {
+        self.persist = persist;
+        self
+    }
+
+    /// The registry, each agent's queue changes published to `events` (the
+    /// daemon's change feed).
+    pub(crate) fn published_to(
+        mut self,
+        events: tokio::sync::broadcast::Sender<Arc<StoreEvent>>,
+    ) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// The agent's queue was restored: its pump starts with the server.
+    fn restored(&self, agent_id: &str) {
+        let mut restored = self.restored.lock().unwrap_or_else(|p| p.into_inner());
+        restored.push(agent_id.to_string());
+    }
+
+    fn take_restored(&self) -> Vec<String> {
+        std::mem::take(&mut *self.restored.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     pub fn register(&self, provider: Arc<dyn Provider>) {
         let id = provider.info().id;
         self.providers
@@ -108,7 +233,9 @@ impl Agents {
         *self.discovering.borrow()
     }
 
-    pub(crate) fn set_discovering(&self, discovering: bool) {
+    /// Says discovery is under way, or over; for tests, a start whose
+    /// providers are not all found yet.
+    pub fn set_discovering(&self, discovering: bool) {
         self.discovering.send_replace(discovering);
     }
 
@@ -175,30 +302,85 @@ impl Agents {
         self.live(agent_id).is_some()
     }
 
+    /// The agent's cell, made on first use.
+    fn cell(&self, agent_id: &str) -> Arc<AgentCell> {
+        self.cell_in(&mut self.cells_map(), agent_id)
+    }
+
+    /// [`cell`](Self::cell), for a caller that holds the registry.
+    fn cell_in(
+        &self,
+        cells: &mut HashMap<String, Arc<AgentCell>>,
+        agent_id: &str,
+    ) -> Arc<AgentCell> {
+        cells
+            .entry(agent_id.to_string())
+            .or_insert_with(|| {
+                let (persist, events) = (self.persist.clone(), self.events.clone());
+                Arc::new_cyclic(|me| {
+                    AgentCell::new(agent_id, self.inbox, persist, events, me.clone())
+                })
+            })
+            .clone()
+    }
+
+    /// Forgets a cell made only to clear a saved queue.
+    fn forget_cell(&self, agent_id: &str) {
+        self.cells_map().remove(agent_id);
+    }
+
+    /// The agent's cell, if it was touched since start.
+    fn known_cell(&self, agent_id: &str) -> Option<Arc<AgentCell>> {
+        self.cells_map().get(agent_id).cloned()
+    }
+
+    fn cells_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AgentCell>>> {
+        self.cells.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn live(&self, agent_id: &str) -> Option<Arc<Live>> {
-        self.live
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(agent_id)
-            .cloned()
+        self.cells_map().get(agent_id)?.session()
     }
 
     fn forget(&self, agent_id: &str) -> Option<Arc<Live>> {
-        self.live
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(agent_id)
+        self.cells_map().get(agent_id)?.take_session()
     }
 
-    /// Asks every running session to stop (daemon shutdown).
+    /// Forgets a deleted agent's cell: what waited in its inbox is rejected,
+    /// and its pump ends.
+    fn remove_cell(&self, agent_id: &str) {
+        let cell = self.cells_map().remove(agent_id);
+        if let Some(cell) = cell {
+            cell.close(true);
+        }
+    }
+
+    /// How many agents' pumps run now.
+    pub fn pumps(&self) -> usize {
+        self.pumps.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Every session running now, with its agent's id.
+    fn sessions(&self) -> Vec<(String, Arc<Live>)> {
+        (self.cells_map().iter())
+            .filter_map(|(id, cell)| Some((id.clone(), cell.session()?)))
+            .collect()
+    }
+
+    /// Asks every running session to stop, and ends every agent's pump
+    /// (daemon shutdown). Nothing more is sent, and nothing is dropped:
+    /// what waits in an inbox stays saved, and the next start restores it
+    /// (owner's decision Q2 of design-030; Paseo 0.19.1's `close`,
+    /// `delivery.ts:1543-1555`).
     pub fn shutdown(&self) {
-        let live: Vec<_> = self
-            .live
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
+        let cells: Vec<Arc<AgentCell>> = self.cells_map().values().cloned().collect();
+        for cell in &cells {
+            cell.close(false);
+        }
+        let live: Vec<_> = (cells.iter())
+            .filter_map(|cell| cell.take_session())
             .collect();
-        for (_, agent) in live {
+        for agent in live {
             let _ = agent.commands.send(Command::Shutdown);
         }
     }
@@ -208,12 +390,18 @@ impl Agents {
     /// ([`burrow_provider::group`]), so a service manager stopping Burrow
     /// does not reach them; Burrow ends them before it exits.
     pub async fn stop_all(&self, within: Duration) {
-        let ended: Vec<watch::Receiver<bool>> = (self.live.lock())
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .map(|agent| agent.ended.subscribe())
+        let ended: Vec<watch::Receiver<bool>> = (self.sessions().iter())
+            .map(|(_, agent)| agent.ended.subscribe())
             .collect();
         self.shutdown();
+        // The dispatches in flight are answered, so what they leave behind
+        // is saved as it stands (`close` waits for them, `:1234-1240`).
+        let answered = async {
+            while self.pumps() > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = tokio::time::timeout(within, answered).await;
         if ended.is_empty() {
             return;
         }
@@ -322,12 +510,7 @@ fn set_cli(daemon: &Daemon, agent_id: &str, cli: Option<burrow_protocol::directo
 /// process runs and whether the host has a newer one, which it switches to
 /// at its next prompt.
 pub fn refresh_cli_versions(daemon: &Arc<Daemon>) {
-    let live: Vec<(String, Arc<Live>)> = (daemon.agents.live.lock())
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .map(|(id, live)| (id.clone(), live.clone()))
-        .collect();
-    for (agent_id, live) in live {
+    for (agent_id, live) in daemon.agents.sessions() {
         let current = daemon.agents.provider(&live.info.id);
         set_cli(daemon, &agent_id, live_cli(&live, current.as_ref()));
     }
@@ -419,36 +602,78 @@ fn last_assistant_text(store: &Store, agent_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The seq of the last row of the agent's timeline, 0 for none.
+fn last_seq(store: &Store, agent_id: &str) -> u64 {
+    (store.timeline(agent_id))
+        .and_then(|timeline| timeline.rows().last())
+        .map_or(0, |row| row.seq)
+}
+
+/// The agent's latest reply, reading its timeline up to row `upto` (all of
+/// it with none), from disk when it is not loaded: Paseo's
+/// `getLastAssistantMessage` (Codex's M6b review 25).
+pub(crate) fn reply_upto(daemon: &Daemon, agent_id: &str, upto: Option<u64>) -> Option<String> {
+    daemon.apply(|store| {
+        let rows = store.ensure_timeline(agent_id).map(|t| t.rows().to_vec());
+        (rows.and_then(|rows| last_reply(&rows, upto)), Vec::new())
+    })
+}
+
 /// The turn of the last timeline row that has one.
 fn last_turn(store: &Store, agent_id: &str) -> Option<String> {
     let timeline = store.timeline(agent_id)?;
     (timeline.rows().iter().rev()).find_map(|row| row.turn_id.clone())
 }
 
-/// The text of the reply that ends `rows`: its last run of reply rows.
+/// The text of the latest reply in `rows`, or none.
 pub(crate) fn reply_text(rows: &[crate::timeline::Row]) -> String {
-    let mut chunks: Vec<&str> = rows
-        .iter()
-        .rev()
-        .take_while(|row| row.item["type"] == "assistant_message")
-        .filter_map(|row| row.item["text"].as_str())
-        .collect();
-    chunks.reverse();
-    chunks.concat()
+    last_reply(rows, None).unwrap_or_default()
 }
 
-/// [`last_assistant_text`] of one turn: its last run of reply rows.
+/// The latest reply in `rows` up to the row `upto` (all with none), as
+/// Paseo's `readLastAssistantMessage` reads one (`assistant-message.ts` at
+/// v0.19.1): back to the latest assistant message, its chunks while they
+/// are of the same turn and message (a notice between two chunks of one
+/// message id does not part them), whatever came after it.
+pub(crate) fn last_reply(rows: &[crate::timeline::Row], upto: Option<u64>) -> Option<String> {
+    let reply = |row: &crate::timeline::Row| row.item["type"] == "assistant_message";
+    let message = |row: &crate::timeline::Row| row.item["messageId"].as_str().map(str::to_string);
+    let mut chunks: Vec<&str> = Vec::new();
+    let mut next: Option<&crate::timeline::Row> = None;
+    let newest_first = (rows.iter().rev()).filter(|row| upto.is_none_or(|upto| row.seq <= upto));
+    for row in newest_first {
+        if let Some(later) = next {
+            let continues = reply(row)
+                && row.turn_id == later.turn_id
+                && (message(later).is_none() || message(later) == message(row));
+            if !continues {
+                let notice = row.item["type"] == "notification"
+                    && message(later).is_some()
+                    && (row.turn_id.is_none() || row.turn_id == later.turn_id);
+                if notice {
+                    continue;
+                }
+                break;
+            }
+        }
+        if reply(row) {
+            chunks.push(row.item["text"].as_str().unwrap_or_default());
+            next = Some(row);
+        }
+    }
+    (!chunks.is_empty()).then(|| chunks.iter().rev().copied().collect())
+}
+
+/// [`last_assistant_text`] of one turn: the latest reply among its rows.
 fn turn_text(store: &Store, agent_id: &str, turn: &str) -> String {
     let Some(timeline) = store.timeline(agent_id) else {
         return String::new();
     };
-    let mut chunks: Vec<&str> = (timeline.rows().iter().rev())
+    let rows: Vec<crate::timeline::Row> = (timeline.rows().iter())
         .filter(|row| row.turn_id.as_deref() == Some(turn))
-        .take_while(|row| row.item["type"] == "assistant_message")
-        .filter_map(|row| row.item["text"].as_str())
+        .cloned()
         .collect();
-    chunks.reverse();
-    chunks.concat()
+    reply_text(&rows)
 }
 
 /// The error a turn failed with, from the row its failure left
@@ -456,7 +681,14 @@ fn turn_text(store: &Store, agent_id: &str, turn: &str) -> String {
 fn turn_error(store: &Store, agent_id: &str, turn: &str) -> Option<String> {
     let id = format!("{turn}:error");
     let timeline = store.timeline(agent_id)?;
-    let row = (timeline.rows().iter().rev()).find(|row| row.item["messageId"] == id.as_str())?;
+    // Burrow's own error row: an assistant message it wrote, never a
+    // prompt a sender gave that id (Codex's M7b review 22).
+    let error_row = |row: &&crate::timeline::Row| {
+        row.item["type"] == "assistant_message"
+            && row.item["messageId"] == id.as_str()
+            && (row.item["text"].as_str()).is_some_and(|text| text.starts_with("[System Error]"))
+    };
+    let row = timeline.rows().iter().rev().find(error_row)?;
     let text = row.item["text"].as_str().unwrap_or_default();
     let text = text.strip_prefix("[System Error] ").unwrap_or(text);
     Some(if text.trim().is_empty() {

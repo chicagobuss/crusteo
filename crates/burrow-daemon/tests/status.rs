@@ -22,7 +22,7 @@ async fn status_reports_a_running_daemon() {
     assert_eq!(report.total(), 1, "the demo's agent: {report:?}");
     let text = report.render();
     assert!(
-        text.contains(&format!("answering at ws://{endpoint}/ws")),
+        text.starts_with("Burrow ") && text.contains(&format!("answering at ws://{endpoint}/ws")),
         "{text}"
     );
     assert!(text.contains("Agents: 1 ("), "{text}");

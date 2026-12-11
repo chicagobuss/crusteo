@@ -10,8 +10,7 @@
     launchctl bootout gui/$(id -u)/dev.crusteo.burrow    # to stop it
 
   The binary is /Users/user/burrow/burrow and its state the default,
-  /Users/user/.burrow (a ~/.carapace from before the rename moves there on
-  first start); replace /Users/user with your home folder. Logs go to
+  /Users/user/.burrow; replace /Users/user with your home folder. Logs go to
   burrow.log beside the binary.
 -->
 <plist version="1.0">
@@ -21,8 +20,8 @@
   <key>ProgramArguments</key>
   <array>
     <!-- Through a login shell, so agents get the PATH and API keys your
-         ~/.zprofile and ~/.zshrc set. 127.0.0.1: Burrow has no password
-         support yet, so bind wider only on a locked-down network. To be
+         ~/.zprofile and ~/.zshrc set. 127.0.0.1: bind wider only with a
+         password (password-file) or on a locked-down network. To be
          reached over a VPN as well, give the listen flag a second time
          with the VPN's address; it is bound once the VPN is up. -->
     <string>/bin/zsh</string>

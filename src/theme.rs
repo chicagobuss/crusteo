@@ -413,12 +413,23 @@ fn apply(cx: &mut gpui_kit::gpui::App) {
     });
 }
 
-/// Stable mapping from shared label presets to the local lane palette.
+/// Stable mapping from shared label presets to the local lane palette; a
+/// `#rrggbb` (a tier colour a desktop picked, [`fleet::tiers::is_color`])
+/// is the lane colour of that value.
 pub fn lane_swatch_named(name: &str) -> Option<usize> {
+    if let Some(hex) = name.strip_prefix('#') {
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        return LANE_COLORS.iter().position(|(_, rgb)| *rgb == value);
+    }
     IDENTITY
         .iter()
         .find(|(id, _, _, _)| *id == name)
         .and_then(|(_, _, _, swatch)| LANE_COLORS.iter().position(|(name, _)| name == swatch))
+}
+
+/// A lane colour as a tier colour Reef keeps: `#rrggbb`.
+pub fn lane_swatch_hex(index: usize) -> Option<String> {
+    LANE_COLORS.get(index).map(|(_, rgb)| format!("#{rgb:06x}"))
 }
 
 /// Paseo's wrapping UTF-16 identity hash; callers choose the palette modulus.

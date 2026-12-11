@@ -84,6 +84,9 @@ pub fn spawn(
             let endpoint = Endpoint { name, url, token };
             tokio::spawn(http(endpoint, rx, report));
         }
+        SinkKind::Index(index) => {
+            tokio::spawn(crate::search::index::sink(index.0, rx, report));
+        }
     }
     tx
 }
@@ -254,7 +257,8 @@ struct Program {
 struct Running {
     child: Child,
     stdin: ChildStdin,
-    stdout: Lines<BufReader<ChildStdout>>,
+    /// Answers, in acks mode; a plain program's stdout goes to Reef's log.
+    stdout: Option<Lines<BufReader<ChildStdout>>>,
 }
 
 async fn exec(program: Program, mut rx: mpsc::Receiver<Batch>, report: impl Fn(u64, Outcome)) {
@@ -314,17 +318,16 @@ async fn start(program: &Program) -> Result<Running, String> {
         .spawn()
         .map_err(|err| format!("{bin}: {err}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
-    // What it says on stderr goes to Reef's log, under its name.
+    let stdout = child.stdout.take().ok_or("no stdout")?;
     if let Some(stderr) = child.stderr.take() {
-        let name = program.name.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                eprintln!("reef: sink {name}: {line}");
-            }
-        });
+        log_lines(&program.name, stderr);
     }
+    let stdout = if program.mode == Mode::Acks {
+        Some(BufReader::new(stdout).lines())
+    } else {
+        log_lines(&program.name, stdout);
+        None
+    };
     if program.mode == Mode::Acks {
         let hello = json!({ "type": "hello", "protocol": PROTOCOL, "sink": program.name,
             "reef": env!("CARGO_PKG_VERSION"), "settings": program.settings });
@@ -337,24 +340,44 @@ async fn start(program: &Program) -> Result<Running, String> {
     })
 }
 
+/// What the program writes to `stream` goes to Reef's log under its name.
+/// Unread, a full pipe stops the program, and then it stops reading records.
+fn log_lines(name: &str, stream: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+    let name = name.to_string();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stream).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("reef: sink {name}: {line}");
+        }
+    });
+}
+
 async fn send(process: &mut Running, batch: &Batch, mode: Mode) -> Result<Outcome, String> {
+    // A program that has stopped reading would hold the write, and with it
+    // the sink, for good; the caller restarts it instead.
+    let stalled = || format!("the program took no input for {ANSWER_WITHIN:?}");
     if mode == Mode::Plain {
         let mut lines = Vec::new();
         for record in &batch.records {
             serde_json::to_writer(&mut lines, record).map_err(|err| err.to_string())?;
             lines.push(b'\n');
         }
-        process
-            .stdin
-            .write_all(&lines)
+        let write = async {
+            process.stdin.write_all(&lines).await?;
+            process.stdin.flush().await
+        };
+        tokio::time::timeout(ANSWER_WITHIN, write)
             .await
+            .map_err(|_| stalled())?
             .map_err(|err| err.to_string())?;
-        process.stdin.flush().await.map_err(|err| err.to_string())?;
         return Ok(Outcome::Done);
     }
     let line = json!({ "type": "batch", "id": batch.id, "records": batch.records });
-    write_line(&mut process.stdin, &line).await?;
-    tokio::time::timeout(ANSWER_WITHIN, answer(&mut process.stdout, batch.id))
+    tokio::time::timeout(ANSWER_WITHIN, write_line(&mut process.stdin, &line))
+        .await
+        .map_err(|_| stalled())??;
+    let stdout = process.stdout.as_mut().ok_or("no stdout")?;
+    tokio::time::timeout(ANSWER_WITHIN, answer(stdout, batch.id))
         .await
         .map_err(|_| format!("no answer to batch {} within {ANSWER_WITHIN:?}", batch.id))?
 }

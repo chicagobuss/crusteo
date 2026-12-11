@@ -437,7 +437,7 @@ mod box_tests {
             kind: LaneKind::Other,
             title: "l".into(),
             color: None,
-            label_keys: Vec::new(),
+            path: Vec::new(),
             hosts: vec![HostId::new("h")],
             cards,
             workspaces: workspaces
@@ -450,7 +450,6 @@ mod box_tests {
                 })
                 .collect(),
             collapsed: false,
-            band: None,
         }
     }
 

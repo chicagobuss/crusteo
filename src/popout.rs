@@ -32,7 +32,7 @@ use crate::layouts::lanes::{agent_swatch, place_label, swatch_tint};
 use crate::layouts::paseo::Conversation;
 use crate::theme::palette;
 use crate::widgets::agent_rename::{AgentRename, RenameDone};
-use crate::widgets::label_picker::{ApplyLabels, LabelPicker};
+use crate::widgets::label_picker::{ApplyTiers, LabelPicker};
 use crate::widgets::lane_color_picker;
 
 /// The title bar's height, as the main window's.
@@ -302,21 +302,12 @@ impl Popout {
             .agent(&self.host, &self.agent)?
             .workspace_id
             .clone()?;
-        let reef_mode = store.fleet.labels.is_some();
-        let supported =
-            (store.fleet.host(&self.host)).is_some_and(|host| host.has("workspaceLabels"));
-        if !reef_mode && !supported {
-            return None;
-        }
-        let picker_key = (workspace.clone(), reef_mode);
+        // Its lane is its tiers, its own labels.
+        let picker_key = (workspace.clone(), true);
         if let Some((_, picker)) = self.labels.as_ref().filter(|(key, _)| key == &picker_key) {
             return Some(picker.clone());
         }
-        // In reef mode labels are this agent's own; else its workspace's.
-        let agents = match reef_mode {
-            true => vec![self.agent.clone()],
-            false => Vec::new(),
-        };
+        let agents = vec![self.agent.clone()];
         let core = self.core.clone();
         let host = self.host.clone();
         let picker =
@@ -328,20 +319,11 @@ impl Popout {
             )
         });
         cx.observe(&picker, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&picker, move |this, _, event: &ApplyLabels, cx| {
-            let changes = event.0.clone();
-            let (host, agents, workspace) = (this.host.clone(), agents.clone(), workspace.clone());
+        cx.subscribe(&picker, move |this, _, event: &ApplyTiers, cx| {
             let store = this.core.store.clone();
-            let task = match agents.is_empty() {
-                true => store
-                    .read(cx)
-                    .set_workspace_labels(&host, &workspace, changes, cx),
-                false => store.update(cx, |store, cx| {
-                    store.relabel_agents(&host, agents, changes, cx)
-                }),
-            };
+            let task = store.read(cx).set_tiers(&this.host, &agents, &event.0, cx);
             cx.spawn(async move |_, cx| {
-                if let Some(error) = task.await.error {
+                if let Err(error) = task.await {
                     store.update(cx, |store, cx| store.toast(error, cx));
                 }
             })
@@ -410,7 +392,7 @@ impl Render for Popout {
                         .icon(Icon::empty().path("icons/tag.svg"))
                         .ghost()
                         .xsmall()
-                        .tooltip("Labels"),
+                        .tooltip("Move to another lane (its tiers)"),
                 )
                 .on_open_change(move |open, window, cx| {
                     opened.update(cx, |picker, cx| picker.set_open(*open, window, cx));
@@ -486,11 +468,13 @@ impl Render for Popout {
                             .child(title_element),
                     )
                     .child(place_label(
+                        "popout-place".into(),
                         &self.core,
                         &self.host,
                         &self.agent,
                         place,
                         px(260.),
+                        Anchor::TopLeft,
                         cx,
                     ))
                     // Empty: this part of the bar drags the window (not

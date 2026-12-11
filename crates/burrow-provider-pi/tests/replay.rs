@@ -7,7 +7,8 @@
 //!   contains this one (`"$ANY"` matches any value);
 //! - `{"exit":{"status":1,"stderr":"..."}}`: pi exits;
 //! - `{"cmd":{...}}`: the daemon sends a command (`prompt`, `steer`,
-//!   `interrupt`, `respond`, `model`, `thinking`).
+//!   `interrupt`, `respond`, `model`, `thinking`);
+//! - `{"quiet":true}`: nothing must be written in that moment.
 //!
 //! `"$REQ"` in an `out` frame stands for the `id` of the last command the
 //! adapter wrote. Real transcripts recorded with `BURROW_PI_TRACE` have the
@@ -16,7 +17,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use burrow_provider::{Command, ProviderEvent};
+use burrow_provider::{Command, ProviderEvent, SteerAnswer};
 use burrow_provider_pi::process::Output;
 use burrow_provider_pi::session::{Launcher, Session, Settings, Transport};
 use serde_json::{Value, json};
@@ -84,12 +85,29 @@ fn command(spec: &Value) -> Command {
             text: args["text"].as_str().unwrap().into(),
             images: Vec::new(),
         },
-        "steer" => Command::Steer {
-            message_id: "m2".into(),
-            text: args.as_str().unwrap().into(),
-            images: Vec::new(),
+        // A string is a steer into whatever is running. An object may name
+        // the turn (`expected`) and the message (`id`).
+        "steer" => {
+            let (text, expected, message_id) = if let Some(text) = args.as_str() {
+                (text.to_string(), None, "m2".into())
+            } else {
+                (
+                    args["text"].as_str().unwrap().into(),
+                    args["expected"].as_str().map(str::to_string),
+                    args["id"].as_str().unwrap_or("m2").into(),
+                )
+            };
+            Command::Steer {
+                expected,
+                message_id,
+                text,
+                images: Vec::new(),
+            }
+        }
+        // A string names the turn the interrupt is for.
+        "interrupt" => Command::Interrupt {
+            expected: args.as_str().map(str::to_string),
         },
-        "interrupt" => Command::Interrupt,
         "model" => Command::SetModel(args.as_str().map(str::to_string)),
         "thinking" => Command::SetThinking(args.as_str().map(str::to_string)),
         "respond" => Command::RespondPermission {
@@ -128,6 +146,18 @@ async fn play(fixture: &str, resume: Option<&str>, settings: Settings) -> Played
             serde_json::from_str(line).unwrap_or_else(|e| panic!("line {number}: {e}"));
         if let Some(spec) = step.get("cmd") {
             commands.send(command(spec)).unwrap();
+            continue;
+        }
+        if step.get("quiet").is_some() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            while let Ok(next) = launches.try_recv() {
+                launch = Some(next);
+            }
+            if let Some(current) = launch.as_mut()
+                && let Ok(frame) = current.written.try_recv()
+            {
+                panic!("line {number}: wrote {frame} while nothing should be written");
+            }
             continue;
         }
         // A command or an exit may relaunch pi; take the newest launch.
@@ -263,7 +293,7 @@ async fn a_text_turn_streams_and_reports_usage() {
         "the thread is reported once, when the run starts: {started:?}"
     );
     assert!(e.iter().any(
-        |x| matches!(x, ProviderEvent::TurnStarted { turn: Some(t) } if t == "foreground-turn-1")
+        |x| matches!(x, ProviderEvent::TurnStarted { turn: Some(t), origin: burrow_provider::Origin::Prompt } if t == "foreground-turn-1")
     ));
     assert_eq!(text(e), "Hello there.");
     let ids: Vec<Value> = items(e).iter().map(|i| i["messageId"].clone()).collect();
@@ -458,9 +488,17 @@ async fn pi_can_start_a_run_by_itself() {
     )
     .await;
     let e = &played.events;
+    // The run has a name of the adapter's, on its start, its rows and its end.
+    assert!(e.contains(&ProviderEvent::TurnStarted {
+        turn: Some("self-1".into()),
+        origin: burrow_provider::Origin::SelfStarted
+    }));
     assert!(
-        e.iter()
-            .any(|x| matches!(x, ProviderEvent::TurnStarted { turn: None }))
+        e.iter().all(|x| match x {
+            ProviderEvent::Item { turn, .. } => turn.as_deref() == Some("self-1"),
+            _ => true,
+        }),
+        "{e:?}"
     );
     let custom = items(e)
         .into_iter()
@@ -477,7 +515,141 @@ async fn pi_can_start_a_run_by_itself() {
         e.iter()
             .rev()
             .find(|x| !matches!(x, ProviderEvent::Exited { .. })),
-        Some(ProviderEvent::TurnCompleted { turn: None, .. })
+        Some(ProviderEvent::TurnCompleted { turn: Some(t), .. }) if t == "self-1"
+    ));
+}
+
+fn turn_events(events: &[ProviderEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TurnStarted { turn, .. } => Some(format!("started {turn:?}")),
+            ProviderEvent::TurnCompleted { turn, .. } => Some(format!("completed {turn:?}")),
+            ProviderEvent::TurnCanceled { turn, .. } => Some(format!("canceled {turn:?}")),
+            ProviderEvent::TurnFailed { turn, .. } => Some(format!("failed {turn:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The start of `fixtures/autonomous.jsonl`: pi is ready, and has started a
+/// run by itself.
+fn woken() -> String {
+    let lines: Vec<&str> = include_str!("fixtures/autonomous.jsonl")
+        .lines()
+        .take(4)
+        .collect();
+    assert!(lines[3].contains("agent_start"), "{}", lines[3]);
+    lines.join("\n")
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_run_pi_started_by_its_name() {
+    // An interrupt for another turn does nothing: what is written next is
+    // the thinking level, not the abort. The one that names the run ends it.
+    let fixture = format!(
+        "{}{}",
+        woken(),
+        r#"
+{"cmd":{"interrupt":"foreground-turn-9"}}
+{"cmd":{"thinking":"high"}}
+{"dir":"in","frame":{"type":"set_thinking_level","level":"high"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"set_thinking_level","success":true}}
+{"cmd":{"interrupt":"self-1"}}
+{"dir":"in","frame":{"type":"clear_queue"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}}
+{"dir":"in","frame":{"type":"abort"}}
+{"dir":"out","frame":{"type":"agent_end","messages":[{"role":"assistant","content":[],"stopReason":"aborted","errorMessage":"Request was aborted"}],"willRetry":false}}
+{"dir":"out","frame":{"type":"agent_settled"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"abort","success":true}}
+"#
+    );
+    let played = play(&fixture, Some("sess-1"), Settings::default()).await;
+    let e = &played.events;
+    assert_eq!(
+        turn_events(e),
+        [r#"started Some("self-1")"#, r#"canceled Some("self-1")"#],
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_run_pi_started_ends_with_pi_under_its_name() {
+    let fixture = format!(
+        "{}\n{}",
+        woken(),
+        r#"{"exit":{"status":1,"stderr":"boom"}}"#
+    );
+    let played = play(&fixture, Some("sess-1"), Settings::default()).await;
+    let e = &played.events;
+    assert_eq!(
+        turn_events(e),
+        [r#"started Some("self-1")"#, r#"failed Some("self-1")"#],
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupt_for_a_turn_that_has_ended_does_nothing() {
+    // The first turn, whole; then a second, and an interrupt meant for the
+    // first arrives while the second runs.
+    let fixture = format!(
+        "{}{}",
+        include_str!("fixtures/text_turn.jsonl"),
+        r#"
+{"cmd":{"prompt":{"turn":"foreground-turn-2","text":"Again"}}}
+{"dir":"in","frame":{"type":"prompt","message":"Again"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
+{"dir":"out","frame":{"type":"agent_start"}}
+{"cmd":{"interrupt":"foreground-turn-1"}}
+{"cmd":{"thinking":"high"}}
+{"dir":"in","frame":{"type":"set_thinking_level","level":"high"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"set_thinking_level","success":true}}
+{"dir":"out","frame":{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Again."}],"stopReason":"stop"}],"willRetry":false}}
+{"dir":"out","frame":{"type":"agent_settled"}}
+{"dir":"in","frame":{"type":"get_session_stats"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_session_stats","success":true,"data":{"sessionId":"sess-1","tokens":{"input":10,"output":1,"cacheRead":0,"cacheWrite":0,"total":11}}}}
+"#
+    );
+    let played = play(&fixture, None, Settings::default()).await;
+    let e = &played.events;
+    assert_eq!(
+        turn_events(e),
+        [
+            r#"started Some("foreground-turn-1")"#,
+            r#"completed Some("foreground-turn-1")"#,
+            r#"started Some("foreground-turn-2")"#,
+            r#"completed Some("foreground-turn-2")"#
+        ],
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_while_pi_runs_its_own_run_is_queued_into_it() {
+    // The fixture's `in` line checks the prompt is a follow-up.
+    let played = play(
+        include_str!("fixtures/prompt_during_own_run.jsonl"),
+        Some("sess-1"),
+        Settings::default(),
+    )
+    .await;
+    let e = &played.events;
+    // One turn, the daemon's: pi's own run is not reported as another.
+    let started: Vec<_> = e
+        .iter()
+        .filter_map(|x| match x {
+            ProviderEvent::TurnStarted { turn, .. } => Some(turn.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, [Some("foreground-turn-1".to_string())]);
+    assert_eq!(text(e), "The build passed.");
+    assert!(matches!(
+        e.iter()
+            .rev()
+            .find(|x| !matches!(x, ProviderEvent::Exited { .. })),
+        Some(ProviderEvent::TurnCompleted { turn: Some(t), .. }) if t == "foreground-turn-1"
     ));
 }
 
@@ -518,7 +690,9 @@ async fn play_recorded(trace: &str) -> Vec<ProviderEvent> {
                     .unwrap();
             }
             // An interrupt writes clear_queue, then abort.
-            Some("clear_queue") => commands.send(Command::Interrupt).unwrap(),
+            Some("clear_queue") => commands
+                .send(Command::Interrupt { expected: None })
+                .unwrap(),
             _ => {}
         }
         let written = timeout(WAIT, launch.written.recv())
@@ -604,5 +778,99 @@ async fn settings_and_steers_reach_pi() {
             Some(ProviderEvent::TurnCompleted { usage: None, .. })
         ),
         "a pi without session stats still completes the turn"
+    );
+    assert_eq!(
+        steer_answers(&played.events),
+        vec![
+            ("m2".into(), SteerAnswer::Joined),
+            ("m2".into(), SteerAnswer::Joined),
+        ]
+    );
+}
+
+fn steer_answers(events: &[ProviderEvent]) -> Vec<(String, SteerAnswer)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::Steered { message_id, answer } => {
+                Some((message_id.clone(), answer.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_steer_meant_for_another_turn_is_not_written() {
+    let played = play(
+        r#"{"dir":"in","frame":{"type":"get_state"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"sessionId":"sess-1"}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Start"}}}
+{"dir":"in","frame":{"type":"prompt","message":"Start"}}
+{"cmd":{"steer":{"text":"nope","expected":"other-turn","id":"m-x"}}}
+{"quiet":true}
+"#,
+        None,
+        Settings::default(),
+    )
+    .await;
+    assert_eq!(
+        steer_answers(&played.events),
+        vec![("m-x".into(), SteerAnswer::TurnChanged)]
+    );
+}
+
+/// Codex's M7b review 1, Gemini's 1: a prompt pi refuses never started
+/// its turn; one it takes started once pi answers.
+#[tokio::test]
+async fn a_turn_starts_once_pi_takes_its_prompt() {
+    let played = play(
+        r#"{"dir":"in","frame":{"type":"get_state"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"sessionId":"sess-1"}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Start"}}}
+{"dir":"in","frame":{"type":"prompt","message":"Start"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"prompt","success":false,"error":"No model selected"}}
+{"cmd":{"prompt":{"turn":"foreground-turn-2","text":"Again"}}}
+{"dir":"in","frame":{"type":"prompt","message":"Again"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
+"#,
+        None,
+        Settings::default(),
+    )
+    .await;
+    let turns: Vec<String> = (played.events.iter())
+        .filter_map(|e| match e {
+            ProviderEvent::TurnStarted { turn, .. } => Some(format!("started {turn:?}")),
+            ProviderEvent::TurnFailed { turn, .. } => Some(format!("failed {turn:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        turns,
+        [
+            r#"failed Some("foreground-turn-1")"#,
+            r#"started Some("foreground-turn-2")"#
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_steer_is_refused() {
+    let played = play(
+        r#"{"dir":"in","frame":{"type":"get_state"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"sessionId":"sess-1"}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Start"}}}
+{"dir":"in","frame":{"type":"prompt","message":"Start"}}
+{"cmd":{"steer":{"text":"more","expected":"foreground-turn-1","id":"m-s"}}}
+{"dir":"in","frame":{"type":"steer","message":"more"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"steer","success":false,"error":"busy"}}
+"#,
+        None,
+        Settings::default(),
+    )
+    .await;
+    assert_eq!(
+        steer_answers(&played.events),
+        vec![("m-s".into(), SteerAnswer::Refused("busy".into()))]
     );
 }

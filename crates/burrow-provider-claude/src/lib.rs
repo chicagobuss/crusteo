@@ -16,6 +16,7 @@ pub mod tools;
 
 use std::path::{Path, PathBuf};
 
+use burrow_provider::owner_only::same_env_key;
 use burrow_provider::{
     Capabilities, Provider, ProviderError, ProviderInfo, Session as ProviderSession, SessionSpec,
 };
@@ -68,7 +69,7 @@ impl ClaudeProvider {
             version,
             cli,
             models,
-            trace_dir: burrow_provider::env::var_os("BURROW_CLAUDE_TRACE").map(PathBuf::from),
+            trace_dir: std::env::var_os("BURROW_CLAUDE_TRACE").map(PathBuf::from),
             described: std::sync::Arc::default(),
             sign_in: session::SignIn::default(),
         })
@@ -161,6 +162,7 @@ impl Provider for ClaudeProvider {
             }),
             token_file: self.sign_in.token_file.clone(),
             used_token: false,
+            mcp_config: None,
         };
         let settings = Settings {
             model: spec.model.clone(),
@@ -213,6 +215,8 @@ struct CliLauncher {
     token_file: Option<PathBuf>,
     /// Whether the last launch gave the CLI the token file's token.
     used_token: bool,
+    /// The MCP config the running CLI was given; removed with the launcher.
+    mcp_config: Option<McpConfigFile>,
 }
 
 /// What the CLI is told to sign in with, ahead of the host's own sign-in.
@@ -224,35 +228,22 @@ const KEYS_AHEAD_OF_TOKEN: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKE
 
 /// The token in `path`, trimmed. `None` when there is no file or it is
 /// empty. Refused when others than its owner can read it, as ssh refuses a
-/// private key: `chmod 600` it.
+/// private key: `chmod 600` it ([`burrow_provider::owner_only::read`]).
 pub fn read_token(path: &Path) -> Result<Option<String>, String> {
-    use std::io::Read;
-    let failed = |err: std::io::Error| format!("{}: {err}", path.display());
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(failed(err)),
-    };
-    // The file opened, not whatever is at the path by now.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = file.metadata().map_err(failed)?.permissions().mode();
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{} can be read by others than its owner; run chmod 600 on it",
-                path.display()
-            ));
-        }
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(failed)?;
-    let token = text.trim();
+    let text = burrow_provider::owner_only::read(path)?;
+    let token = text.as_deref().map(str::trim).unwrap_or_default();
     Ok((!token.is_empty()).then(|| token.to_string()))
 }
 
-/// The launch flags, as the Agent SDK builds them for Paseo's options.
-pub fn arguments(resume: Option<&str>, settings: &Settings) -> Vec<String> {
+/// The launch flags, as the Agent SDK builds them for Paseo's options. The
+/// agent's MCP servers are in the file `mcp_config` ([`McpConfigFile`]),
+/// not on the command line, where any user of the host could read their
+/// tokens.
+pub fn arguments(
+    resume: Option<&str>,
+    settings: &Settings,
+    mcp_config: Option<&Path>,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "--output-format",
         "stream-json",
@@ -299,8 +290,8 @@ pub fn arguments(resume: Option<&str>, settings: &Settings) -> Vec<String> {
     if let Some(mode) = settings.mode.as_deref().filter(|m| *m != "default") {
         args.extend(["--permission-mode".into(), mode.into()]);
     }
-    if !settings.mcp_servers.is_empty() {
-        args.extend(["--mcp-config".into(), mcp_config(&settings.mcp_servers)]);
+    if let Some(path) = mcp_config {
+        args.extend(["--mcp-config".into(), path.display().to_string()]);
     }
     if let Some(resume) = resume {
         args.push(format!("--resume={resume}"));
@@ -308,7 +299,7 @@ pub fn arguments(resume: Option<&str>, settings: &Settings) -> Vec<String> {
     args
 }
 
-/// `--mcp-config`'s inline JSON, as the Agent SDK passes it: the servers
+/// `--mcp-config`'s JSON, as the Agent SDK passes it inline: the servers
 /// join those of the user's own settings.
 fn mcp_config(servers: &[burrow_provider::McpServer]) -> String {
     let servers: serde_json::Map<String, Value> = servers
@@ -322,6 +313,40 @@ fn mcp_config(servers: &[burrow_provider::McpServer]) -> String {
         })
         .collect();
     json!({"mcpServers": servers}).to_string()
+}
+
+/// An agent's MCP config, with the tokens of its servers, in a file only its
+/// owner can read (mode 600 on Unix; on Windows the temporary folder's ACL,
+/// which in a user's profile allows only the user, SYSTEM and
+/// Administrators). It is removed when dropped: when the CLI is launched
+/// again, or its session ends.
+#[derive(Debug)]
+pub struct McpConfigFile {
+    path: PathBuf,
+}
+
+impl McpConfigFile {
+    /// Writes the config of `servers` to a new file in the temporary folder.
+    pub fn write(servers: &[burrow_provider::McpServer]) -> std::io::Result<Self> {
+        Self::write_in(&std::env::temp_dir(), servers)
+    }
+
+    fn write_in(dir: &Path, servers: &[burrow_provider::McpServer]) -> std::io::Result<Self> {
+        let name = format!("burrow-claude-mcp-{}.json", uuid::Uuid::new_v4().simple());
+        let path = dir.join(name);
+        burrow_provider::owner_only::write_new(&path, &mcp_config(servers))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// What a Claude Code session sets for its children. A Burrow started from
@@ -341,9 +366,10 @@ const PARENT_SESSION_ENV: [&str; 4] = [
 pub const ENTRYPOINT: &str = "Burrow";
 
 impl CliLauncher {
-    /// The file's token, unless the agent's own `env` names one.
+    /// The file's token, unless the agent's own `env` names one (in any
+    /// case on Windows, where that is the same variable).
     fn token(&self) -> Option<String> {
-        if self.env.iter().any(|(key, _)| key == TOKEN_ENV) {
+        if (self.env.iter()).any(|(key, _)| same_env_key(key, TOKEN_ENV)) {
             return None;
         }
         match read_token(self.token_file.as_deref()?) {
@@ -359,9 +385,9 @@ impl CliLauncher {
     /// [`TOKEN_ENV`]: from the agent's environment, else Burrow's own.
     fn key_ahead_of_token(&self) -> bool {
         KEYS_AHEAD_OF_TOKEN.iter().any(|key| {
-            let value = match self.env.iter().rev().find(|(k, _)| k == key) {
+            let value = match self.env.iter().rev().find(|(k, _)| same_env_key(k, key)) {
                 Some((_, value)) => Some(value.clone()),
-                None if self.unset.iter().any(|u| u == key) => None,
+                None if self.unset.iter().any(|u| same_env_key(u, key)) => None,
                 None => std::env::var(key).ok(),
             };
             value.is_some_and(|value| !value.trim().is_empty())
@@ -373,10 +399,11 @@ impl CliLauncher {
         resume: Option<&str>,
         settings: &Settings,
         token: Option<&str>,
+        mcp_config: Option<&Path>,
     ) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.binary);
         command
-            .args(arguments(resume, settings))
+            .args(arguments(resume, settings, mcp_config))
             .current_dir(&self.cwd)
             .env_remove("NODE_OPTIONS");
         for key in PARENT_SESSION_ENV
@@ -399,13 +426,31 @@ impl CliLauncher {
     }
 }
 
-impl Launcher for CliLauncher {
-    fn launch(&mut self, resume: Option<&str>, settings: &Settings) -> std::io::Result<Transport> {
+impl CliLauncher {
+    /// The command a launch runs, with what it is given made ready: the
+    /// token, and the MCP config's file.
+    fn prepare(
+        &mut self,
+        resume: Option<&str>,
+        settings: &Settings,
+    ) -> std::io::Result<tokio::process::Command> {
         let token = self.token();
         // A key the CLI takes ahead of the token is what a refused sign-in
         // was refused with, not the token file.
         self.used_token = token.is_some() && !self.key_ahead_of_token();
-        let command = self.command(resume, settings, token.as_deref());
+        // The last launch's config goes; this one gets its own.
+        self.mcp_config = None;
+        if !settings.mcp_servers.is_empty() {
+            self.mcp_config = Some(McpConfigFile::write(&settings.mcp_servers)?);
+        }
+        let mcp_config = self.mcp_config.as_ref().map(McpConfigFile::path);
+        Ok(self.command(resume, settings, token.as_deref(), mcp_config))
+    }
+}
+
+impl Launcher for CliLauncher {
+    fn launch(&mut self, resume: Option<&str>, settings: &Settings) -> std::io::Result<Transport> {
+        let command = self.prepare(resume, settings)?;
         let process = process::spawn(command, self.trace.as_deref())?;
         Ok(Transport {
             input: process.input,
@@ -435,8 +480,9 @@ mod tests {
             trace: None,
             token_file: None,
             used_token: false,
+            mcp_config: None,
         };
-        let command = launcher.command(None, &Settings::default(), None);
+        let command = launcher.command(None, &Settings::default(), None, None);
         let env = envs(&command);
         let get = |key: &str| env.get(key).cloned();
         assert_eq!(get("CLAUDE_CODE_ENTRYPOINT"), Some(Some(ENTRYPOINT.into())));
@@ -475,6 +521,7 @@ mod tests {
             trace: None,
             token_file: Some(file.clone()),
             used_token: false,
+            mcp_config: None,
         };
         assert_eq!(launcher.token(), None, "no file yet");
         std::fs::write(&file, "  \n").unwrap();
@@ -486,7 +533,8 @@ mod tests {
         assert_eq!(launcher.token(), None, "an empty file is no token");
         std::fs::write(&file, "a-test-token\n").unwrap();
         assert_eq!(launcher.token().as_deref(), Some("a-test-token"));
-        let command = launcher.command(None, &Settings::default(), launcher.token().as_deref());
+        let token = launcher.token();
+        let command = launcher.command(None, &Settings::default(), token.as_deref(), None);
         assert_eq!(
             envs(&command).get(TOKEN_ENV).cloned(),
             Some(Some("a-test-token".into()))
@@ -501,7 +549,30 @@ mod tests {
         }
         launcher.env = vec![(TOKEN_ENV.into(), "the-agents-own".into())];
         assert_eq!(launcher.token(), None, "the agent's env wins");
+        // On Windows a name in another case is the same variable.
+        launcher.env = vec![(TOKEN_ENV.to_lowercase(), "the-agents-own".into())];
+        assert_eq!(launcher.token().is_none(), cfg!(windows));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_in_the_agents_env_is_seen_in_any_case_where_the_platform_folds_it() {
+        let launcher = |env: Vec<(String, String)>| CliLauncher {
+            binary: PathBuf::from("claude"),
+            cwd: PathBuf::from("."),
+            env,
+            // Burrow's own environment does not count here.
+            unset: KEYS_AHEAD_OF_TOKEN.iter().map(|k| k.to_string()).collect(),
+            trace: None,
+            token_file: None,
+            used_token: false,
+            mcp_config: None,
+        };
+        assert!(!launcher(Vec::new()).key_ahead_of_token());
+        let upper = vec![("ANTHROPIC_API_KEY".to_string(), "k".to_string())];
+        assert!(launcher(upper).key_ahead_of_token());
+        let lower = vec![("anthropic_api_key".to_string(), "k".to_string())];
+        assert_eq!(launcher(lower).key_ahead_of_token(), cfg!(windows));
     }
 
     /// A `claude` that answers `--version` and, in print mode, an
@@ -606,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_servers_go_in_as_the_sdks_inline_config() {
+    fn mcp_servers_go_in_a_file_only_the_owner_reads_not_on_the_command_line() {
         let settings = Settings {
             mcp_servers: vec![burrow_provider::McpServer {
                 name: "paseo".into(),
@@ -616,18 +687,50 @@ mod tests {
             }],
             ..Settings::default()
         };
-        let args = arguments(None, &settings);
-        let at = args
-            .iter()
-            .position(|a| a == "--mcp-config")
-            .expect("the flag");
-        let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
+        let mut launcher = CliLauncher {
+            binary: PathBuf::from("claude"),
+            cwd: PathBuf::from("."),
+            env: Vec::new(),
+            unset: Vec::new(),
+            trace: None,
+            token_file: None,
+            used_token: false,
+            mcp_config: None,
+        };
+        let args = |command: &tokio::process::Command| -> Vec<String> {
+            (command.as_std().get_args())
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let first = args(&launcher.prepare(None, &settings).unwrap());
+        assert!(
+            !first.iter().any(|a| a.contains("t0ken")),
+            "no token on the command line: {first:?}"
+        );
+        let at = (first.iter().position(|a| a == "--mcp-config")).expect("the flag");
+        let path = PathBuf::from(&first[at + 1]);
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             config,
             json!({"mcpServers": {"paseo": {"type": "http", "url": "http://127.0.0.1:41234/mcp",
                 "headers": {"Authorization": "Bearer t0ken"}}}})
         );
-        assert!(!arguments(None, &Settings::default()).contains(&"--mcp-config".to_string()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "only its owner reads it");
+        }
+        // Launched again, the CLI gets a new file and the old one goes.
+        let second = args(&launcher.prepare(Some("abc"), &settings).unwrap());
+        let again = PathBuf::from(&second[at + 1]);
+        assert_ne!(again, path);
+        assert!(!path.exists(), "the last launch's file is removed");
+        assert!(again.exists());
+        // And it goes when the session does.
+        drop(launcher);
+        assert!(!again.exists(), "removed when the session ends");
+        assert!(!arguments(None, &Settings::default(), None).contains(&"--mcp-config".to_string()));
     }
 
     #[test]
@@ -639,7 +742,7 @@ mod tests {
             append_system_prompt: None,
             mcp_servers: Vec::new(),
         };
-        let args = arguments(Some("abc"), &settings);
+        let args = arguments(Some("abc"), &settings, None);
         let joined = args.join(" ");
         assert!(
             joined.starts_with("--output-format stream-json --verbose --input-format stream-json")
@@ -657,7 +760,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(
-            arguments(None, &plan)
+            arguments(None, &plan, None)
                 .join(" ")
                 .contains("--permission-mode plan")
         );

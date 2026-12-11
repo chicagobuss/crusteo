@@ -11,8 +11,10 @@ Burrow's own timeline is the buffer. Each sink has a cursor for each agent, whic
 the sink takes a batch. After the sink, the store behind it or Reef itself was down, recording
 resumes from the daemon where that sink stopped. Nothing is spooled on disk but the cursors.
 
-Recording reads only Burrow's and Paseo's timelines, so it sees agents those daemons run. It is off
-until `record.json` turns it on.
+Recording reads only Burrow's and Paseo's timelines, so it sees agents those daemons run. Your own
+sinks are off until `record.json` turns them on. Find's built-in index ([search.md](search.md)) is
+one more sink that Reef adds itself, named `search.index`, so Reef follows every agent for it
+whatever `record.json` says, unless `search.json` turns the index off.
 
 ## `record.json`
 

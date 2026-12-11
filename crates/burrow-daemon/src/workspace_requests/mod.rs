@@ -15,6 +15,7 @@
 //! workspace and takes its worktree away.
 
 mod archive;
+mod checkout;
 mod forms;
 mod projects;
 mod setup;
@@ -66,6 +67,7 @@ pub const KINDS: &[&str] = &[
     "paseo_worktree_list_request",
     "workspace_setup_status_request",
     "archive_workspace_request",
+    "checkout_status_request",
     "project.remove.request",
 ];
 
@@ -152,6 +154,10 @@ pub fn handle(
         "archive_workspace_request" => {
             let request: WorkspaceIdRequest = parse(message)?;
             Box::pin(async move { archive_workspace_request(&daemon, request).await })
+        }
+        "checkout_status_request" => {
+            let request: checkout::CheckoutStatus = parse(message)?;
+            Box::pin(checkout::checkout_status(request))
         }
         "project.remove.request" => {
             let request: ProjectIdRequest = parse(message)?;

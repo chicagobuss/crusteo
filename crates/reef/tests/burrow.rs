@@ -1,4 +1,4 @@
-//! The phone's create, relabel and delete actions against a real burrow,
+//! The phone's create, place and delete actions against a real burrow,
 //! in-process, with its echo provider: the requests Reef sends are the
 //! ones burrow serves, and what burrow pushes back is what the phone
 //! then shows.
@@ -24,24 +24,16 @@ async fn act(phone: &mut Phone, mut action: Value) -> Value {
     phone.results[&req].clone()
 }
 
-/// The labels burrow has on an agent, by name: the ids under crusteo's
-/// key, named as the phone's colours name them, once the phone has them.
-async fn labels_of(daemon: &Daemon, phone: &mut Phone, agent: &str) -> Vec<String> {
-    let value = daemon
-        .read(|store| (store.agent(agent)).and_then(|a| a.labels.get(fleet::labels::KEY).cloned()));
-    let value = value.unwrap_or_else(|| panic!("{agent} has no labels"));
-    let ids: Vec<String> = (value.strip_prefix("v1:").unwrap().split(','))
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
+/// The tier labels burrow has on an agent, t1 first, as `key=value`.
+fn tiers_of(daemon: &Daemon, agent: &str) -> Vec<String> {
+    let labels = daemon.read(|store| (store.agent(agent)).map(|a| a.labels.clone()));
+    let labels = labels.unwrap_or_else(|| panic!("{agent} is gone"));
+    let mut tiers: Vec<String> = (labels.iter())
+        .filter(|(key, _)| fleet::tiers::tier_of(key).is_some())
+        .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    phone
-        .until("the labels' names", |p| {
-            ids.iter().all(|id| p.labels[id].is_object())
-        })
-        .await;
-    ids.iter()
-        .map(|id| phone.labels[id]["name"].as_str().unwrap().to_string())
-        .collect()
+    tiers.sort();
+    tiers
 }
 
 /// The labels burrow has on an agent's workspace.
@@ -54,7 +46,7 @@ fn workspace_labels(daemon: &Daemon, agent: &str) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn create_relabel_and_delete_work_on_burrow() {
+async fn create_place_and_delete_work_on_burrow() {
     let daemon = Daemon::new(Config::ephemeral());
     daemon.agents.register(Arc::new(EchoProvider::default()));
     let running = burrow_daemon::start(daemon.clone()).await.unwrap();
@@ -101,49 +93,51 @@ async fn create_relabel_and_delete_work_on_burrow() {
         "{options}"
     );
 
-    // Create, with a label new to the host.
+    // Create, in a lane.
     let made = act(
         &mut phone,
         json!({"action": "create", "host": HOST, "provider": "echo",
-               "cwd": cwd.to_string_lossy(), "labels": ["release"],
+               "cwd": cwd.to_string_lossy(), "tiers": ["release", "notes"],
                "text": "hello", "message_id": "msg-1"}),
     )
     .await;
     assert_eq!(made["ok"], true, "{made}");
-    assert!(made.get("labels_error").is_none(), "{made}");
     let agent = made["agent"].as_str().unwrap().to_string();
     let key = format!("{HOST}/{agent}");
-    // The agent carries it; burrow's workspace labels are left alone.
-    assert_eq!(labels_of(&daemon, &mut phone, &agent).await, ["release"]);
+    // The agent carries its tiers; burrow's workspace labels are left alone.
+    assert_eq!(
+        tiers_of(&daemon, &agent),
+        ["crusteo_t1=release", "crusteo_t2=notes"]
+    );
     assert!(workspace_labels(&daemon, &agent).is_empty());
     let catalog = daemon.read(|store| serde_json::to_value(store.labels.list()).unwrap());
     assert_eq!(catalog, json!([]));
 
-    // Relabel: one on, one new, one off.
-    let relabelled = act(
+    // Move it: a new t1, and its t2 cleared, as burrow cannot remove one.
+    let moved = act(
         &mut phone,
-        json!({"action": "relabel", "host": HOST, "agent": agent,
-               "labels": ["infra", " Ops   team "]}),
+        json!({"action": "set_tiers", "host": HOST, "agent": agent,
+               "tiers": [" Ops   team "]}),
     )
     .await;
-    assert_eq!(relabelled["ok"], true, "{relabelled}");
+    assert_eq!(moved["ok"], true, "{moved}");
     assert_eq!(
-        labels_of(&daemon, &mut phone, &agent).await,
-        ["infra", "Ops team"]
+        tiers_of(&daemon, &agent),
+        ["crusteo_t1=Ops team", "crusteo_t2="]
     );
     phone
-        .until("the row's new labels", |p| {
+        .until("the row's new tiers", |p| {
             (p.views.get("all").into_iter())
                 .flat_map(|v| v.parts.iter())
-                .any(|r| r["key"] == key.as_str() && r["labels"] == json!(["infra", "Ops team"]))
+                .any(|r| r["key"] == key.as_str() && r["tiers"] == json!(["ops team"]))
         })
         .await;
-    // Reef's catalog keeps the one taken off.
-    let mut names: Vec<&str> = (phone.labels.as_object().unwrap().values())
-        .filter_map(|l| l["name"].as_str())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["Ops team", "infra", "release"]);
+    // Reef styled each value it saw.
+    phone
+        .until("the values' colours", |p| {
+            p.tiers["values"]["ops team"]["color"].is_string()
+        })
+        .await;
 
     // Delete: gone from burrow, and from the phone's list.
     let deleted = act(

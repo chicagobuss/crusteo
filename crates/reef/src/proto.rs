@@ -133,8 +133,10 @@ pub enum Grouping {
     #[default]
     None,
     Host,
+    /// By tier lane ([`fleet::tiers`]): one group per agent, its tiers.
     Label,
-    /// One group per agent, its labels together: "Billing + infra".
+    /// The same as [`Grouping::Label`], as a lane is all an agent's tiers
+    /// at once; kept so a phone's saved choice still reads.
     Combination,
     State,
     Workspace,
@@ -189,14 +191,7 @@ pub struct ListSpec {
     pub collapsed: Vec<String>,
     /// Groups shown longer than `limit`, by group key.
     pub more: BTreeMap<String, usize>,
-    /// The map's label groups raised to bands (`label:<id>`), as the
-    /// phone keeps them: their agents' lanes sit together under the label,
-    /// split by their other labels, as crusteo's Lanes bands do.
-    pub bands: Vec<String>,
 }
-
-/// The most bands a map is asked for.
-pub const BANDS_MAX: usize = 32;
 
 impl Default for ListSpec {
     fn default() -> Self {
@@ -208,7 +203,6 @@ impl Default for ListSpec {
             limit: 30,
             collapsed: Vec::new(),
             more: BTreeMap::new(),
-            bands: Vec::new(),
         }
     }
 }
@@ -248,7 +242,12 @@ pub const ACTIONS: &[&str] = &[
     "archive",
     "delete",
     "relabel",
+    "set_tiers",
     "rename",
+    "set_model",
+    "set_thinking",
+    "set_mode",
+    "switch_provider",
     "notify",
     "seen",
 ];
@@ -442,16 +441,6 @@ fn list_spec(value: &Value, limits: &Limits) -> ListSpec {
         limit: count(&value["limit"], limits.list_default, limits.list_max),
         collapsed: strings(&value["collapsed"]),
         more,
-        bands: {
-            let mut bands: Vec<String> = strings(&value["bands"])
-                .into_iter()
-                .filter(|key| key.len() > "label:".len() && key.starts_with("label:"))
-                .collect();
-            bands.sort();
-            bands.dedup();
-            bands.truncate(BANDS_MAX);
-            bands
-        },
     }
 }
 

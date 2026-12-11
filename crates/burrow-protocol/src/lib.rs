@@ -16,11 +16,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod barrier;
 pub mod codes;
 pub mod directory;
 pub mod envelope;
 pub mod hello;
 pub mod labels;
+pub mod notices;
+pub mod queue;
 pub mod reply;
 pub mod routing;
 pub mod server_info;

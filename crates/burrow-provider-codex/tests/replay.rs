@@ -9,7 +9,10 @@
 //!   `interrupt`, `respond`, `mode`, `model`, `thinking`);
 //! - `{"setup":"start"|"resume"}`: the usual handshake, ending in a new
 //!   thread `thr-1` or the resumed `thr-old`;
-//! - `{"exit":"<stderr>"}`: app-server dies.
+//! - `{"exit":"<stderr>"}`: app-server dies;
+//! - `{"pause":true}`: the adapter gets a moment to take the commands sent
+//!   so far, before app-server says more (it reads app-server first);
+//! - `{"quiet":true}`: nothing must be written in that moment.
 //!
 //! `"$ID"` in an `out` frame stands for the id of the last request the
 //! adapter wrote. Real transcripts recorded with `BURROW_CODEX_TRACE` have
@@ -18,7 +21,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use burrow_provider::{Command, ProviderEvent};
+use burrow_provider::{Command, ProviderEvent, SteerAnswer};
 use burrow_provider_codex::catalog::Catalog;
 use burrow_provider_codex::process::Output;
 use burrow_provider_codex::session::{Launcher, Session, Settings, Transport};
@@ -83,12 +86,29 @@ fn command(spec: &Value) -> Command {
             text: args["text"].as_str().unwrap().into(),
             images: Vec::new(),
         },
-        "steer" => Command::Steer {
-            message_id: "m-2".into(),
-            text: args.as_str().unwrap().into(),
-            images: Vec::new(),
+        // A string is a steer into whatever is running. An object may name
+        // the turn (`expected`) and the message (`id`).
+        "steer" => {
+            let (text, expected, message_id) = if let Some(text) = args.as_str() {
+                (text.to_string(), None, "m-2".into())
+            } else {
+                (
+                    args["text"].as_str().unwrap().into(),
+                    args["expected"].as_str().map(str::to_string),
+                    args["id"].as_str().unwrap_or("m-2").into(),
+                )
+            };
+            Command::Steer {
+                expected,
+                message_id,
+                text,
+                images: Vec::new(),
+            }
+        }
+        // A string names the turn the interrupt is for.
+        "interrupt" => Command::Interrupt {
+            expected: args.as_str().map(str::to_string),
         },
-        "interrupt" => Command::Interrupt,
         "mode" => Command::SetMode(args.as_str().unwrap().into()),
         "model" => Command::SetModel(args.as_str().map(str::to_string)),
         "thinking" => Command::SetThinking(args.as_str().map(str::to_string)),
@@ -184,6 +204,22 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
             commands.send(command(spec)).unwrap();
             continue;
         }
+        if step.get("pause").is_some() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            continue;
+        }
+        if step.get("quiet").is_some() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            while let Ok(next) = launches.try_recv() {
+                launch = Some(next);
+            }
+            if let Some(current) = launch.as_mut()
+                && let Ok(frame) = current.written.try_recv()
+            {
+                panic!("line {number}: wrote {frame} while nothing should be written");
+            }
+            continue;
+        }
         // A command may relaunch app-server; take the newest launch.
         while let Ok(next) = launches.try_recv() {
             launch = Some(next);
@@ -236,7 +272,8 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
         }
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    commands.send(Command::Shutdown).unwrap();
+    // A session that ended by itself reads no more commands.
+    let _ = commands.send(Command::Shutdown);
     timeout(WAIT, task).await.unwrap().unwrap();
     let mut events = Vec::new();
     while let Ok(event) = events_rx.try_recv() {
@@ -296,11 +333,9 @@ async fn a_text_turn_streams_once() {
                "thinkingOptionId": "medium", "modeId": "auto",
                "extra": {"collaborationMode": "Default"}})
     );
-    assert!(
-        e.iter().any(
-            |x| matches!(x, ProviderEvent::TurnStarted { turn: Some(t) } if t == "codex-turn-1")
-        )
-    );
+    assert!(e.iter().any(
+        |x| matches!(x, ProviderEvent::TurnStarted { turn: Some(t), .. } if t == "codex-turn-1")
+    ));
     assert_eq!(
         texts(&e),
         ["Hel", "lo.", "\n\n---\n\nBye.", " Done"],
@@ -401,6 +436,230 @@ async fn an_interrupt_waits_for_codex_to_name_the_turn() {
     }
 }
 
+fn turn_events(events: &[ProviderEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TurnStarted { turn, .. } => Some(format!("started {turn:?}")),
+            ProviderEvent::TurnCompleted { turn, .. } => Some(format!("completed {turn:?}")),
+            ProviderEvent::TurnCanceled { turn, .. } => Some(format!("canceled {turn:?}")),
+            ProviderEvent::TurnFailed { turn, .. } => Some(format!("failed {turn:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Codex's M7b review 1, Gemini's 1: a turn app-server refuses was never
+/// started: the daemon hears it failed, never that it started. One it
+/// takes started once `turn/start` is answered.
+#[tokio::test]
+async fn a_turn_starts_once_app_server_takes_it() {
+    let fixture = r#"
+{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"One"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"dir":"out","frame":{"id":"$ID","error":{"code":-32600,"message":"model unavailable"}}}
+{"cmd":{"prompt":{"turn":"codex-turn-2","text":"Two"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"pause":true}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-b","status":"inProgress"}}}}
+"#;
+    let e = play(fixture, None).await;
+    assert_eq!(
+        turn_events(&e),
+        [
+            r#"failed Some("codex-turn-1")"#,
+            r#"started Some("codex-turn-2")"#
+        ],
+        "{e:?}"
+    );
+}
+
+/// Codex's M7b review 21, Gemini's 2: a session that cannot open, with no
+/// prompt waiting, ends at once, in app-server's words.
+#[tokio::test]
+async fn a_session_that_cannot_open_ends_with_its_error() {
+    let refused = r#"
+{"dir":"in","frame":{"method":"initialize"}}
+{"dir":"out","frame":{"id":"$ID","error":{"code":-32600,"message":"unsupported client"}}}
+"#;
+    let e = play(refused, None).await;
+    let error = "Codex app-server refused initialize: unsupported client";
+    let exited = ProviderEvent::Exited {
+        error: Some(error.into()),
+    };
+    assert_eq!(e.last(), Some(&exited), "{e:?}");
+    let died = r#"
+{"dir":"in","frame":{"method":"initialize"}}
+{"exit":"fatal: not signed in"}
+"#;
+    let e = play(died, None).await;
+    let exited = ProviderEvent::Exited {
+        error: Some("Codex app-server exited: fatal: not signed in".into()),
+    };
+    assert_eq!(e.last(), Some(&exited), "{e:?}");
+}
+
+/// An interrupt asked for before Codex named the turn stops that turn once
+/// it is named.
+#[tokio::test]
+async fn an_interrupt_that_waits_for_the_turns_name_stops_that_turn() {
+    let fixture = r#"
+{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"Count"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"cmd":{"interrupt":"codex-turn-1"}}
+{"pause":true}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"in","frame":{"method":"turn/interrupt","params":{"threadId":"thr-1","turnId":"turn-a"}}}
+{"dir":"out","frame":{"id":"$ID","result":{}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"interrupted","error":null}}}}
+"#;
+    let e = play(fixture, None).await;
+    assert_eq!(
+        turn_events(&e),
+        [
+            r#"started Some("codex-turn-1")"#,
+            r#"canceled Some("codex-turn-1")"#
+        ],
+        "{e:?}"
+    );
+}
+
+/// An interrupt meant for a turn that has ended stops nothing: not the
+/// next turn while Codex has yet to name it, and not once it has.
+#[tokio::test]
+async fn an_interrupt_for_a_turn_that_has_ended_does_nothing() {
+    let fixture = r#"
+{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"One"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"completed","error":null}}}}
+{"cmd":{"prompt":{"turn":"codex-turn-2","text":"Two"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"cmd":{"interrupt":"codex-turn-1"}}
+{"cmd":{"steer":"more"}}
+{"pause":true}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-b","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-b","status":"inProgress"}}}}
+{"dir":"in","frame":{"method":"turn/steer","params":{"threadId":"thr-1","expectedTurnId":"turn-b"}}}
+{"dir":"out","frame":{"id":"$ID","result":{"turnId":"turn-b"}}}
+{"cmd":{"interrupt":"codex-turn-1"}}
+{"cmd":{"steer":"again"}}
+{"dir":"in","frame":{"method":"turn/steer","params":{"threadId":"thr-1","expectedTurnId":"turn-b"}}}
+{"dir":"out","frame":{"id":"$ID","result":{"turnId":"turn-b"}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-b","status":"completed","error":null}}}}
+"#;
+    // The `in` lines check that what was written next, both times, was the
+    // steer and no interrupt.
+    let e = play(fixture, None).await;
+    assert_eq!(
+        turn_events(&e),
+        [
+            r#"started Some("codex-turn-1")"#,
+            r#"completed Some("codex-turn-1")"#,
+            r#"started Some("codex-turn-2")"#,
+            r#"completed Some("codex-turn-2")"#
+        ],
+        "{e:?}"
+    );
+}
+
+/// Codex's late answer to an interrupt, that nothing was running, ends the
+/// turn the interrupt was for and no later one.
+#[tokio::test]
+async fn a_late_refusal_of_an_interrupt_does_not_end_the_next_turn() {
+    // Requests are numbered from 1: the handshake takes five, so the first
+    // turn's start is 6, its interrupt 7, and the second turn's start 8.
+    let fixture = r#"
+{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"One"}}}
+{"dir":"in","frame":{"id":6,"method":"turn/start"}}
+{"dir":"out","frame":{"id":6,"result":{"turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"inProgress"}}}}
+{"cmd":{"interrupt":"codex-turn-1"}}
+{"dir":"in","frame":{"id":7,"method":"turn/interrupt","params":{"turnId":"turn-a"}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"completed","error":null}}}}
+{"cmd":{"prompt":{"turn":"codex-turn-2","text":"Two"}}}
+{"dir":"in","frame":{"id":8,"method":"turn/start"}}
+{"dir":"out","frame":{"id":8,"result":{"turn":{"id":"turn-b","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-b","status":"inProgress"}}}}
+{"dir":"out","frame":{"id":7,"error":{"code":-32600,"message":"no active turn to interrupt"}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-b","status":"completed","error":null}}}}
+"#;
+    let e = play(fixture, None).await;
+    assert_eq!(
+        turn_events(&e),
+        [
+            r#"started Some("codex-turn-1")"#,
+            r#"completed Some("codex-turn-1")"#,
+            r#"started Some("codex-turn-2")"#,
+            r#"completed Some("codex-turn-2")"#
+        ],
+        "{e:?}"
+    );
+}
+
+/// A turn Codex starts by itself has a name of the adapter's, on its start,
+/// its rows and its end; a stop that names it ends it, and one that names
+/// another turn does not.
+#[tokio::test]
+async fn a_turn_codex_starts_by_itself_is_stopped_by_its_name() {
+    let fixture = r#"
+{"setup":"start"}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-x","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-x","itemId":"msg-1","delta":"Woke."}}}
+{"cmd":{"interrupt":"codex-turn-9"}}
+{"cmd":{"interrupt":"self-1"}}
+{"dir":"in","frame":{"method":"turn/interrupt","params":{"threadId":"thr-1","turnId":"turn-x"}}}
+{"dir":"out","frame":{"id":"$ID","result":{}}}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-x","status":"interrupted","error":null}}}}
+{"cmd":{"prompt":{"turn":"codex-turn-2","text":"Next"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+"#;
+    // The last `in` line checks one interrupt was written, not two.
+    let e = play(fixture, None).await;
+    assert!(
+        e.contains(&ProviderEvent::TurnStarted {
+            turn: Some("self-1".into()),
+            origin: burrow_provider::Origin::SelfStarted,
+        }),
+        "{e:?}"
+    );
+    // The next prompt's `turn/start` is not answered here: it has not
+    // started.
+    assert_eq!(
+        turn_events(&e),
+        [r#"started Some("self-1")"#, r#"canceled Some("self-1")"#],
+        "{e:?}"
+    );
+    assert!(
+        e.iter().any(|x| matches!(
+            x,
+            ProviderEvent::Item { turn: Some(t), item } if t == "self-1" && item["text"] == "Woke."
+        )),
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_codex_starts_by_itself_ends_with_app_server_under_its_name() {
+    let fixture = r#"
+{"setup":"start"}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-x","status":"inProgress"}}}}
+{"exit":"boom"}
+"#;
+    let e = play(fixture, None).await;
+    assert_eq!(
+        turn_events(&e),
+        [r#"started Some("self-1")"#, r#"failed Some("self-1")"#],
+        "{e:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_question_is_answered_by_header() {
     let e = play(include_str!("fixtures/question.jsonl"), None).await;
@@ -434,6 +693,63 @@ async fn a_resumed_thread_and_a_steer() {
         "a resumed thread is already known"
     );
     assert_eq!(texts(&e), ["Counting 1 2 3", " and steered"]);
+    assert_eq!(steer_answers(&e), vec![("m-2".into(), SteerAnswer::Joined)]);
+}
+
+fn steer_answers(events: &[ProviderEvent]) -> Vec<(String, SteerAnswer)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::Steered { message_id, answer } => {
+                Some((message_id.clone(), answer.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_steer_meant_for_another_turn_is_not_written() {
+    let e = play(
+        r#"{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"One"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"inProgress"}}}}
+{"cmd":{"steer":{"text":"nope","expected":"other-turn","id":"m-x"}}}
+{"quiet":true}
+"#,
+        None,
+    )
+    .await;
+    assert_eq!(
+        steer_answers(&e),
+        vec![("m-x".into(), SteerAnswer::TurnChanged)]
+    );
+    assert_eq!(turn_events(&e), ["started Some(\"codex-turn-1\")"]);
+}
+
+#[tokio::test]
+async fn a_refused_steer_does_not_start_a_turn() {
+    let e = play(
+        r#"{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"One"}}}
+{"dir":"in","frame":{"method":"turn/start"}}
+{"dir":"out","frame":{"id":"$ID","result":{"turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"inProgress"}}}}
+{"cmd":{"steer":{"text":"more","expected":"codex-turn-1","id":"m-s"}}}
+{"dir":"in","frame":{"method":"turn/steer","params":{"expectedTurnId":"turn-a"}}}
+{"dir":"out","frame":{"id":"$ID","error":{"code":-32600,"message":"in review"}}}
+{"quiet":true}
+"#,
+        None,
+    )
+    .await;
+    assert_eq!(
+        steer_answers(&e),
+        vec![("m-s".into(), SteerAnswer::Refused("in review".into()))]
+    );
+    assert_eq!(turn_events(&e), ["started Some(\"codex-turn-1\")"]);
 }
 
 #[tokio::test]
@@ -543,7 +859,9 @@ async fn play_recorded(trace: &str, resume: Option<&str>, first_turn: u64) -> Ve
                     .unwrap();
                 turn += 1;
             }
-            Some("turn/interrupt") => commands.send(Command::Interrupt).unwrap(),
+            Some("turn/interrupt") => commands
+                .send(Command::Interrupt { expected: None })
+                .unwrap(),
             None => {
                 let behavior = if frame["result"]["decision"] == "accept" {
                     "allow"
@@ -569,12 +887,17 @@ async fn play_recorded(trace: &str, resume: Option<&str>, first_turn: u64) -> Ve
         );
         if frame.get("method").is_none() {
             assert_eq!(written["result"], frame["result"], "the answer Codex got");
-        } else if frame["method"] != "thread/resume" {
+        } else if frame["method"] == "thread/resume" {
+            // A resumed thread is told where the agent works, as Paseo
+            // tells it; its other params follow the session's settings.
+            assert_eq!(written["params"]["cwd"], CWD, "what Codex got: {written}");
+        } else {
             assert_eq!(written["params"], frame["params"], "what Codex got");
         }
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    commands.send(Command::Shutdown).unwrap();
+    // A session that ended by itself reads no more commands.
+    let _ = commands.send(Command::Shutdown);
     timeout(WAIT, task).await.unwrap().unwrap();
     let mut events = Vec::new();
     while let Ok(event) = events_rx.try_recv() {

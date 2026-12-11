@@ -27,11 +27,12 @@ const PAGE: &str = include_str!("web/index.html");
 /// Set to a file to serve the page from it, read afresh on every request, so
 /// a page change shows on refresh without a rebuild.
 const PAGE_ENV: &str = "REEF_PAGE";
-/// [`PAGE_ENV`]'s name before the rename, still read for one release.
-const LEGACY_PAGE_ENV: &str = "CRUSTEO_HUB_PAGE";
 
 /// Requests bigger than this are not a phone's.
 const MAX_HEAD: usize = 16 * 1024;
+/// Most bytes of a JSON body for `/api/search`, `/api/ask`, `/api/labels`,
+/// `/api/settings`, and Burrow's `op::FIND`.
+pub(crate) const MAX_BODY: usize = 64 * 1024;
 /// Frames from a phone are small; anything bigger is refused.
 const MAX_FRAME: usize = 64 * 1024;
 /// Except a message with images, which the phone shrinks first; only once
@@ -48,6 +49,10 @@ const RELAY_MESSAGE: usize = 64 * 1024 * 1024;
 const RELAY_FRAME: usize = 16 * 1024 * 1024;
 /// Connections not yet signed in, at once; more are turned away.
 const MAX_STRANGERS: usize = 16;
+/// How long [`respond`] waits without write progress for a client to accept an
+/// answer before dropping the socket, so an unauthenticated client cannot hold
+/// a stranger slot while a slow steady reader still receives the whole response.
+const RESPOND_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Who may use Reef, and by which names it may be reached.
 #[derive(Debug, Clone)]
@@ -55,6 +60,56 @@ pub(crate) struct Gate {
     pub devices: Vec<Device>,
     pub open: bool,
     pub host_names: Vec<String>,
+}
+
+/// What the listener serves itself, beside Reef's state: Find, and the
+/// services reached through Reef.
+pub(crate) struct Services {
+    pub search: Arc<crate::search::Search>,
+    pub proxy: Arc<crate::proxy::Proxy>,
+}
+
+/// What signed-in requests to Find and the proxy may hold at once, across
+/// every client: so many requests, and so many bytes of request bodies.
+/// Each request has limits of its own; these bound them all together, so
+/// many slow ones cannot run Reef out of memory. Past them, a `503`.
+pub(crate) struct Admission {
+    requests: Arc<tokio::sync::Semaphore>,
+    bytes: Arc<tokio::sync::Semaphore>,
+}
+
+impl Admission {
+    pub fn new(requests: usize, bytes: usize) -> Self {
+        Self {
+            requests: Arc::new(tokio::sync::Semaphore::new(requests)),
+            bytes: Arc::new(tokio::sync::Semaphore::new(bytes)),
+        }
+    }
+
+    /// A place for one more request, held until it ends.
+    pub fn enter(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.requests.clone().try_acquire_owned().ok()
+    }
+
+    /// Room for a body of `bytes`, held while it is.
+    pub fn hold(&self, bytes: usize) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.bytes.try_acquire_many(u32::try_from(bytes).ok()?).ok()
+    }
+
+    /// Room for a body of `bytes`, held across tasks until dropped.
+    pub fn hold_owned(&self, bytes: usize) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()
+    }
+}
+
+impl Default for Admission {
+    /// 64 requests, and 64 MiB of bodies.
+    fn default() -> Self {
+        Self::new(64, 64 * 1024 * 1024)
+    }
 }
 
 /// A connection that has not signed in yet. It counts against
@@ -80,6 +135,7 @@ pub(crate) async fn serve(
     gate: Arc<Gate>,
     limits: Limits,
     reef: mpsc::UnboundedSender<FromServer>,
+    services: Arc<Services>,
 ) {
     let next = Arc::new(AtomicU64::new(1));
     let strangers = Arc::new(AtomicUsize::new(0));
@@ -97,10 +153,11 @@ pub(crate) async fn serve(
         let gate = gate.clone();
         let limits = limits.clone();
         let reef = reef.clone();
+        let services = services.clone();
         let conn = next.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
-            handle(stream, conn, stranger, gate, limits, reef).await;
+            handle(stream, conn, stranger, gate, limits, reef, services).await;
         });
     }
 }
@@ -160,12 +217,13 @@ fn bearer(head: &Head) -> Option<&str> {
 
 /// Whether a request may use what Reef serves over HTTP: Reef is open, or
 /// the request carries a device token. Its place is the `Authorization`
-/// header, which a log of requests does not keep; `?t=` is still read, for a
-/// desktop from before the header and for an `<img>`, which cannot send one.
+/// header, which a log of requests does not keep; only an image (`/image/`)
+/// may carry it as `?t=`, since an `<img>` cannot send a header.
 fn allowed(gate: &Gate, head: &Head) -> bool {
     gate.open
         || bearer(head).is_some_and(|token| known(&gate.devices, token))
-        || query(&head.path, "t").is_some_and(|token| known(&gate.devices, &token))
+        || (head.path.starts_with("/image/")
+            && query(&head.path, "t").is_some_and(|token| known(&gate.devices, &token)))
 }
 
 /// The name in a Host header, without its port or IPv6 brackets.
@@ -213,6 +271,7 @@ async fn handle(
     gate: Arc<Gate>,
     limits: Limits,
     reef: mpsc::UnboundedSender<FromServer>,
+    services: Arc<Services>,
 ) {
     // Read the request head; the WebSocket handshake reads it again from
     // what was buffered here.
@@ -297,6 +356,81 @@ async fn handle(
         crate::relay::pass(socket, daemon).await;
         return;
     }
+    // Find, and services reached through Reef. An ask, or an answer that
+    // streams, can take a while: once signed in, it holds no stranger's place.
+    let find = match (head.method.as_str(), path) {
+        ("POST", "/api/search") => Some(crate::search::Verb::Search),
+        ("POST", "/api/ask") => Some(crate::search::Verb::Ask),
+        _ => None,
+    };
+    let proxied = !head.upgrade && path.starts_with(crate::proxy::PREFIX);
+    if find.is_some() || proxied {
+        let mut stranger = stranger;
+        // An ask can cost, and a proxied call can change things: a page on
+        // another site may not make them, as for edits.
+        let refused = if !allowed(&gate, &head) {
+            Some(("401 Unauthorized", "Unauthorized"))
+        } else if !origin_allowed(&head) {
+            Some(("403 Forbidden", "Origin not allowed"))
+        } else {
+            None
+        };
+        if let Some((status, why)) = refused {
+            let _ = respond(&mut stream, status, "text/plain", why).await;
+            return;
+        }
+        // Out of the strangers' count, into the signed-in requests' own.
+        let admission = services.search.admission();
+        let Some(_place) = admission.enter() else {
+            let busy = "Reef is busy; try again";
+            let _ = respond(&mut stream, "503 Service Unavailable", "text/plain", busy).await;
+            return;
+        };
+        stranger.welcome();
+        let _ = match find {
+            Some(verb) => {
+                let Some(length) = head.content_length else {
+                    let _ = respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        "A body needs a Content-Length",
+                    )
+                    .await;
+                    return;
+                };
+                if length > MAX_BODY {
+                    let _ = respond(
+                        &mut stream,
+                        "413 Content Too Large",
+                        "text/plain",
+                        "The body is too big",
+                    )
+                    .await;
+                    return;
+                }
+                let Some(_held) = admission.hold(length) else {
+                    let busy = "Reef is busy; try again";
+                    let _ =
+                        respond(&mut stream, "503 Service Unavailable", "text/plain", busy).await;
+                    return;
+                };
+                match read_body(&mut stream, &buffer[end..], Some(length), &limits).await {
+                    Ok(body) => {
+                        let body = body.unwrap_or_default();
+                        services.search.serve(verb, &body, &mut stream).await
+                    }
+                    Err(problem) => respond_body_error(&mut stream, problem, &limits).await,
+                }
+            }
+            None => {
+                let (head, rest) = buffer.split_at(end);
+                let (proxy, wait) = (&services.proxy, limits.hello_timeout);
+                crate::proxy::pass(&mut stream, head, rest, proxy, wait, admission).await
+            }
+        };
+        return;
+    }
     if head.upgrade && path == "/ws" {
         if !origin_allowed(&head) {
             let _ = respond(
@@ -326,10 +460,11 @@ async fn handle(
         session(socket, conn, stranger, signed_in, gate, limits, reef).await;
         return;
     }
+    let mut stranger = stranger;
     let _ = match (head.method.as_str(), path) {
         ("GET", "/" | "/index.html") => {
-            let page = crate::legacy::var_os(PAGE_ENV, LEGACY_PAGE_ENV)
-                .and_then(|path| std::fs::read_to_string(path).ok());
+            let page =
+                std::env::var_os(PAGE_ENV).and_then(|path| std::fs::read_to_string(path).ok());
             let page = page.as_deref().unwrap_or(PAGE);
             respond(&mut stream, "200 OK", "text/html; charset=utf-8", page).await
         }
@@ -355,6 +490,7 @@ async fn handle(
                 )
                 .await
             } else {
+                stranger.welcome();
                 let body = if edit {
                     read_body(&mut stream, &buffer[end..], head.content_length, &limits).await
                 } else {
@@ -362,9 +498,7 @@ async fn handle(
                 };
                 match body {
                     Ok(edit) => labels(&mut stream, edit, &reef).await,
-                    Err(problem) => {
-                        respond(&mut stream, "400 Bad Request", "text/plain", problem).await
-                    }
+                    Err(problem) => respond_body_error(&mut stream, problem, &limits).await,
                 }
             }
         }
@@ -389,16 +523,15 @@ async fn handle(
                 )
                 .await
             } else {
+                stranger.welcome();
                 let body = if edit {
                     read_body(&mut stream, &buffer[end..], head.content_length, &limits).await
                 } else {
                     Ok(None)
                 };
                 match body {
-                    Ok(edit) => settings(&mut stream, edit, &reef).await,
-                    Err(problem) => {
-                        respond(&mut stream, "400 Bad Request", "text/plain", problem).await
-                    }
+                    Ok(edit) => settings(&mut stream, edit, &reef, &services).await,
+                    Err(problem) => respond_body_error(&mut stream, problem, &limits).await,
                 }
             }
         }
@@ -412,6 +545,7 @@ async fn handle(
                 )
                 .await
             } else {
+                stranger.welcome();
                 hosts(&mut stream, &reef).await
             }
         }
@@ -425,6 +559,7 @@ async fn handle(
                 )
                 .await
             } else {
+                stranger.welcome();
                 image(&mut stream, &p["/image/".len()..], &reef).await
             }
         }
@@ -432,11 +567,39 @@ async fn handle(
     };
 }
 
-async fn respond(
+async fn write_all_idle(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    wait: std::time::Duration,
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let written = match timeout(wait, stream.write(data)).await {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the client stopped reading",
+                ));
+            }
+        };
+        data = &data[written..];
+    }
+    Ok(())
+}
+
+async fn respond_with_wait(
     stream: &mut TcpStream,
     status: &str,
     content_type: &str,
     body: &str,
+    wait: std::time::Duration,
 ) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
@@ -444,9 +607,24 @@ async fn respond(
          Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
-    stream.shutdown().await
+    write_all_idle(stream, head.as_bytes(), wait).await?;
+    write_all_idle(stream, body.as_bytes(), wait).await?;
+    match timeout(wait, stream.shutdown()).await {
+        Ok(done) => done,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the client stopped reading",
+        )),
+    }
+}
+
+pub(crate) async fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    respond_with_wait(stream, status, content_type, body, RESPOND_WAIT).await
 }
 
 /// One value from a path's query string, percent-decoded: the page encodes
@@ -483,25 +661,36 @@ fn known(devices: &[Device], token: &str) -> bool {
     !token.is_empty() && devices.iter().any(|d| same(&d.token, token))
 }
 
+/// Total deadline for reading a request body of `length` bytes: at least
+/// `base`, plus 1 s per 64 KiB so steady large uploads succeed while trickling
+/// clients remain bounded.
+pub(crate) fn body_deadline(base: std::time::Duration, length: usize) -> tokio::time::Instant {
+    let extra = std::time::Duration::from_secs((length / (64 * 1024)) as u64);
+    tokio::time::Instant::now() + base + extra
+}
+
 /// A request body of `length` bytes as JSON, from what was read with the
-/// head (`read`) and the rest of the stream.
+/// head (`read`) and the rest of the stream, bounded by an idle read timeout
+/// and a total deadline scaled by `length`.
 async fn read_body(
     stream: &mut TcpStream,
     read: &[u8],
     length: Option<usize>,
     limits: &Limits,
 ) -> Result<Option<Value>, &'static str> {
-    const MAX_BODY: usize = 64 * 1024;
     let length = length.ok_or("A body needs a Content-Length")?;
     if length > MAX_BODY {
         return Err("The body is too big");
     }
+    let deadline = body_deadline(limits.hello_timeout, length);
     let mut body = read.to_vec();
     let mut chunk = [0u8; 4096];
     while body.len() < length {
-        let n = match timeout(limits.hello_timeout, stream.read(&mut chunk)).await {
+        let step = (tokio::time::Instant::now() + limits.hello_timeout).min(deadline);
+        let n = match tokio::time::timeout_at(step, stream.read(&mut chunk)).await {
             Ok(Ok(n)) if n > 0 => n,
-            _ => return Err("The body ended early"),
+            Ok(_) => return Err("The body ended early"),
+            Err(_) => return Err("The body timed out"),
         };
         body.extend_from_slice(&chunk[..n]);
     }
@@ -509,6 +698,27 @@ async fn read_body(
     serde_json::from_slice(&body)
         .map(Some)
         .map_err(|_| "The body is not JSON")
+}
+
+async fn respond_body_error(
+    stream: &mut TcpStream,
+    problem: &'static str,
+    limits: &Limits,
+) -> std::io::Result<()> {
+    let status = match problem {
+        "The body is too big" => "413 Content Too Large",
+        "The body timed out" => "408 Request Timeout",
+        _ => "400 Bad Request",
+    };
+    match timeout(
+        limits.hello_timeout,
+        respond(stream, status, "text/plain", problem),
+    )
+    .await
+    {
+        Ok(done) => done,
+        Err(_) => Ok(()),
+    }
 }
 
 /// `/api/labels`: the catalog, after `edit` if one came, as JSON.
@@ -527,18 +737,25 @@ async fn labels(
     }
 }
 
-/// `/api/settings`: Reef's settings, after an edit if one came, as JSON.
+/// `/api/settings`: Reef's settings, after an edit if one came, as JSON;
+/// with what Find offers (whether there is Ask, and which backends) and the
+/// proxy's targets, which are Reef's config and not edited here.
 async fn settings(
     stream: &mut TcpStream,
     edit: Option<Value>,
     reef: &mpsc::UnboundedSender<FromServer>,
+    services: &Services,
 ) -> std::io::Result<()> {
     let (reply, answer) = tokio::sync::oneshot::channel();
     if reef.send(FromServer::Settings { edit, reply }).is_err() {
         return respond(stream, "503 Service Unavailable", "text/plain", "Stopping").await;
     }
     match answer.await {
-        Ok(answer) => respond(stream, "200 OK", "application/json", &answer.to_string()).await,
+        Ok(mut answer) => {
+            answer["search"] = services.search.advertise();
+            answer["proxy"] = serde_json::json!(services.proxy.names());
+            respond(stream, "200 OK", "application/json", &answer.to_string()).await
+        }
         Err(_) => respond(stream, "503 Service Unavailable", "text/plain", "Stopping").await,
     }
 }
@@ -739,8 +956,15 @@ async fn session<S>(
             Message::Text(text) => {
                 let mut message = proto::parse_or_invalid(text.as_str(), &limits);
                 if text.len() > MAX_FRAME && !carries_images(&message) {
+                    // With its req, so the phone's waiting button lets go.
+                    let req = match &message {
+                        ClientMsg::Action { req, .. } | ClientMsg::Invalid { req, .. } => {
+                            req.clone()
+                        }
+                        _ => None,
+                    };
                     message = ClientMsg::Invalid {
-                        req: None,
+                        req,
                         problem: "frame too big".into(),
                     };
                 }
@@ -762,7 +986,7 @@ async fn session<S>(
 /// Whether a frame is a message with images, the one kind allowed to be big.
 fn carries_images(message: &ClientMsg) -> bool {
     matches!(message, ClientMsg::Action { action, body, .. }
-        if matches!(action.as_str(), "send" | "steer")
+        if matches!(action.as_str(), "send" | "steer" | "switch_provider")
             && body["images"].as_array().is_some_and(|images| !images.is_empty()))
 }
 
@@ -868,9 +1092,9 @@ mod tests {
 
         let closed = gate(false);
         assert!(allowed(&closed, &head("/api/hosts", Some("Bearer tok+/="))));
-        // The query still does, percent-encoded as a desktop sends it.
-        assert!(allowed(&closed, &head("/api/hosts?t=tok%2B%2F%3D", None)));
+        // An image may carry it in the query, percent-encoded; the API may not.
         assert!(allowed(&closed, &head("/image/ab?t=tok%2B%2F%3D", None)));
+        assert!(!allowed(&closed, &head("/api/hosts?t=tok%2B%2F%3D", None)));
         // Either one right is enough; neither right, or none, is not.
         assert!(allowed(
             &closed,
@@ -928,20 +1152,30 @@ mod tests {
     }
 
     /// The page is plain script with no test runner, so this only checks
-    /// that the move of the old storage keys comes before anything reads
-    /// the new ones, and that nothing else uses the old ones.
+    /// that it is Skiff's and keeps nothing under the old `hub-` keys.
     #[test]
-    fn skiff_moves_the_hub_pages_storage_before_reading_it() {
-        let moved = PAGE
-            .find(r#"[["hub-prefs", "skiff-prefs"], ["hub-token", "skiff-token"]]"#)
-            .expect("the old keys are moved");
+    fn skiff_keeps_its_storage_under_its_own_names() {
         for key in [r#"getItem("skiff-prefs")"#, r#"getItem("skiff-token")"#] {
-            let read = PAGE.find(key).expect(key);
-            assert!(moved < read, "{key} is read before the move");
+            assert!(PAGE.contains(key), "{key}");
         }
-        assert_eq!(PAGE.matches("\"hub-prefs\"").count(), 1);
-        assert_eq!(PAGE.matches("\"hub-token\"").count(), 1);
+        assert!(!PAGE.contains("\"hub-prefs\"") && !PAGE.contains("\"hub-token\""));
         assert!(PAGE.contains("<title>Skiff</title>"));
+    }
+
+    #[test]
+    fn signed_in_requests_and_their_bodies_are_bounded_together() {
+        let admission = Admission::new(1, 10);
+        let first = admission.enter();
+        assert!(first.is_some());
+        assert!(admission.enter().is_none(), "one at a time");
+        drop(first);
+        assert!(admission.enter().is_some(), "free again once it ends");
+        let held = admission.hold(8);
+        assert!(held.is_some());
+        assert!(admission.hold(3).is_none(), "past the bytes");
+        drop(held);
+        assert!(admission.hold(10).is_some());
+        assert!(admission.hold(11).is_none());
     }
 
     #[test]
@@ -950,5 +1184,61 @@ mod tests {
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "ab"));
         assert!(!same("", "a"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    // Windows loopback buffers even the silent reader's 64 MB, so the write
+    // never stalls and there is no timeout to see.
+    #[cfg_attr(windows, ignore = "loopback sends do not block on Windows")]
+    async fn respond_waits_per_write_not_on_the_whole_body() {
+        let listen_sock = tokio::net::TcpSocket::new_v4().unwrap();
+        listen_sock.set_send_buffer_size(16 * 1024).unwrap();
+        listen_sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listen_sock.listen(16).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = "x".repeat(512 * 1024);
+        let wait = std::time::Duration::from_millis(500);
+
+        // Slow steady reader: takes > 800 ms total (> wait), still gets the whole body.
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(16 * 1024).unwrap();
+        let (server_res, client_res) = tokio::join!(
+            async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                respond_with_wait(&mut stream, "200 OK", "text/plain", &body, wait).await
+            },
+            async {
+                let mut client = sock.connect(addr).await.unwrap();
+                let mut received = Vec::new();
+                let mut buf = [0u8; 16 * 1024];
+                for _ in 0..20 {
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    let n = client.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buf[..n]);
+                }
+                client.read_to_end(&mut received).await.unwrap();
+                received
+            }
+        );
+        server_res.unwrap();
+        let text = String::from_utf8(client_res).unwrap();
+        let (_, recv_body) = text.split_once("\r\n\r\n").unwrap();
+        assert_eq!(recv_body.len(), body.len());
+
+        // Silent reader: never reads, so respond times out promptly.
+        let huge_body = "x".repeat(64 * 1024 * 1024);
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_recv_buffer_size(16 * 1024).unwrap();
+        let _client = sock.connect(addr).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = respond_with_wait(&mut stream, "200 OK", "text/plain", &huge_body, wait)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_millis(800));
     }
 }

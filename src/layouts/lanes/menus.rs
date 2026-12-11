@@ -1,7 +1,6 @@
-//! Context menus and tooltips for cards, workspaces, lanes and bands.
+//! Context menus and tooltips for cards, workspaces and lanes.
 
 use fleet::HostId;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use fleet::lanes::{Lane, LaneCard, LaneGrouping, LaneKind};
@@ -103,10 +102,9 @@ fn rows_tooltip(rows: Vec<(&str, String)>, window: &mut Window, cx: &mut App) ->
     .build(window, cx)
 }
 
-/// The tooltip on a lane's name: the name in full, and for a label lane
-/// which hosts define each label and where its workspaces are. Paseo keeps
-/// only a label's name and colour, not who made it or when. Read when
-/// shown, so it is never stale.
+/// The tooltip on a lane's name: the name in full, for a tier lane each of
+/// its tiers as the label agents carry, and where its workspaces are. Read
+/// when shown, so it is never stale.
 pub(super) fn lane_title_tooltip(
     core: &Core,
     lane: &Rc<Lane>,
@@ -116,46 +114,18 @@ pub(super) fn lane_title_tooltip(
         let fleet = &core.store.read(cx).fleet;
         let mut rows: Vec<(&str, String)> = Vec::new();
         match lane.kind {
-            LaneKind::Label | LaneKind::Combination if fleet.labels.is_some() => {
-                // Reef keeps these labels; agents carry them.
-                let single = lane.label_keys.len() == 1;
-                rows.push((if single { "Label" } else { "Labels" }, lane.title.clone()));
-                rows.push(("Kept by", "Reef".to_string()));
-            }
-            LaneKind::Label | LaneKind::Combination => {
-                let single = lane.label_keys.len() == 1;
-                rows.push((if single { "Label" } else { "Labels" }, lane.title.clone()));
-                for (ix, key) in lane.label_keys.iter().enumerate() {
-                    // One "Defined on" heads the rows for all the labels.
-                    let label = if ix == 0 { "Defined on" } else { "" };
-                    let hosts: Vec<&str> = fleet
-                        .hosts
-                        .iter()
-                        .filter(|host| {
-                            host.directory
-                                .labels
-                                .iter()
-                                .any(|def| fleet::directory::label_key(&def.name) == *key)
-                        })
-                        .map(|host| host.name())
-                        .collect();
-                    let hosts = if hosts.is_empty() {
-                        "no host".to_string()
-                    } else {
-                        hosts.join(", ")
-                    };
-                    if single {
-                        rows.push((label, hosts));
-                    } else {
-                        let name = fleet
-                            .hosts
-                            .iter()
-                            .flat_map(|host| &host.directory.labels)
-                            .find(|def| fleet::directory::label_key(&def.name) == *key)
-                            .map_or(key.as_str(), |def| def.name.as_str());
-                        rows.push((label, format!("{name}: {hosts}")));
-                    }
+            LaneKind::Label => {
+                rows.push(("Lane", lane.title.clone()));
+                // One "Labels" heads the rows for all the tiers.
+                for (tier, value) in lane.path.iter().enumerate() {
+                    let label = if tier == 0 { "Labels" } else { "" };
+                    let value = value.as_deref().unwrap_or("(none)");
+                    rows.push((label, format!("{}={value}", fleet::tiers::key(tier + 1))));
                 }
+            }
+            LaneKind::Unplaced => {
+                rows.push(("Lane", lane.title.clone()));
+                rows.push(("Labels", "no crusteo_t1, t2 or t3".into()));
             }
             _ => rows.push(("Lane", lane.title.clone())),
         }
@@ -317,6 +287,57 @@ impl Lanes {
                     }
                 }),
             );
+            // Its agents in this lane to another, by their tiers: the picker
+            // opens under the box's tag button, following the first card.
+            let here: Vec<&str> = (lane.cards.iter())
+                .filter(|card| {
+                    card.host == host && card.workspace_id.as_deref() == Some(workspace.as_str())
+                })
+                .map(|card| card.agent_id.as_str())
+                .collect();
+            let menu = match here.first() {
+                Some(first) => menu.item(
+                    PopupMenuItem::new(if here.len() == 1 {
+                        "Move this agent to another lane…"
+                    } else {
+                        "Move these agents to another lane…"
+                    })
+                    .on_click({
+                        let (board, lane_key, host, workspace, first) = (
+                            board.clone(),
+                            lane.key.clone(),
+                            host.clone(),
+                            workspace.clone(),
+                            first.to_string(),
+                        );
+                        // Once the menu has closed and given the board its
+                        // focus back, so the picker keeps it.
+                        move |_, window, cx| {
+                            let (board, lane_key, host, workspace, first) = (
+                                board.clone(),
+                                lane_key.clone(),
+                                host.clone(),
+                                workspace.clone(),
+                                first.clone(),
+                            );
+                            window.defer(cx, move |window, cx| {
+                                let _ = board.update(cx, |board, cx| {
+                                    board.open_box_picker(
+                                        &lane_key,
+                                        &host,
+                                        Some(&first),
+                                        relabel::Picking::Box,
+                                        &workspace,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            });
+                        }
+                    }),
+                ),
+                None => menu,
+            };
             // Where the box sits, and the order of its cards.
             let key = workspace_key(&host, &workspace);
             let (pinned, ordered) = {
@@ -404,9 +425,6 @@ impl Lanes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.core.nav.read(cx).lane_grouping == LaneGrouping::Label {
-            return self.open_band_menu(lane, position, window, cx);
-        }
         if self.core.nav.read(cx).lane_grouping != LaneGrouping::Project {
             return;
         }
@@ -430,78 +448,6 @@ impl Lanes {
         let core = self.core.clone();
         let menu = PopupMenu::build(window, cx, move |menu, _, cx| {
             crate::widgets::remove_project::menu_items(menu, &core, &projects, cx)
-        });
-        let _dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
-            this.card_menu = None;
-            this.focus.focus(window, cx);
-            cx.notify();
-        });
-        self.card_menu = Some(CardMenu {
-            position,
-            menu,
-            _dismiss,
-        });
-        cx.notify();
-    }
-
-    /// Grouped by label, a lane's menu shows each of its labels as a band,
-    /// or stops showing its band.
-    fn open_band_menu(
-        &mut self,
-        lane: &Rc<Lane>,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The lane keys of its labels, named: a label's lane is keyed as
-        // bands keep it; a combination's members by the catalog.
-        let fleet = &self.core.store.read(cx).fleet;
-        let banded: BTreeSet<&str> = (lane.band.iter())
-            .flat_map(|band| band.labels.iter().map(String::as_str))
-            .collect();
-        let mut offers: Vec<(String, String)> = Vec::new();
-        if lane.kind == LaneKind::Label && lane.band.is_none() {
-            offers.push((lane.key.clone(), lane.title.clone()));
-        } else {
-            for key in &lane.label_keys {
-                if banded.contains(key.as_str()) {
-                    continue;
-                }
-                let name = (fleet.labels.as_ref())
-                    .and_then(|catalog| catalog.get(&fleet::labels::LabelId::new(key)))
-                    .map_or_else(|| key.clone(), |label| label.name.clone());
-                offers.push((key.clone(), name));
-            }
-        }
-        let band = lane.band.clone();
-        if offers.is_empty() && band.is_none() {
-            return;
-        }
-        let nav = self.core.nav.clone();
-        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
-            for (key, name) in &offers {
-                let (nav, key) = (nav.clone(), key.clone());
-                menu = menu.item(PopupMenuItem::new(format!("Show {name} as band")).on_click(
-                    move |_, _, cx| {
-                        nav.update(cx, |nav, cx| nav.set_lane_band(&key, true, cx));
-                    },
-                ));
-            }
-            if let Some(band) = &band {
-                let (nav, labels) = (nav.clone(), band.labels.clone());
-                menu = menu.item(
-                    PopupMenuItem::new(format!("Stop showing {} as band", band.title)).on_click(
-                        move |_, _, cx| {
-                            nav.update(cx, |nav, cx| {
-                                for label in &labels {
-                                    nav.set_lane_band(label, false, cx);
-                                }
-                            });
-                        },
-                    ),
-                );
-            }
-            menu
         });
         let _dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
             this.card_menu = None;

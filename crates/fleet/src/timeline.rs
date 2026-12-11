@@ -107,6 +107,31 @@ pub enum ItemKind {
         trigger: Option<String>,
         pre_tokens: Option<u64>,
     },
+    /// Paseo 0.19's `provider_switch`: the chat moved to another provider
+    /// here, carrying `carried` rows of its history (None when the host did
+    /// not say) and cut short when `truncated`.
+    ProviderSwitch {
+        from: String,
+        to: String,
+        from_model: Option<String>,
+        to_model: Option<String>,
+        carried: Option<u64>,
+        truncated: bool,
+    },
+}
+
+/// A provider switch as a chat shows it: `claude → codex · 42 items
+/// carried`, "(cut)" when the history handed over was cut short.
+pub fn switch_label(from: &str, to: &str, carried: Option<u64>, truncated: bool) -> String {
+    let mut label = format!("{from} → {to}");
+    if let Some(carried) = carried {
+        let noun = if carried == 1 { "item" } else { "items" };
+        label.push_str(&format!(" · {carried} {noun} carried"));
+        if truncated {
+            label.push_str(" (cut)");
+        }
+    }
+    label
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -314,7 +339,8 @@ impl Timeline {
         self.revision += 1;
     }
 
-    /// The send failed: drop the optimistic row if it was never echoed.
+    /// The send failed, or waits in the host's queue (shown there): drop the
+    /// optimistic row if it was never echoed.
     pub fn remove_local_user(&mut self, client_message_id: &str) {
         if self.pending_sends.remove(client_message_id) {
             self.tail.retain(|item| item.id != client_message_id);
@@ -638,11 +664,21 @@ impl Timeline {
             finalize_thoughts(&mut self.head);
             return;
         }
-        // A prompt in an agent message's envelope is shown as 0.12 shows it.
-        let projected = (event["item"]["type"] == "user_message")
-            .then(|| crate::agent_messages::project_user_message(&event["item"]))
-            .flatten();
-        let item = projected.as_ref().unwrap_or(&event["item"]);
+        // A prompt made of marked messages is shown as Paseo shows it: one
+        // item per message, a batch's several in order.
+        if event["item"]["type"] == "user_message"
+            && event["projected"] != true
+            && let Some(items) = crate::agent_messages::project_user_messages(&event["item"])
+        {
+            for item in items {
+                let mut event = event.clone();
+                event["item"] = item;
+                event["projected"] = true.into();
+                self.reduce(&event, timestamp, source, cursor.clone());
+            }
+            return;
+        }
+        let item = &event["item"];
         let item_type = item["type"].as_str().unwrap_or_default();
         let turn_id = event["turnId"].as_str().map(str::to_string);
         let provider = event["provider"].as_str().unwrap_or_default();
@@ -662,6 +698,7 @@ impl Timeline {
                 | "error"
                 | "notification"
                 | "compaction"
+                | "provider_switch"
         );
 
         if known && !self.head.is_empty() {
@@ -761,6 +798,24 @@ impl Timeline {
                     kind: ItemKind::Notification {
                         level: item["level"].as_str().unwrap_or("info").to_string(),
                         message: item["message"].as_str().unwrap_or_default().to_string(),
+                    },
+                });
+                finalize_thoughts(&mut self.tail);
+            }
+            "provider_switch" => {
+                let text = |key: &str| item[key].as_str().map(str::to_string);
+                let id = self.local_id("switch");
+                self.tail.push(Item {
+                    id,
+                    turn_id: turn_id.clone(),
+                    timestamp: timestamp.to_string(),
+                    kind: ItemKind::ProviderSwitch {
+                        from: text("fromProvider").unwrap_or_default(),
+                        to: text("toProvider").unwrap_or_default(),
+                        from_model: text("fromModel"),
+                        to_model: text("toModel"),
+                        carried: item["context"]["includedItems"].as_u64(),
+                        truncated: item["context"]["truncated"].as_bool().unwrap_or(false),
                     },
                 });
                 finalize_thoughts(&mut self.tail);
@@ -1024,7 +1079,7 @@ impl Timeline {
                 .or_else(|| item["error"].as_str().map(|s| Value::String(s.to_string()))),
             detail,
             metadata: item["metadata"].as_object().cloned().unwrap_or_default(),
-            agent_message: AgentMessage::from_wire(&item["agentMessage"]).map(Box::new),
+            agent_message: AgentMessage::from_call(item).map(Box::new),
         };
         let item_id = format!("agent_tool_{identity}");
         if let Some(existing) = self
@@ -1531,6 +1586,76 @@ mod tests {
         // A notice starts no turn of the user's, but its own.
         let items: Vec<_> = tl.items().collect();
         assert_eq!(turn_starts(&items), [0, 1, 2]);
+    }
+
+    /// Paseo 0.19 marks each message of a batch with a trailing marker, and
+    /// a replayed history has the batch as one prompt: it shows as one item
+    /// per message, in order.
+    #[test]
+    fn a_replayed_batch_of_marked_messages_is_each_its_own_item() {
+        let mut tl = Timeline::default();
+        tl.apply_page(&json!({"direction": "tail", "epoch": "e", "window": {"maxSeq": 1},
+            "startCursor": {"seq": 1}, "endCursor": {"seq": 1}, "entries": [
+            {"turnId": "t1", "timestamp": "t", "seqStart": 1, "seqEnd": 1,
+             "item": {"type": "user_message", "messageId": "u1", "text":
+                "Check it\n\n<paseo-message kind=\"agent-message\" message-id=\"m1\" \
+                 source-agent-id=\"p1\" source-agent-title=\"planner\" length=\"8\"/>\n\n\
+                 and <this>\n\n<paseo-message kind=\"user-message\" message-id=\"c1\" length=\"10\"/>"}},
+        ]}));
+        let kinds: Vec<_> = tl.items().map(|item| &item.kind).collect();
+        assert_eq!(kinds.len(), 2, "{kinds:?}");
+        let ItemKind::Tool(first) = kinds[0] else {
+            panic!("{:?}", kinds[0])
+        };
+        let message = first.agent_message.as_ref().unwrap();
+        assert_eq!(
+            (message.sender_id.as_str(), message.text.as_str()),
+            ("p1", "Check it")
+        );
+        assert!(
+            matches!(kinds[1], ItemKind::User { text, .. } if text == "and <this>"),
+            "{:?}",
+            kinds[1]
+        );
+    }
+
+    /// Paseo 0.19's `provider_switch` row is a switch in the chat, between
+    /// what the old provider said and what the new one says.
+    #[test]
+    fn a_provider_switch_is_its_own_item() {
+        let mut tl = Timeline::default();
+        let entry = |seq: u64, turn: &str, item: Value| json!({"item": item, "turnId": turn, "timestamp": "t", "seqStart": seq, "seqEnd": seq});
+        tl.apply_page(&json!({"direction": "tail", "epoch": "e", "window": {"maxSeq": 3},
+            "startCursor": {"seq": 1}, "endCursor": {"seq": 3}, "entries": [
+            entry(1, "t1", json!({"type": "assistant_message", "text": "Done on Claude."})),
+            entry(2, "t2", json!({"type": "provider_switch", "fromProvider": "claude",
+                "toProvider": "codex", "fromModel": "opus", "toModel": null,
+                "fromSessionId": "s1", "toSessionId": null,
+                "context": {"includedItems": 42, "truncated": true, "charCount": 900,
+                            "budgetChars": 100000, "omittedReasons": ["tail_window_limit"]}})),
+            entry(3, "t2", json!({"type": "assistant_message", "text": "Picking up on Codex."})),
+        ]}));
+        let kinds: Vec<_> = tl.items().map(|item| &item.kind).collect();
+        assert_eq!(kinds.len(), 3, "{kinds:?}");
+        assert_eq!(
+            kinds[1],
+            &ItemKind::ProviderSwitch {
+                from: "claude".into(),
+                to: "codex".into(),
+                from_model: Some("opus".into()),
+                to_model: None,
+                carried: Some(42),
+                truncated: true,
+            }
+        );
+        assert_eq!(
+            switch_label("claude", "codex", Some(42), true),
+            "claude → codex · 42 items carried (cut)"
+        );
+        assert_eq!(
+            switch_label("claude", "codex", None, false),
+            "claude → codex"
+        );
     }
 
     #[test]

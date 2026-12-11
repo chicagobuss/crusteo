@@ -120,7 +120,26 @@ pub fn bind_keys(cx: &mut App) {
             crate::layouts::lanes::FindOnBoard,
             Some("Lanes > Input"),
         ),
+        // Ask, on the same board, a question after a `?`.
+        KeyBinding::new("secondary-shift-f", crate::layouts::lanes::AskOnBoard, app),
+        KeyBinding::new(
+            "secondary-shift-f",
+            crate::layouts::lanes::AskOnBoard,
+            Some("Lanes > Input"),
+        ),
         KeyBinding::new("secondary-/", ShowHelp, app),
+        // Must be bindings, not a key handler: gpui-base's root binds Tab to
+        // focus-next, and bindings dispatch before key-down handlers.
+        KeyBinding::new(
+            "tab",
+            crate::layouts::lanes::FindSwitchSide,
+            Some("LanesFind > Input"),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            crate::layouts::lanes::FindSwitchSide,
+            Some("LanesFind > Input"),
+        ),
     ]);
 }
 
@@ -1558,6 +1577,12 @@ impl Render for Shell {
         let panel = open_panel
             .as_deref()
             .and_then(|id| self.core.extensions.read(cx).panel(id).cloned());
+        // It docks on the side it asks for: left of the layout, or between
+        // the layout and docked History.
+        let (left_panel, panel) = match panel {
+            Some(panel) if panel.side() == Side::Left => (Some(panel), None),
+            panel => (None, panel),
+        };
         // Docked History, no wider than the window lets it be now.
         let (history_docked, history_width) = {
             let nav = self.core.nav.read(cx);
@@ -1652,6 +1677,24 @@ impl Render for Shell {
                         && let Some(view) = this.views.get("lanes")
                     {
                         crate::layouts::lanes::open_find(view, window, cx);
+                    }
+                }),
+            )
+            // Ask goes to the board, which it opens to.
+            .on_action(
+                cx.listener(|this, _: &crate::layouts::lanes::AskOnBoard, window, cx| {
+                    if this.core.nav.read(cx).layout != "lanes" {
+                        this.core.nav.update(cx, |nav, cx| {
+                            nav.layout = "lanes".into();
+                            nav.save();
+                            cx.notify();
+                        });
+                    }
+                    // Lanes' view is built the first time it is drawn. Build
+                    // it now, so the first press opens Ask as well.
+                    let _ = this.current_layout(window, cx);
+                    if let Some(view) = this.views.get("lanes") {
+                        crate::layouts::lanes::open_ask(view, window, cx);
                     }
                 }),
             )
@@ -1779,6 +1822,18 @@ impl Render for Shell {
                                 this.core.nav.update(cx, |nav, _| nav.save());
                                 cx.notify();
                             }),
+                        )
+                    })
+                    .when_some(left_panel, |row, panel| {
+                        row.child(
+                            div()
+                                .w(px(420.))
+                                .h_full()
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(p.border)
+                                .overflow_hidden()
+                                .child(panel.view().cached_fill()),
                         )
                     })
                     .child(div().flex_1().min_w(px(0.)).h_full().map(|slot| {

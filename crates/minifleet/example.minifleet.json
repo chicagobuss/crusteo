@@ -1,0 +1,17 @@
+{
+  "reef": "http://192.0.2.10:6798",
+  "cwd": "/tmp",
+  "inboxQuietMs": 1000,
+  "inboxCapMs": 10000,
+  "hosts": {
+    "alpha": {
+      "restart": "echo restart alpha",
+      "stop": "echo stop alpha",
+      "start": "echo start alpha"
+    },
+    "beta": {},
+    "gamma": {
+      "cwd": "/tmp"
+    }
+  }
+}

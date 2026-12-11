@@ -16,7 +16,7 @@ use fleet::sync::{Bootstrap, HostSync, Loaded, Step};
 use fleet::timeline::Follow;
 use fleet::{Connection, Fleet, HostConfig, HostId};
 use gpui_kit::gpui::{App, AppContext, Context, Entity, EventEmitter, Task};
-use paseo_client::{Client, Config, ConnState, Event};
+use paseo_client::{Client, Config, ConnState, Event, LinkHealth};
 use serde_json::Value;
 
 mod actions;
@@ -173,6 +173,12 @@ pub struct FleetStore {
     /// comes ([fleet::cli_watch]), and whether a flush is already waiting.
     pub cli_watch: fleet::cli_watch::Watch,
     cli_flush_scheduled: bool,
+    /// Answers to permissions and questions the daemon refused, by host and
+    /// request id, with its reason, for the card that sent them.
+    refused_answers: HashMap<(HostId, String), String>,
+    /// `agent.queue.update`s that came before their subscription's sync
+    /// response was applied, by host; see [`Self::on_queue_update`].
+    early_queue_updates: std::collections::VecDeque<(HostId, Value)>,
     /// The fleet is `CRUSTEO_STRESS`'s, so a conversation opened starts
     /// with a short made-up exchange instead of asking a daemon.
     stress: bool,
@@ -192,6 +198,9 @@ pub struct FleetStore {
     pub images: crate::app::images::ImageCache,
     /// In reef mode, the Reef the hosts come from and how the last ask went.
     pub reef: Option<ReefStatus>,
+    /// Link health from Reef's `/api/hosts`, by host. Empty in standalone
+    /// mode, where each host's own connection is read instead.
+    reef_links: HashMap<HostId, LinkHealth>,
 }
 
 /// Reef mode's state, for the Hosts screen.
@@ -208,6 +217,8 @@ pub struct ReefStatus {
     pub routing: Option<bool>,
     /// Why turning it on or off failed.
     pub routing_error: Option<String>,
+    /// Reef as a find source, which knows whether Reef offers Ask.
+    pub find: Option<std::sync::Arc<crate::app::find::ReefFind>>,
     /// Asks the loop following Reef to ask again now.
     wake: flume::Sender<()>,
 }
@@ -256,6 +267,8 @@ impl FleetStore {
             providers_stale: BTreeSet::new(),
             cli_watch: fleet::cli_watch::Watch::default(),
             cli_flush_scheduled: false,
+            refused_answers: HashMap::new(),
+            early_queue_updates: Default::default(),
             stress: false,
             stress_pushes: Default::default(),
             next_generation: 0,
@@ -265,6 +278,7 @@ impl FleetStore {
             change_base: 0,
             images: Default::default(),
             reef: None,
+            reef_links: HashMap::new(),
         };
         if let Some(stress) = crate::app::stress::from_env() {
             store.fleet = stress.fleet(now_millis());
@@ -273,8 +287,25 @@ impl FleetStore {
             return store;
         }
         // Reef mode first: hosts it passes through are opened with its token.
-        if let Some(link) = crate::app::config::reef_link() {
-            store.follow_reef(link, cx);
+        match crate::app::config::reef_link() {
+            Ok(Some(link)) => store.follow_reef(link, cx),
+            Ok(None) => {}
+            // Reef mode with no hosts, saying why on the Hosts screen,
+            // rather than running standalone as if reef.json were not there.
+            Err(error) => {
+                eprintln!("crusteo: {error}");
+                let (wake, _) = flume::bounded(1);
+                store.reef = Some(ReefStatus {
+                    url: "reef.json".into(),
+                    error: Some(error),
+                    synced_at: None,
+                    link: Default::default(),
+                    routing: None,
+                    routing_error: None,
+                    find: None,
+                    wake,
+                });
+            }
         }
         let ids: Vec<HostId> = store.fleet.hosts.iter().map(|h| h.id().clone()).collect();
         for id in ids {
@@ -334,6 +365,9 @@ impl FleetStore {
             link: link.clone(),
             routing: None,
             routing_error: None,
+            find: Some(std::sync::Arc::new(crate::app::find::ReefFind::new(
+                link.clone(),
+            ))),
             wake: wake.clone(),
         });
         // The poll: a wake every EVERY, until the loop below is gone.
@@ -358,10 +392,19 @@ impl FleetStore {
                     if let Some(on) = settings.as_ref().and_then(|s| s["agent_routing"].as_bool()) {
                         status.routing = Some(on);
                     }
+                    if let (Some(find), Some(settings)) = (&status.find, &settings) {
+                        find.offer(settings);
+                    }
                     match answer {
-                        Ok((hosts, labels)) => {
+                        Ok(fetched) => {
                             status.error = None;
                             status.synced_at = Some(now_millis());
+                            let crate::app::reef::Fetched {
+                                hosts,
+                                links,
+                                labels,
+                            } = fetched;
+                            store.reef_links = links;
                             let current: Vec<HostConfig> = (store.fleet.hosts.iter())
                                 .map(|h| h.config.clone())
                                 .collect();
@@ -482,15 +525,7 @@ impl FleetStore {
             .iter()
             .map(|h| (h.id().clone(), h.config.clone()))
             .collect();
-        let mut next = Fleet::new(hosts.clone());
-        for host in &mut next.hosts {
-            if let Some(previous) = self.fleet.host(host.id())
-                && previous.config == host.config
-            {
-                *host = previous.clone();
-            }
-        }
-        self.fleet = next;
+        self.fleet = self.fleet.with_hosts(hosts.clone());
         for config in &hosts {
             if old.get(&config.id) != Some(config) {
                 self.links.remove(&config.id);
@@ -505,6 +540,16 @@ impl FleetStore {
         if let Some(link) = self.links.get(host) {
             link.client.reconnect();
         }
+    }
+
+    /// Link health for the Hosts list. In reef mode it is what Reef last
+    /// reported for its own connection to the daemon. Standalone, it is
+    /// this desktop's connection.
+    pub fn link_health(&self, host: &HostId) -> Option<LinkHealth> {
+        if self.reef.is_some() {
+            return self.reef_links.get(host).cloned();
+        }
+        self.links.get(host).map(|link| link.client.link())
     }
 
     /// The agents mid-turn on `host`, which a restart interrupts.
@@ -701,6 +746,7 @@ impl FleetStore {
                 // upgrades and new models, not only read for a draft.
                 self.ensure_providers(name, cx);
                 self.resubscribe_timelines(name, true, cx);
+                self.resync_queues(name, cx);
                 self.reload_subagents(name, cx);
                 self.reattach_terminals(name, cx);
                 self.rewatch_terminal_lists(name, cx);
@@ -751,6 +797,8 @@ impl FleetStore {
                     }
                 }
             }
+            // The host's queue for an open conversation (Paseo 0.19).
+            "agent.queue.update" => self.on_queue_update(name, payload, cx),
             "agent_permission_request" | "agent_permission_resolved" => {
                 let agent_id = payload["agentId"].as_str().unwrap_or_default();
                 if let Some(session) = self
@@ -819,7 +867,7 @@ impl FleetStore {
     }
 
     /// An agent snapshot arrived: keep its open session's turn and
-    /// permissions current, and drain the send queue on the idle edge.
+    /// permissions current. What it has queued, the host sends.
     fn on_agent_snapshot(&mut self, host: &HostId, agent: &Value, cx: &mut Context<Self>) {
         let Some(agent_id) = agent["id"].as_str() else {
             return;
@@ -831,20 +879,10 @@ impl FleetStore {
         else {
             return;
         };
-        let next = session.update(cx, |session, cx| {
-            let was_running = session.timeline.is_running();
+        session.update(cx, |session, cx| {
             session.timeline.sync_snapshot(agent);
             cx.notify();
-            if was_running && !session.timeline.is_running() && !session.queue.is_empty() {
-                Some(session.queue.remove(0))
-            } else {
-                None
-            }
         });
-        if let Some(prompt) = next {
-            // Removing the queued prompt frees a slot before sending it.
-            let _ = self.send_prompt(host, agent_id, prompt, None, cx);
-        }
     }
 
     // ---- bootstrap ----------------------------------------------------

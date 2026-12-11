@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use fleet::HostConfig;
 use reef::config::{self, Device};
-use reef::{ReefConfig, fake, legacy};
+use reef::{ReefConfig, fake};
 use serde_json::json;
 
 #[tokio::main]
@@ -35,12 +35,6 @@ async fn main() {
 
 async fn run(args: config::Args) -> Result<(), String> {
     let data_dir = args.data_dir();
-    // The demo keeps nothing on disk.
-    if !args.demo {
-        for line in legacy::migrate(&args)? {
-            println!("reef: {line}");
-        }
-    }
     let (hosts, client_id) = if args.demo {
         (demo_fleet().await?, paseo_client::generate_client_id())
     } else {
@@ -87,7 +81,19 @@ async fn run(args: config::Args) -> Result<(), String> {
             args.bind.ip()
         );
     }
+    // Find and the proxy, from the data dir; the demo searches a built-in
+    // index in memory.
+    let (search, proxy) = if args.demo {
+        (reef::search::Config::default(), Default::default())
+    } else {
+        (
+            config::search_config(&data_dir)?,
+            config::proxy_config(&data_dir)?,
+        )
+    };
     let mut reef_config = ReefConfig {
+        search: Some(search),
+        proxy: Some(proxy),
         open: args.open,
         bind: args.bind,
         // The demo keeps its settings in memory.

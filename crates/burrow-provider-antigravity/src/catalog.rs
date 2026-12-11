@@ -9,9 +9,6 @@ pub const MODE: &str = "full-access";
 /// The first `agy` with the stream-json driver mode Paseo relies on.
 pub const MIN_VERSION: [u32; 3] = [1, 1, 15];
 
-const NOTICE_TITLE: &str = "Antigravity is running with full access";
-const NOTICE_TEXT: &str = "Antigravity's CLI cannot ask for permission when another app drives it, so Paseo starts it with --dangerously-skip-permissions. Every tool call, including shell commands, runs without asking.";
-
 /// The CLI has no stdio permission prompt, so the only mode skips them.
 pub fn modes() -> Vec<Mode> {
     vec![Mode {
@@ -24,11 +21,6 @@ pub fn modes() -> Vec<Mode> {
         color_tier: Some("dangerous".into()),
         unattended: true,
     }]
-}
-
-/// The warning Paseo shows each time a session opens.
-pub fn full_access_notice() -> Value {
-    notification(NOTICE_TITLE, NOTICE_TEXT)
 }
 
 /// A `session.notice` as Paseo's plugin bridge turns it into a timeline item.

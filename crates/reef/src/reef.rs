@@ -98,11 +98,27 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
         open: config.open,
         host_names: config.host_names.clone(),
     });
+    // Find, and the services reached through Reef: served on the listener's
+    // own tasks, beside Reef's state rather than in it.
+    // Opening the index reads the disk: not on the runtime's own threads.
+    let (search_config, search_dir) = (config.search.clone(), config.data_dir.clone());
+    let search = tokio::task::spawn_blocking(move || {
+        crate::search::Search::new(search_config, search_dir.as_deref())
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    let search = Arc::new(search);
+    search.maintain();
+    let services = Arc::new(crate::server::Services {
+        search: search.clone(),
+        proxy: Arc::new(crate::proxy::Proxy::new(config.proxy.clone())),
+    });
     let accept = tokio::spawn(crate::server::serve(
         listener,
         gate,
         limits.clone(),
         server_tx,
+        services,
     ));
     let listener = accept.abort_handle();
     let task = tokio::spawn(async move {
@@ -111,11 +127,18 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
         }
         let mut upstream =
             Upstream::new(config.hosts, config.client_id, events_tx, apply_tx.clone());
+        upstream.barriers = config.barriers.clone();
         upstream.usage_every = limits.usage_ask;
         upstream.cli.debounce = limits.updates;
         // Recording, from record.json in the data dir.
         let record_dir = config.record_dir.as_deref().or(config.data_dir.as_deref());
         upstream.record = crate::record::Recorder::new(record_dir, apply_tx);
+        // Find's built-in index is fed as one more sink.
+        upstream
+            .record
+            .feed_search(search.sink(), search.backfill(), search.gone());
+        let search_offer = search.advertise();
+        upstream.set_search(search);
         // Reef keeps the fleet's labels; agents carry them.
         let labels_path = config.data_dir.as_ref().map(|dir| dir.join(catalog::FILE));
         upstream.fleet.labels = Some(
@@ -145,6 +168,8 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
             labels_path,
             started: std::time::Instant::now(),
             labels_saved: None,
+            links_sent: HashMap::new(),
+            search_offer,
         };
         reef.labels_saved = reef.up.fleet.labels.as_ref().map(|c| c.revision);
         reef.run(events_rx, apply_rx, server_rx).await;
@@ -233,21 +258,30 @@ struct State {
     started: std::time::Instant,
     /// The catalog revision last saved.
     labels_saved: Option<u64>,
+    /// Link health last included in a hosts message, so a change in it is
+    /// sent even when the fleet itself did not change.
+    links_sent: HashMap<String, Value>,
+    /// What Find offers, for each phone's welcome.
+    search_offer: Value,
 }
 
 /// The fleet as a desktop in reef mode takes it: each host's id, name and
 /// address as Reef reaches it. Never a daemon's password: Reef adds it for a
 /// desktop that comes through `relay` (`/daemon/<id>/ws`), and a desktop
 /// that connects directly brings its own.
-pub(crate) fn desktop_hosts(fleet: &fleet::Fleet) -> Value {
+pub(crate) fn desktop_hosts(fleet: &fleet::Fleet, links: &HashMap<String, Value>) -> Value {
     let hosts: Vec<Value> = (fleet.hosts.iter())
         .map(|host| {
-            json!({
+            let mut entry = json!({
                 "id": host.id(),
                 "name": host.name(),
                 "endpoint": host.config.endpoint,
                 "password": host.config.password.is_some(),
-            })
+            });
+            if let Some(link) = links.get(host.name()) {
+                entry["link"] = link.clone();
+            }
+            entry
         })
         .collect();
     json!({ "reef": env!("CARGO_PKG_VERSION"), "hosts": hosts, "relay": crate::relay::PREFIX })
@@ -353,6 +387,31 @@ fn labels(value: &Value) -> Result<Vec<String>, &'static str> {
         return Err("too many labels");
     }
     Ok(names)
+}
+
+/// The tiers a phone asks for ([`fleet::tiers`]): a list, t1 first, of
+/// values or null (or "") for none, each up to 64 characters; none trails.
+fn tiers(value: &Value) -> Result<fleet::tiers::Path, &'static str> {
+    let list = value.as_array().ok_or("tiers is a list, t1 first")?;
+    if list.len() > fleet::tiers::MAX {
+        return Err("too many tiers");
+    }
+    let mut path: fleet::tiers::Path = Vec::new();
+    for value in list {
+        let value = match value {
+            Value::Null => String::new(),
+            Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+            _ => return Err("a tier is a name"),
+        };
+        if value.chars().count() > 64 {
+            return Err("A tier is up to 64 characters");
+        }
+        path.push(Some(value).filter(|v| !v.is_empty()));
+    }
+    while path.last().is_some_and(Option::is_none) {
+        path.pop();
+    }
+    Ok(path)
 }
 
 /// Why a frame could not be queued.
@@ -480,9 +539,16 @@ impl State {
                     "v": proto::VERSION,
                     "hub": { "version": env!("CARGO_PKG_VERSION"), "commit": env!("CRUSTEO_COMMIT") },
                     "device": device,
-                    "hosts": views::hosts(&self.up.fleet, &self.up.host_since(), &self.up.cli),
-                    "labels": lists::label_colors(&self.up.fleet),
+                    "hosts": views::hosts(
+                        &self.up.fleet,
+                        &self.up.host_since(),
+                        &self.up.cli,
+                        &self.up.link_reports(),
+                    ),
+                    "tiers": lists::tier_info(&self.up.fleet),
                     "settings": self.settings.public(),
+                    // What Find has, as `/api/settings` says it: Ask or not.
+                    "search": self.search_offer,
                     "limits": {
                         "max_subscriptions": self.limits.max_subscriptions,
                         "list_max": self.limits.list_max,
@@ -518,7 +584,7 @@ impl State {
                 }
             }
             FromServer::Hosts { reply } => {
-                let _ = reply.send(desktop_hosts(&self.up.fleet));
+                let _ = reply.send(desktop_hosts(&self.up.fleet, &self.up.link_reports()));
             }
             FromServer::Daemon { id, reply } => {
                 let host = (self.up.fleet.hosts.iter()).find(|host| host.id().as_str() == id);
@@ -769,6 +835,10 @@ impl State {
             true => None,
             false => Some(labels(&body["labels"]).map_err(bad)?),
         };
+        let tiers = match body["tiers"].is_null() {
+            true => None,
+            false => Some(tiers(&body["tiers"]).map_err(bad)?),
+        };
         let message_id = text("message_id").unwrap_or_else(fleet::clock::uuid_v4);
         let prompt = fleet::prompt::Prompt {
             text: body["text"].as_str().unwrap_or_default().trim().to_string(),
@@ -782,6 +852,7 @@ impl State {
             workspace,
             cwd,
             labels,
+            tiers,
             prompt,
             message_id,
         };
@@ -889,15 +960,17 @@ impl State {
                     .filter(|t| !t.trim().is_empty())
                     .or_else(|| (!images.is_empty()).then(String::new));
                 match (action, id, message) {
-                    // Steering a message that waits in the queue.
-                    ("steer", Some(id), None) => self.up.steer_queued(&host, &agent, &id, reply),
+                    // Steering a message that waits in the host's queue.
+                    ("steer", Some(id), None) => self.up.promote_queued(&host, &agent, &id, reply),
                     (_, Some(id), Some(message)) => {
                         let steer = action == "steer";
                         let prompt = fleet::prompt::Prompt {
                             text: message,
                             images,
                         };
-                        self.up.send(&host, &agent, prompt, id, steer, reply);
+                        // Whether the phone showed the agent mid-turn.
+                        let busy = body["busy"].as_bool();
+                        self.up.send(&host, &agent, prompt, id, steer, busy, reply);
                     }
                     (_, None, _) => return Err(bad("no message_id")),
                     (_, _, None) => return Err(bad("nothing to send")),
@@ -905,7 +978,7 @@ impl State {
             }
             "unqueue" => {
                 let id = text("message_id").ok_or_else(|| bad("no message_id"))?;
-                self.up.unqueue(&host, &agent, &id, reply);
+                self.up.withdraw_queued(&host, &agent, &id, reply);
             }
             "archive" => self.up.archive(&host, &agent, reply),
             "rename" => {
@@ -918,6 +991,65 @@ impl State {
                 }
                 self.up.rename(&host, &agent, name, reply);
             }
+            "set_model" => {
+                let model = body["model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if model.is_empty() {
+                    return Err(bad("model is the agent's model"));
+                }
+                self.up.set_model(&host, &agent, model, reply);
+            }
+            "set_thinking" => {
+                let thinking = body["thinking"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if thinking.is_empty() {
+                    return Err(bad("thinking is the agent's effort"));
+                }
+                self.up.set_thinking(&host, &agent, thinking, reply);
+            }
+            "switch_provider" => {
+                let provider = text("provider")
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| bad("provider is the one to switch to"))?;
+                let model = text("model")
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+                let id = text("message_id")
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| bad("no message_id"))?;
+                let images = images(&body["images"]).map_err(bad)?;
+                let message = text("text")
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| (!images.is_empty()).then(String::new))
+                    .ok_or_else(|| bad("a switch carries the first message there"))?;
+                let prompt = fleet::prompt::Prompt {
+                    text: message,
+                    images,
+                };
+                // Skiff picks a provider and a model; the host gives the
+                // new provider's default mode and thinking.
+                let switch = fleet::requests::ProviderSwitch {
+                    provider,
+                    model,
+                    ..Default::default()
+                };
+                self.up
+                    .switch_provider(&host, &agent, prompt, switch, id, reply);
+            }
+            "set_mode" => {
+                let mode = body["mode"].as_str().unwrap_or_default().trim().to_string();
+                if mode.is_empty() {
+                    return Err(bad("mode is the agent's mode"));
+                }
+                self.up.set_mode(&host, &agent, mode, reply);
+            }
             "seen" => self.up.seen(&host, &agent, reply),
             "delete" => self.up.delete(&host, &agent, reply),
             "relabel" => {
@@ -926,6 +1058,10 @@ impl State {
                 }
                 let labels = labels(&body["labels"]).map_err(bad)?;
                 self.up.relabel(&host, &agent, labels, reply);
+            }
+            "set_tiers" => {
+                let tiers = tiers(&body["tiers"]).map_err(bad)?;
+                self.up.set_tiers(&host, &agent, tiers, reply);
             }
             _ => return Err(bad("unknown action")),
         }
@@ -1138,12 +1274,17 @@ impl State {
             if revision != self.labels_saved {
                 self.save_labels();
             }
-            // Hosts and the label colours travel together.
+        }
+        // Hosts and the tiers travel together. Link health moves on its
+        // own heartbeat, between fleet changes.
+        let links = self.up.link_reports();
+        if fleet_changed || links != self.links_sent {
             let hosts = json!({
                 "type": "hosts",
-                "hosts": views::hosts(&self.up.fleet, &self.up.host_since(), &self.up.cli),
-                "labels": lists::label_colors(&self.up.fleet),
+                "hosts": views::hosts(&self.up.fleet, &self.up.host_since(), &self.up.cli, &links),
+                "tiers": lists::tier_info(&self.up.fleet),
             });
+            self.links_sent = links;
             if hosts != self.hosts_sent {
                 self.hosts_sent = hosts.clone();
                 let message = hosts;
@@ -1177,7 +1318,6 @@ impl State {
         let cx = lists::Context {
             settings: &self.settings,
             replies: &self.up.replies.known,
-            labels: self.up.fleet.labels.as_ref(),
         };
         let mut drop = Vec::new();
         for (conn, phone) in self.phones.iter_mut() {
@@ -1551,24 +1691,26 @@ fn conversation_messages(
     fields.insert("has_older".into(), json!(view.has_older));
     fields.insert("working".into(), json!(view.working));
     fields.insert("asks".into(), Value::Array(view.asks.clone()));
-    let queued: Vec<Value> = up
-        .queues
-        .get(&(host.clone(), agent.clone()))
-        .into_iter()
-        .flatten()
+    // What waits for the agent in its host's queue, in delivery order: who
+    // sent it (another agent, or a notice), and whether it is on its way
+    // already (then neither Steer nor Drop can touch it).
+    let queued: Vec<Value> = (session.queue.messages().into_iter())
         .map(|m| {
-            let mut queued =
-                json!({ "id": m.id, "text": proto::clip(&m.prompt.text, limits.text_max).0 });
-            if !m.prompt.images.is_empty() {
-                queued["images"] = json!(m.prompt.images.len());
+            let mut queued = json!({ "id": m.id, "text": proto::clip(&m.text, limits.text_max).0 });
+            if m.sender_kind != "user"
+                && let Some(from) = &m.sender
+            {
+                queued["from"] = json!(from);
             }
-            if let Some(error) = &m.error {
-                queued["error"] = json!(error);
+            if m.dispatching {
+                queued["sending"] = json!(true);
             }
             queued
         })
         .collect();
     fields.insert("queued".into(), Value::Array(queued));
+    fields.insert("queue_held".into(), json!(session.queue.held));
+    fields.insert("queues".into(), json!(up.queues_on(host)));
 
     let mut out = Vec::new();
     if snapshot {

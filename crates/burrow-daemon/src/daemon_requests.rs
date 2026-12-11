@@ -19,6 +19,7 @@ pub const KINDS: &[&str] = &[
     "daemon.get_status.request",
     "daemon.get_pairing_offer.request",
     "list_provider_models_request",
+    "list_provider_features_request",
     "provider_diagnostic_request",
     "restart_server_request",
 ];
@@ -44,6 +45,18 @@ struct Plain {
 #[serde(rename_all = "camelCase")]
 struct ProviderRequest {
     request_id: String,
+    provider: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FeaturesRequest {
+    request_id: String,
+    draft_config: DraftConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftConfig {
     provider: String,
 }
 
@@ -86,6 +99,23 @@ pub fn handle(
         "list_provider_models_request" => {
             let request: ProviderRequest = parse(message)?;
             Some(vec![models(&daemon, &request)])
+        }
+        // Paseo's app and CLI ask this of a host without
+        // `providerOptionControls` before creating an agent with saved
+        // provider options, and fail the create if it fails. Burrow has no
+        // feature toggles, so the list is empty and every option stays a
+        // provider option, which Burrow ignores. Advertising
+        // `providerOptionControls` would move clients onto
+        // `provider.controls.list.request`, which Burrow does not serve.
+        "list_provider_features_request" => {
+            let request: FeaturesRequest = parse(message)?;
+            Some(vec![session(
+                "list_provider_features_response",
+                json!({"requestId": request.request_id,
+                       "provider": request.draft_config.provider,
+                       "features": [], "error": null,
+                       "fetchedAt": crate::clock::now_iso()}),
+            )])
         }
         "provider_diagnostic_request" => {
             let request: ProviderRequest = parse(message)?;

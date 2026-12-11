@@ -280,17 +280,17 @@ Reef:
   not filtered: an agent waiting on a person shows there wherever it lives.
 - `sort` is `recent` (the default: the agent that last did something first, as Paseo's history
   view has it), `needs` (needs input, failed, running, done; newest first in each) or `name`.
-- `group` is `none` (the default), `host`, `label`, `combination`, `state` or `workspace`.
-  Grouped, the snapshot has `groups`, every group in order with its `key`, `label` and `total`,
-  and the rows carry their `group`. An agent with two labels is in both label groups, so a grouped
-  row's `key` is `<group key>|<host>/<agent id>`. By combination it is in one, as in crusteo's
-  Combinations lanes: an agent with several labels is in `combo:<label key>+<label key>…`,
-  labelled "Billing + infra" and placed just after its first label's group. By label or
-  combination, a background workspace's agent is in the Background group (`background`) and only
-  there, as in crusteo's Background lane, whatever its labels.
-  Groups come in the hosts' order, the labels' order (no label, then Background, last), the
-  states' order, or, for workspaces, newest activity first. A change in the groups comes as a
-  `groups` field in a delta.
+- `group` is `none` (the default), `host`, `label`, `state` or `workspace` (`combination`, from
+  before tiers, is read as `label`). Grouped, the snapshot has `groups`, every group in order with
+  its `key`, `label` and `total`, and the rows carry their `group`; a grouped row's `key` is
+  `<group key>|<host>/<agent id>`. By `label` an agent is in its *lane*, as in crusteo's Lanes:
+  its tiers (3.9.3) together, keyed as `fleet::tiers::lane_key` keys them, named
+  "home › search", with the lane's colour as `color`; an agent with no tier is in Unplaced
+  (`\u0000unlabelled`), and a background workspace's agent in Background (`background`) and only
+  there, whatever its tiers.
+  Groups come in the hosts' order, the lanes' order (Reef's tier order, tier by tier; Unplaced,
+  then Background, last), the states' order, or, for workspaces, newest activity first. A change
+  in the groups comes as a `groups` field in a delta.
 - The window: ungrouped, `offset` and `limit` (default 30, at most 100); grouped, `limit` rows per
   group, `more` raising it for some groups, and no rows for the groups in `collapsed`. `total`
   counts every match. Skiff shows groups as folding sections, or as board columns on a
@@ -394,8 +394,15 @@ A conversation's snapshot:
   or Implement for a plan), `plan` (its Markdown) for a plan, and `questions` (`header`,
   `question`, `options`, `multi`, `other`) and `dismiss` (the dismiss button's label) for a
   question.
-- `queued` are messages waiting on Reef for the turn to end (3.9). One with `error` failed to
-  send and waits for the phone to steer it in again or drop it.
+- `queued` are the messages waiting in the agent's queue on its host (Paseo 0.19's
+  `agentMessageQueue`), in delivery order: `id`, `text`, `from` (the sending agent's title, for
+  a message from another agent or a notice) and `sending` (already on its way, so it can be
+  neither steered nor dropped). Reef keeps no queue of its own: it subscribes to the host's
+  (`agent.queue.sync`) for each conversation a phone has open, keeps it current from
+  `agent.queue.update`, syncs again from its cursor after a missed update or a reconnect, and
+  releases the subscription when no phone has the conversation open. `queue_held` says the
+  queue waits for the next message after a Stop. `queues` says whether the host keeps one at
+  all; one that does not shows none.
 
 **Turns.** A turn starts at a message from the user, or where the agent's turn id changes, so an
 orchestrator's own turns stand apart:
@@ -503,14 +510,15 @@ with the view's `id` when they concern one.
 | `permission` | `ask` (its id), `decision` (`allow`/`deny`), `action_id`, `message` | `agent_permission_response` with `behavior` and `selectedActionId` (default `accept`/`reject`, as crusteo sends) and, for a deny, `message` (default "Denied by user") |
 | `answer` | `ask`, and `answers` (one `{"selected": [option indexes], "other": "typed text"}` per question, in order) or `dismiss: true` | `agent_permission_response` built by `fleet::questions`, as crusteo builds it: `allow` with `updatedInput` (the question's input plus `answers` keyed by header, chosen labels joined by ", ", typed text replacing a single choice), or `deny` with "Dismissed by user". Every question needs an answer first. |
 | `stop` | | `cancel_agent_request` |
-| `send` | `text`, `message_id`, `images` (optional, at most 8, each `{"data": <base64>, "mime_type": ...}`) | Idle agent with nothing on its way or waiting: `send_agent_message_request` at once. Otherwise queued on Reef (the result says `queued: true`) and sent, as a plain send, when its turn ends, one message per idle edge, as the Paseo app's queue does. At most 20 wait per agent. |
-| `steer` | `text` and `message_id` (and `images`, as for `send`), or only the `message_id` of a queued message | `send_agent_message_request` with `activeTurnBehavior: "steer"` now (the daemon interrupts instead when the provider cannot steer); without it for an idle agent |
-| `unqueue` | `message_id` | Drops a queued message; nothing is sent |
+| `send` | `text`, `message_id`, `images` (optional, at most 8, each `{"data": <base64>, "mime_type": ...}`), `busy` (whether the phone showed the agent mid-turn: its button said Queue; left out, the directory decides) | `send_agent_message_request` at once. To an idle agent, without `activeTurnBehavior`; while a turn runs, with `activeTurnBehavior: "queue"` on a host that keeps agents' queues, where it waits, saved, until the turn ends (its receipt says so, and the result says `queued: true`), and with `"steer"` on a host that does not. |
+| `steer` | `text` and `message_id` (and `images`, as for `send`), or only the `message_id` of a queued message | With text, `send_agent_message_request` with `activeTurnBehavior: "steer"` now (the daemon interrupts instead when the provider cannot steer); without it for an idle agent. With only the id, `agent.queue.promote.request` with `activeTurnBehavior: "steer"`: it goes into the running turn with what waits before it. |
+| `unqueue` | `message_id` | `agent.queue.withdraw.request`: the message is taken out of the host's queue. A message no longer waiting, or one already on its way, is refused in words. |
 | `archive` | | `archive_agent_request`, with a 60 s timeout; the page asks first |
 | `delete` | | `delete_agent_request`: the agent is removed from the host with its history, which archiving keeps. The page asks first. The agent leaves the lists when the daemon answers. |
-| `relabel` | `labels` (every label the agent should have, by name) | One `update_agent_request` carrying only the agent's `crusteo.labels` (3.9.2) |
+| `set_tiers` | `tiers` (t1 first, each a value or `null`, at most 9) | One `update_agent_request` carrying only the agent's tier labels: each one set, the others it had cleared (3.9.3) |
+| `relabel` | `labels` (every label the agent should have, by name) | One `update_agent_request` carrying only the agent's `crusteo.labels` (3.9.2); Skiff no longer sends it |
 | `rename` | `name` (trimmed; not empty, at most 200 characters) | One `update_agent_request` carrying only the new `name`, as crusteo's rename; shown at once, the host's update confirms it |
-| `create` | `host`, `provider`, `model`, `mode`, `thinking`, `workspace` or `cwd`, `labels` (optional), `text`, `message_id`; no `agent` | `agent.create.request`, carrying the new agent's labels (3.9.1) |
+| `create` | `host`, `provider`, `model`, `mode`, `thinking`, `workspace` or `cwd`, `tiers` or `labels` (optional), `text`, `message_id`; no `agent` | `agent.create.request`, carrying the new agent's tiers or labels (3.9.1) |
 | `notify` | `on` (`true`, `false`, or `null` to follow the default) | Sets whether this agent's finished turns notify (3.10) |
 | `settings` | `notify_default`, `show_background` (either or both) | Sets the default for agents with no choice of their own, and whether lists show background workspaces' agents on phones that did not choose; no `host` or `agent` |
 | `host_add` | `name`, `endpoint` (a port of 6767 is assumed), `password` (optional) | Adds a daemon to the fleet and connects; saved to the hosts file first when Reef has one |
@@ -586,9 +594,12 @@ Then:
   makes one when the phone does not). The request is built by `fleet::requests::create_agent`,
   the one crusteo sends; its `labels` (Paseo's per-agent key/value map) carry the agent's own
   labels under `crusteo.labels`, as 3.9.2 has them.
-- `labels` names them; a name the catalog lacks makes a label. Left out, the agent starts with
-  its workspace's default, as the form showed it; for a directory with no workspace yet it has
-  none of its own and inherits the workspace's. The workspace's own labels are left alone.
+- `tiers` places it (3.9.3): the request carries those tier labels, so it lands in that lane at
+  once; Skiff's form starts with the lane the map is in. With `tiers`, `labels` is not used.
+- `labels` names catalog labels; a name the catalog lacks makes a label. Left out, the agent
+  starts with its workspace's default, as the form showed it; for a directory with no workspace
+  yet it has none of its own and inherits the workspace's. The workspace's own labels are left
+  alone.
 - The result comes once the daemon created the agent. The agent is in Reef's directory by then
   even if the daemon's push has not come yet, so the phone can open its conversation at once.
 - `agent.create.request`, `delete_agent_request` and `workspace.label.assignment.set.request` are
@@ -622,6 +633,34 @@ and Paseo's apps, which show workspace labels, are left as they were.
   agrees later.
 - Names are trimmed, at most 64 characters, at most 20 per request.
 - Desktops in reef mode read and change the catalog at `/api/labels` (3.15).
+
+#### 3.9.3 Tiers
+
+An agent's place is its *tiers*: its own Paseo labels `crusteo_t1`, `crusteo_t2`, … (t1 the
+broadest), matched as labels are, without case and with spaces collapsed (`fleet::tiers`). Each
+distinct set is a lane; lanes that share a t1 sit under its band, and under a t2's band where
+that t2 holds more than one lane. The same tiers place an agent in crusteo, in Skiff and in
+Paseo's own apps, which show them as labels. These replace the catalog labels of 3.9.2, which go
+in a later release.
+
+- Reef gives every tier value in use a style, kept in the catalog (`tiers`): a colour and an
+  order. A value an old catalog label shares a name with takes that label's colour and place;
+  any other, a colour none of its siblings (values of its tier under the same tiers above) has,
+  after the rest. Desktops change them at `/api/labels` with `{"op": "tier_color", "value",
+  "color"}` (one of Paseo's colours or `#rrggbb`) and `{"op": "tier_order", "values"}`
+  (siblings, in the order wanted, in the places they held between them). crusteo sends the
+  first when a lane's colour is picked and the second when a band is moved.
+- `welcome` and `hosts` carry `tiers`: `values` (each value's `color` as CSS, colour `name` and
+  `order`), `places` (every band and lane there is, t1 first, as `{key, path, label}`, in lane
+  order) and `palette`. A filter's `labels` names places: a band's key (`fleet::bands::key`)
+  matches every agent under it, a lane's key that lane, `\u0000unlabelled` agents with no tier,
+  and `\u0000background` background workspaces' agents.
+- Rows carry `tiers` (the agent's, t1 first, a missing tier `null`) and `labels` (its values,
+  for chips).
+- `set_tiers` moves an agent: each tier given is set and every other tier it has is cleared to
+  `""`, as Paseo cannot remove a label. The `update_agent_request` carries only `agentId` and
+  tier keys with text values, which the guard checks field by field. The same place in other
+  spelling sends nothing; values are trimmed, at most 64 characters.
 
 ### 3.10 Notifications and settings
 
@@ -790,22 +829,49 @@ The messages are Burrow's own (`burrow_protocol::routing`), sent only to a daemo
    while routing is off (`routing_off`), finds the agent on any host (an exact id, else a prefix of
    seven or more characters, else a name; several matches are `ambiguous` with up to ten
    candidates), holds each pair of agents to 20 prompts in ten minutes (`rate_limited`), and sends
-   the target's daemon an ordinary `send_agent_message_request` with a fresh `messageId` and the
-   sender as `sourceAgentId`, so the target steers, queues or interrupts as it would for a local
-   sender. A host still loading its agents is waited on for up to five seconds before an agent is
-   `not_found`. `burrow.fleet.response` `{requestId, ok, result | code, error, detail}` answers:
-   the target's id, name and host, the disposition, and its queue position. An `interrupt` is
-   answered at once and delivered after.
-3. When the sender wants to hear, Reef keeps a route (in `routes.json` in the data dir) and waits
-   on the target's daemon with `wait_for_finish_request {messageId | turnId}`, for that prompt's
-   own turn. Its end, error or permission request goes to the sender's Burrow as
-   `burrow.fleet.route_finished.request`, which delivers it to the sender in a local finish
-   notice's words, with a `Host:` line, once per `noticeId`. Reef retries until that Burrow answers
-   that the sender has it or is gone, across restarts of either Burrow and of Reef; a host removed
-   from the fleet ends the route. Turning routing off stops new routes, not those under way.
+   the target's daemon an ordinary `send_agent_message_request` with a fresh `messageId`, the
+   sender as `sourceAgentId` and its host as `sourceAgentServerId`, and the sender's
+   `activeTurnBehavior` when it gave one (Paseo's `steer`, `queue` or `interrupt`), so the target
+   resolves it as it would for a local sender. A host still loading its agents is waited on for up
+   to five seconds before an agent is `not_found`. `burrow.fleet.response` `{requestId, ok,
+   result | code, error, detail}` answers: the target's id, name and host, and the target's
+   receipt as Paseo 0.19.1 gives it at admission (`deliveryStatus`, `activeTurnBehavior`,
+   `guidance`), and `targetServerId` for a prompt whose sender wants to hear. Reef reads nothing
+   else of the target's reply; a target without receipts (before Paseo 0.19) is taken to have
+   started a turn.
+3. When the sender wants to hear, Reef keeps a route (in `routes.json` in the data dir): the
+   sender's subscription to an agent on another host, as Paseo 0.19.1 keeps one with a `serverId`
+   (`finish-subscriptions/`, `paseo-tools.ts:736-750`, `:854-877`), under the prompt's
+   `messageId`, which the sender's Burrow gives and keeps its own subscription under. It is saved,
+   pending, before the prompt goes (one that cannot be saved is not sent); the target's host
+   taking it, or not answering at all (`uncertain`: it may have taken it, and the route stays, as
+   Paseo keeps a remote send's subscription when its answer is lost), makes it replace the pair's
+   earlier ones; a refused prompt removes it and leaves them; an end a route sees while a newer
+   prompt of the pair waits for its host's answer is decided once that answer is in. A Reef that
+   starts keeps one route a pair, its newest. The route waits on the target's daemon with
+   `wait_for_finish_request`, for the target as a whole (its host first lets what is queued for it
+   go, Paseo's `waitForDispatch`), and tells how it settles, without following (a host sees no
+   pending work of another's), in Paseo's order: `is unavailable`, `was closed`, `errored`, `needs
+   permission` once per request, `was canceled` by the wait's `outcome` extra where the target
+   gives one, `finished` with the reply. What it saw is saved with the route before it is told, so
+   a restart tells that. Notices go to the sender's Burrow as
+   `burrow.fleet.route_finished.request` under `<route>:final` or `<route>:permission:<request>`,
+   with `routeId`, which that Burrow delivers to the sender in a local finish notice's words, with
+   a `Host:` line, once per `noticeId`, and answers once the sender's CLI took it up; the final one
+   ends that route's subscription there. Reef retries a notice (a second, doubling to five) until
+   that Burrow answers that the sender has it or is gone, or a newer route replaced it, across
+   restarts of either Burrow and of Reef; a host removed from the fleet ends the route. Turning
+   routing off stops new routes, not those under way. A route an older Reef told under
+   `<server>:<agent>:turn:<turn>:end` and had not yet removed when it stopped may be told once
+   more after the upgrade.
 4. The rest of the agent tools work across hosts through the same request, with other `op`s.
    `list_hosts` asks for the fleet's other hosts in Paseo's host directory shape, with each
-   one's agent count and whether it takes these (`reachable`). `list_agents` with `fleet: true`
+   one's agent count, whether it takes routed prompts (`reachable`: any connected host, Paseo's
+   own daemon included), what it runs (`daemon`: `burrow` or `paseo`), and whether the tools
+   below work there (`tools`: a connected Burrow only). A host running Paseo's daemon also has a
+   `note` saying so: `send_agent_prompt` reaches its agents and is followed to the end, and the
+   rest needs Burrow there. The same words refuse those tools for its agents, so an agent
+   refused one still knows it can prompt them. `list_agents` with `fleet: true`
    (Burrow's own argument) and `burrow ls --fleet` ask `op: "list_agents"`: Reef runs
    `list_agents` on every connected Burrow at once and merges the answers in Paseo's order,
    tagging each agent with its host and server id and noting the hosts that did not answer.
@@ -819,8 +885,11 @@ The messages are Burrow's own (`burrow_protocol::routing`), sent only to a daemo
    copy of the fleet to every Burrow: the answer is always current, and a busy fleet's status
    changes cost nothing.
 
-It is not a lock. Burrow has no passwords, so anything that reaches a host can prompt its agents
-with routing on or off; routing adds no reach beyond Reef's own (section 7).
+It is not a lock. Without daemon passwords, anything that reaches a host can prompt its agents
+with routing on or off, and routing adds no reach beyond Reef's own (section 7). With them (Burrow
+0.3.0, as Paseo's), Reef reaches each host with the password it has saved for it, so with
+routing on an agent on one host reaches the others without knowing their passwords: turn it on
+for a fleet whose hosts trust each other.
 
 ## 4. The phone viewer
 
@@ -881,15 +950,14 @@ with routing on or off; routing adds no reach beyond Reef's own (section 7).
     block is named and carries a count of those waiting. Blocks are packed into the map's own shape
     by an ordered squarified treemap, sized by agent count, so a portrait phone stacks them and a
     desk lays them out wide; tiles wrap inside each block. A new shape (rotation, resize) re-packs
-    with an animation. Grouped by label, a label can be raised to a *band*, as crusteo's Lanes
-    bands are: its agents leave their other lanes and sit together in one framed cell under the
-    label's name, split by their other labels, those with no other in "just <label>". Filters'
-    Bands choice raises any label or lowers one, and a lane's heading has "Raise to band" and
-    "Lower band"; the bands are the phone's own (`prefs.bands` in local storage), sent with the
-    map's subscription (`bands`, `label:<id>` keys) for Reef to arrange. Each band is a section
-    of its own along the map's longer side, then one section for the other lanes, each at least
-    120px; within a section a lane that would pack thinner than 76px is given more room and the
-    section packed again, so a lane of one agent beside big ones keeps its name and a tile.
+    with an animation. By lane, the lanes sit under the *bands* of their tiers, as crusteo's
+    Lanes draws them: a t1's band over its lanes, and inside it a t2's band wherever that t2
+    holds more than one lane. Reef sends each lane's `path`, `color` and `bands` (its key,
+    `label` and `color`, outermost first), a band's lanes together. Each t1 band is a section of
+    its own along the map's longer side, and each run of lanes outside bands one, each at least
+    120px; inside a band its lanes and inner bands are packed again. A lane that would pack
+    thinner than 76px is given more room and its section packed again, so a lane of one agent
+    beside big ones keeps its name and a tile.
   - *Middle:* tapping a block, or zooming in past one, shows its agents as cards as wide as the
     screen: title, host, state, time and the latest reply, and a blue dot by an unseen agent's
     name. Only cards in view are drawn, and only they are the map's `focus`.

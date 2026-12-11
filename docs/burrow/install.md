@@ -9,8 +9,9 @@ It can run [next to Paseo](#run-it-next-to-paseo), on its own port with its own 
 [replace Paseo on a host](#replace-paseo-on-a-host), keeping the host's identity and its Claude
 agents.
 
-> **Burrow has no password support yet.** Anyone who can reach its port can run agents as you.
-> Keep it on `127.0.0.1`, or bind it wider only on a locked-down network or tailnet.
+> **Without a password, anyone who can reach Burrow's port can run agents as you.** Keep it on
+> `127.0.0.1`, bind it wider only on a locked-down network or tailnet, or
+> [give it a password](#give-it-a-password).
 
 This guide uses `user` for the account and `192.0.2.10` for the host's address; use your own.
 
@@ -34,7 +35,7 @@ and `examples/`: two systemd user units and a launchd agent (in the source tree 
 `packaging/burrow/`).
 
 ```sh
-version=0.2.2
+version=0.3.0
 target=x86_64-unknown-linux-musl
 base=https://github.com/chicagobuss/crusteo/releases/download/v$version
 curl -LO "$base/burrow-$version-$target.tar.gz"
@@ -54,7 +55,7 @@ The examples keep the binary in `~/burrow`; its state goes to `~/.burrow`.
 ```sh
 mkdir -p ~/burrow
 install -m 0755 "burrow-$version-$target/burrow" ~/burrow/
-~/burrow/burrow --version      # burrow 0.2.2 (<commit>)
+~/burrow/burrow --version      # burrow 0.3.0 (<commit>)
 ```
 
 Burrow offers each agent it finds: `claude`, `codex`, `pi`, `agy` and `cursor-agent` on PATH,
@@ -72,7 +73,7 @@ or the binaries `--claude-bin`, `--codex-bin`, `--pi-bin`, `--agy-bin` and `--cu
 `--listen` can be given more than once. The first address must be free when Burrow starts; each
 other one is tried again every few seconds until it binds. So a VPN's address, which appears only
 once the VPN is up (after a reboot, say), is picked up on its own. On a laptop that joins other
-networks, list loopback and the VPN rather than `0.0.0.0`: Burrow has no password support yet.
+networks, list loopback and the VPN rather than `0.0.0.0`, or give Burrow a password.
 
 Then add the host in crusteo (`127.0.0.1:6797`, or `192.0.2.10:6797` from elsewhere) or in
 Reef's `hosts.json`. It reports its version to clients as `<version>-burrow` (`0.2.0-internal-<commit>-burrow` for
@@ -96,7 +97,8 @@ burrow status                        # version, pid, providers, agent counts, wh
 ```
 
 An agent is its id, a unique prefix of it, or its name. They talk to this host's Burrow, found
-through [Paseo's daemon lock](#paseos-daemon-lock), then `--listen`, then the default, or to
+through its own lock (`burrow.pid` in its state directory, `--home` or `~/.burrow`), then
+[Paseo's daemon lock](#paseos-daemon-lock), then `--listen`, then the default, or to
 another with `--host <host[:port]>` (port 6767 when left out) or `PASEO_HOST`, which the agents
 Burrow starts have. `burrow send` exits 2 when the agent waits on a permission and 3 when
 `--timeout` passes first. Before it waits it says, on standard error, that the prompt was
@@ -110,18 +112,77 @@ else handing work over — a script, a CI job, an assistant outside Burrow — n
 `--from <name>`: the agent and every client then see a message "From <name>", as from another
 agent, under the id `external:<name>`, which no agent has, so nothing is told when its turn ends.
 
-Sent to an agent mid-turn, a prompt joins the turn where the agent's provider can take a message
-mid-turn (Claude Code, Codex, Pi), and otherwise waits behind the turn and starts when it ends
-(Cursor, OpenCode, Gemini, Antigravity); `burrow send` says which and waits for the reply to its
-own prompt. `--queue` waits behind the turn even where it could join it, `--interrupt` cuts the
-turn off, and `--steer` is Paseo's steer, which interrupts where it cannot join. Agents sending
-through the `send_agent_prompt` tool get the same: their receipt says whether the prompt started a
-turn, joined one or is queued (and its place in line), and the finish notice is about their own
-prompt's turn. A queue holds up to 20 prompts, in memory; stopping or archiving the agent drops
-them.
+Sent to an agent mid-turn, a person's prompt cuts the turn off and starts a new one with it, as
+Paseo's CLI does. An agent's (`burrow send` run by an agent on the same host) joins the turn where
+the agent's provider can take a message mid-turn (Claude Code, Codex, Pi), and otherwise waits
+behind the turn and starts when it ends (Cursor, OpenCode, Gemini, Antigravity); `burrow send`
+says which and waits for the reply to its own prompt. `--queue` waits behind the turn even where
+it could join it, `--interrupt` cuts the turn off, and `--steer` joins it, which from a person
+interrupts where the provider cannot join. Run over ssh from another host, `burrow send` has no
+agent to name and sends as a person: an agent reaching another host does better with the
+`send_agent_prompt` tool, which goes through Reef as its own. Agents sending
+through the `send_agent_prompt` tool get the same: their receipt says what the prompt will do, and
+finish notices follow Paseo 0.19.1's rule: the agent is told how the other agent's turn ends,
+the newest prompt's subscription taking over once that prompt goes to it, and while the other
+agent has more work pending it is followed until it settles. A queue
+holds up to 100 prompts, saved across restarts; archiving the agent drops them.
 
 Paseo's CLI does everything else (new agents, permissions, terminals, schedules) against Burrow as
 against Paseo: plain `paseo` on Paseo's port, otherwise `paseo --host 127.0.0.1:6797`.
+
+## Give it a password
+
+Burrow takes a daemon password as Paseo's daemon does. It is off until you set one: without one
+every client gets in, as before, so a fleet can move over one host at a time.
+
+Set it in one of two ways:
+
+- `PASEO_PASSWORD=<password>` in Burrow's environment, as for Paseo's daemon; or
+- `--password-file <file>` (or `BURROW_PASSWORD_FILE`): a file whose first line is the password,
+  readable only by you. Burrow does not start when the file is missing, empty, or readable by
+  others, rather than run open. `PASEO_PASSWORD` wins when both are set.
+
+```sh
+install -m 600 /dev/null ~/.burrow/password
+cat > ~/.burrow/password        # type the password, then Enter and Ctrl-D
+~/burrow/burrow --password-file ~/.burrow/password
+```
+
+In a systemd unit, add `--password-file %h/.burrow/password` to `ExecStart`.
+
+A password set with `paseo daemon set-password` is kept in Paseo's `config.json` as a bcrypt
+hash, which Burrow cannot read: give Burrow the password itself. When Paseo's config has one and
+Burrow has none (and `--no-paseo-lock` is not set), Burrow refuses to start so it never exposes a
+password-protected Paseo host without authentication.
+
+Then each client gives it:
+
+- **crusteo:** in Hosts, the third field of Add host. To give a saved host one, add it again
+  under the same name. A host whose daemon refuses its password says so and is not retried until
+  Reconnect. crusteo and Reef write their hosts files readable only by their owner (`0600` on
+  Unix).
+- **Reef:** the host's `password` in `hosts.json`, or the password field of Add host on its page.
+  Reef gives it for its own connection and adds it to the hello of each desktop it passes
+  through, so a desktop in Reef mode needs none.
+- **Paseo's app and CLI:** as for a Paseo daemon with a password. The app asks for it; the CLI
+  takes `PASEO_PASSWORD`, or `--host 'tcp://host:port?password=…'`.
+- **`burrow` commands:** the same, `PASEO_PASSWORD` or a `tcp://…?password=…` address.
+
+On the host itself, commands need no password. While it runs, Burrow writes a local credential,
+a random token for this run, to `local-credential` in its state folder and, when it holds
+[Paseo's lock](#paseos-daemon-lock), in Paseo's home, readable only by you, and removes it when
+it stops. `burrow` commands, and Paseo's CLI where Burrow holds Paseo's lock, give that credential
+to the daemon on this host whose lock they read, as Paseo's CLI does with Paseo's daemon. Next to
+Paseo, Paseo's CLI reaches Burrow only with the password (`PASEO_PASSWORD` or the address's).
+
+Burrow strips `PASEO_PASSWORD` and `BURROW_PASSWORD_FILE` from the environments of agents and
+terminals it spawns, so the daemon password cannot leak into tool output or timelines. On the host,
+their `burrow` commands use the local credential when Burrow's state folder is the default or
+`BURROW_HOME`, and their `paseo` commands where Burrow holds Paseo's lock. The agent tools need no
+password.
+
+On Windows, Burrow does not check who can read the password file, as for the Claude token
+below.
 
 ## Run it as a service
 
@@ -142,7 +203,10 @@ variants of the unit; install either as `~/.config/systemd/user/burrow.service`.
   `ANTHROPIC_BASE_URL` for a local proxy, and API keys from `~/.config/burrow/env`
   (`KEY=value` lines, `chmod 600`). Use it where the shell setup should not run in a service.
 
-Both listen on `0.0.0.0:6797`; change that to `127.0.0.1` or to Paseo's port as needed.
+Both listen on `0.0.0.0:6797`; change that to `127.0.0.1` or to Paseo's port as needed. Both set
+`OOMPolicy=continue`: the agents' CLIs, and whatever they run, are in Burrow's unit, so without it
+one process the kernel kills for using too much memory stops Burrow and every agent on the host.
+A unit from an earlier release wants the same line under `[Service]`.
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -352,44 +416,9 @@ systemctl --user start burrow
 
 ## Upgrading from carapace
 
-Burrow was called carapace before 0.1.0-beta.1. The binary, the service and the state folder have
-new names; the state moves by itself.
-
-- **State.** Started with no `--home` and no `BURROW_HOME`, Burrow uses `~/.burrow`. When that does
-  not exist and `~/.carapace` does, it first renames `~/.carapace` to `~/.burrow` and logs
-  `moved the state directory from its carapace name`. Everything inside moves with it: `server-id`,
-  so clients see the same host, the records and timelines, prompt images, and `worktrees/`. Paths
-  into the old folder in the records and timelines are rewritten, and each worktree is reconnected
-  to its repository (`git worktree repair`). If both folders exist, Burrow uses `~/.burrow`, leaves
-  `~/.carapace` alone, and warns. A home given with `--home` or `BURROW_HOME` is used as it is, and
-  nothing moves; so drop carapace's `--home ~/.carapace` from your unit (the examples pass none).
-- **Environment.** `BURROW_HOME`, `BURROW_LISTEN`, `BURROW_LOG`, `BURROW_WORKTREES_ROOT` and the
-  `BURROW_*_TRACE` variables replace their `CARAPACE_*` names. For one release, a `BURROW_*`
-  variable that is not set falls back to its `CARAPACE_*` name, and the log says it is deprecated.
-- **Service.** The unit is `burrow.service`, and `burrow-environment.service` reads
-  `~/.config/burrow/env` instead of `~/.config/carapace/env`.
-
-```sh
-tar -xzf "burrow-$version-$target.tar.gz"
-systemctl --user disable --now carapace
-cp -a ~/.carapace ~/.carapace.prev           # optional: a copy carapace can go back to
-mkdir -p ~/burrow
-install -m 0755 "burrow-$version-$target/burrow" ~/burrow/
-# The new unit; carry over your --listen and any other changes from carapace.service.
-cp "burrow-$version-$target/examples/burrow.service" ~/.config/systemd/user/burrow.service
-# Only for the environment variant: mv ~/.config/carapace ~/.config/burrow
-rm ~/.config/systemd/user/carapace.service
-systemctl --user daemon-reload
-systemctl --user enable --now burrow
-journalctl --user -u burrow | grep 'state directory'
-```
-
-To go back to carapace, run its binary on the moved folder, whose paths now name `~/.burrow`:
-put back `carapace.service` with `--home %h/.burrow` in place of `--home %h/.carapace`, then
-`systemctl --user disable --now burrow`, `systemctl --user daemon-reload` and
-`systemctl --user enable --now carapace`. To return to the state from before the upgrade
-instead, stop both and `mv ~/.carapace.prev ~/.carapace` (with `--home %h/.carapace`); what was
-done in Burrow since is then not there.
+Burrow was called carapace before 0.1.0-beta.1. Burrow 0.2.x is the last release that moves
+carapace's state folder (`~/.carapace`) and reads its `CARAPACE_*` variables; to upgrade from
+carapace, install a 0.2.x release first and start it once, then this one.
 
 ## Build from source
 

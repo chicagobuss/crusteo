@@ -26,6 +26,9 @@ struct Link {
     tx: Late,
     reef: String,
     on: bool,
+    /// What it offers of Find (its `/api/settings`' `search`), when it
+    /// says: [`burrow_protocol::routing::ROUTER`]'s `find`.
+    find: Option<Value>,
     /// When it last said so: the latest wins.
     order: u64,
 }
@@ -42,9 +45,31 @@ struct Inner {
     next: u64,
 }
 
-#[derive(Default)]
 pub struct Router {
     inner: Mutex<Inner>,
+    find_changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        let (find_changed, _) = tokio::sync::watch::channel(0);
+        Self {
+            inner: Mutex::default(),
+            find_changed,
+        }
+    }
+}
+
+fn find_tools_state(links: &[Link]) -> (bool, bool) {
+    let offer = links
+        .iter()
+        .filter(|l| l.on)
+        .max_by_key(|l| (l.find.is_some(), l.order))
+        .and_then(|l| l.find.as_ref());
+    (
+        offer.is_some(),
+        offer.is_some_and(|find| find["ask"] == true),
+    )
 }
 
 /// Whether agents here can reach other hosts now.
@@ -81,37 +106,73 @@ impl Router {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// A Reef on `connection` says whether it routes.
-    pub fn announce(&self, connection: u64, tx: &Late, reef: &str, on: bool) {
-        let mut inner = self.lock();
-        inner.next += 1;
-        let order = inner.next;
-        inner.links.retain(|l| l.connection != connection);
-        inner.links.push(Link {
-            connection,
-            tx: tx.clone(),
-            reef: reef.to_string(),
-            on,
-            order,
-        });
-        tracing::info!(reef, on, "a Reef says whether it routes for this host");
+    /// A Reef on `connection` says whether it routes, and what it offers of
+    /// Find.
+    pub fn announce(&self, connection: u64, tx: &Late, reef: &str, on: bool, find: Option<Value>) {
+        let changed = {
+            let mut inner = self.lock();
+            let before = find_tools_state(&inner.links);
+            inner.next += 1;
+            let order = inner.next;
+            inner.links.retain(|l| l.connection != connection);
+            inner.links.push(Link {
+                connection,
+                tx: tx.clone(),
+                reef: reef.to_string(),
+                on,
+                find,
+                order,
+            });
+            tracing::info!(reef, on, "a Reef says whether it routes for this host");
+            find_tools_state(&inner.links) != before
+        };
+        if changed {
+            self.find_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    pub fn subscribe_find_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.find_changed.subscribe()
+    }
+
+    /// What the latest routing-enabled Reef connected offers of Find (preferring
+    /// one that announced Find): `None` with no routing-enabled Reef, or none
+    /// offering Find.
+    pub fn find_offer(&self) -> Option<Value> {
+        let inner = self.lock();
+        (inner.links.iter())
+            .filter(|l| l.on)
+            .max_by_key(|l| (l.find.is_some(), l.order))
+            .and_then(|l| l.find.clone())
+    }
+
+    /// Whether any Reef is connected.
+    pub fn has_reef(&self) -> bool {
+        !self.lock().links.is_empty()
     }
 
     /// The connection closed: its Reef no longer routes, and what waited
     /// on it is told so.
     pub fn gone(&self, connection: u64) {
-        let mut inner = self.lock();
-        inner.links.retain(|l| l.connection != connection);
-        let dropped: Vec<String> = (inner.waiting.iter())
-            .filter(|(_, w)| w.connection == connection)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in dropped {
-            if let Some(waiting) = inner.waiting.remove(&id) {
-                let _ = (waiting.reply).send(Err(Refused::unreachable(
-                    "The Reef's connection to this host closed before it answered.",
-                )));
+        let changed = {
+            let mut inner = self.lock();
+            let before = find_tools_state(&inner.links);
+            inner.links.retain(|l| l.connection != connection);
+            let dropped: Vec<String> = (inner.waiting.iter())
+                .filter(|(_, w)| w.connection == connection)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in dropped {
+                if let Some(waiting) = inner.waiting.remove(&id) {
+                    let _ = (waiting.reply).send(Err(Refused::unreachable(
+                        "The Reef's connection to this host closed before it answered.",
+                    )));
+                }
             }
+            find_tools_state(&inner.links) != before
+        };
+        if changed {
+            self.find_changed.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 
@@ -132,11 +193,42 @@ impl Router {
     }
 
     /// Asks the latest Reef that routes to do `op`; its result, or why not.
-    pub async fn ask(&self, op: &str, mut args: Value) -> Result<Value, Refused> {
+    pub async fn ask(&self, op: &str, args: Value) -> Result<Value, Refused> {
+        self.ask_within(op, args, true, false, ANSWER_WITHIN).await
+    }
+
+    /// Asks the latest Reef connected to do `op`, whether it routes or not,
+    /// waiting up to `within`.
+    pub async fn ask_any(&self, op: &str, args: Value, within: Duration) -> Result<Value, Refused> {
+        self.ask_within(op, args, false, false, within).await
+    }
+
+    /// Asks the latest routing-enabled Reef (preferring one offering Find)
+    /// to do `op`, waiting up to `within`.
+    pub async fn ask_find(
+        &self,
+        op: &str,
+        args: Value,
+        within: Duration,
+    ) -> Result<Value, Refused> {
+        self.ask_within(op, args, true, true, within).await
+    }
+
+    async fn ask_within(
+        &self,
+        op: &str,
+        mut args: Value,
+        routing: bool,
+        prefer_find: bool,
+        within: Duration,
+    ) -> Result<Value, Refused> {
         let request_id = format!("route_{}", uuid::Uuid::new_v4());
         let rx = {
             let mut inner = self.lock();
-            let Some(link) = (inner.links.iter().filter(|l| l.on)).max_by_key(|l| l.order) else {
+            let link = (inner.links.iter())
+                .filter(|l| l.on || !routing)
+                .max_by_key(|l| (prefer_find && l.find.is_some(), l.order));
+            let Some(link) = link else {
                 return Err(match inner.links.is_empty() {
                     true => Refused::unreachable("No Reef is connected."),
                     false => Refused {
@@ -159,16 +251,29 @@ impl Router {
                 .insert(request_id.clone(), Waiting { connection, reply });
             rx
         };
-        let answer = tokio::time::timeout(ANSWER_WITHIN, rx).await;
-        self.lock().waiting.remove(&request_id);
+        struct RemoveOnDrop<'a> {
+            router: &'a Router,
+            request_id: String,
+        }
+        impl Drop for RemoveOnDrop<'_> {
+            fn drop(&mut self) {
+                self.router.lock().waiting.remove(&self.request_id);
+            }
+        }
+        let _guard = RemoveOnDrop {
+            router: self,
+            request_id: request_id.clone(),
+        };
+        let answer = tokio::time::timeout(within, rx).await;
         match answer {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err(Refused::unreachable(
                 "The Reef went away before it answered.",
             )),
-            Err(_) => Err(Refused::unreachable(
-                "The Reef did not answer within 30 seconds.",
-            )),
+            Err(_) => Err(Refused::unreachable(&format!(
+                "The Reef did not answer within {} seconds.",
+                within.as_secs()
+            ))),
         }
     }
 
@@ -305,14 +410,14 @@ mod tests {
         let router = Router::default();
         assert_eq!(router.reach(), Reach::NoReef);
         let (off_tx, _off_rx) = mpsc::unbounded_channel();
-        router.announce(1, &off_tx, "reef-a", false);
+        router.announce(1, &off_tx, "reef-a", false, None);
         assert_eq!(router.reach(), Reach::Off);
         let refused = router.ask("route_prompt", json!({})).await.unwrap_err();
         assert_eq!(refused.code, code::OFF);
         assert!(not_here("abc1234", &router.reach(), None).contains("off in this fleet's Reef"));
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        router.announce(2, &tx, "reef-b", true);
+        router.announce(2, &tx, "reef-b", true, None);
         assert_eq!(router.reach(), Reach::On);
         let ask = router.ask("route_prompt", json!({"targetAgentId": "x"}));
         let answer = async {
@@ -374,5 +479,40 @@ mod tests {
             told(&Reach::On, Some(&limited)),
             "Host devbox: Too many prompts."
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_ask_removes_its_waiting_entry() {
+        let router = std::sync::Arc::new(Router::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        router.announce(1, &tx, "reef-a", true, Some(json!({ "ask": false })));
+        let task = tokio::spawn({
+            let router = router.clone();
+            async move {
+                let _ = router.ask("find", json!({})).await;
+            }
+        });
+        let _ = rx.recv().await.unwrap();
+        assert_eq!(router.lock().waiting.len(), 1);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(router.lock().waiting.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_ask_future_clears_waiting_map() {
+        let router = std::sync::Arc::new(Router::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        router.announce(1, &tx, "reef-a", true, Some(json!({ "ask": false })));
+        let mut fut = Box::pin(router.ask("find", json!({})));
+        let polled = tokio::select! {
+            biased;
+            _ = &mut fut => false,
+            frame = rx.recv() => frame.is_some(),
+        };
+        assert!(polled);
+        assert_eq!(router.lock().waiting.len(), 1);
+        drop(fut);
+        assert_eq!(router.lock().waiting.len(), 0);
     }
 }

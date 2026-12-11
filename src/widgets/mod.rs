@@ -2,6 +2,7 @@
 
 pub mod add_project;
 pub mod agent_controls;
+pub mod agent_details;
 pub mod agent_rename;
 pub mod label_picker;
 pub mod new_agent;

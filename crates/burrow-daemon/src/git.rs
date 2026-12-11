@@ -36,6 +36,9 @@ pub struct Output {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// Stdout was cut off at a byte cap ([`run_limited`]). The bytes kept are
+    /// not a complete result.
+    pub truncated: bool,
 }
 
 impl Output {
@@ -58,6 +61,19 @@ pub fn run(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<Output, String> {
+    run_limited(cwd, args, env, timeout, None)
+}
+
+/// [`run`], stopping once stdout passes `max_stdout` bytes. The child is
+/// killed and [`Output::truncated`] is set, so a diff larger than Paseo will
+/// parse does not have to be read to the end.
+pub fn run_limited(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    max_stdout: Option<usize>,
+) -> Result<Output, String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -70,56 +86,92 @@ pub fn run(
     for (key, value) in env {
         command.env(key, value);
     }
-    run_command(command, timeout).map_err(|err| format!("git {}: {err}", args.join(" ")))
+    run_command_limited(command, timeout, max_stdout)
+        .map_err(|err| format!("git {}: {err}", args.join(" ")))
 }
 
 /// Runs a prepared command, killing it after `timeout`. Its output is read on
 /// threads of its own, so a chatty child cannot fill a pipe and stall.
-pub fn run_command(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
+pub fn run_command(command: Command, timeout: Duration) -> std::io::Result<Output> {
+    run_command_limited(command, timeout, None)
+}
+
+fn run_command_limited(
+    mut command: Command,
+    timeout: Duration,
+    max_stdout: Option<usize>,
+) -> std::io::Result<Output> {
     let mut child = command.spawn()?;
-    let reader = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    };
-    let stdout = reader(
-        child
+    let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdout = {
+        let overflow = overflow.clone();
+        let pipe = child
             .stdout
             .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = reader(
-        child
+            .map(|p| Box::new(p) as Box<dyn Read + Send>);
+        std::thread::spawn(move || read_pipe(pipe, max_stdout, &overflow))
+    };
+    let stderr = {
+        let pipe = child
             .stderr
             .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
+            .map(|p| Box::new(p) as Box<dyn Read + Send>);
+        std::thread::spawn(move || {
+            read_pipe(pipe, None, &std::sync::atomic::AtomicBool::new(false))
+        })
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if Instant::now() >= deadline {
+        if overflow.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let mut stderr = stderr.join().unwrap_or_default();
-    if status.is_none() {
+    let (stdout, truncated) = stdout.join().unwrap_or_default();
+    let (mut stderr, _) = stderr.join().unwrap_or_default();
+    if status.is_none() && !truncated && !overflow.load(std::sync::atomic::Ordering::Relaxed) {
         stderr.push_str(&format!("\ntimed out after {}s", timeout.as_secs()));
     }
     Ok(Output {
         code: status.and_then(|s| s.code()),
         stdout,
         stderr,
+        truncated: truncated || overflow.load(std::sync::atomic::Ordering::Relaxed),
     })
+}
+
+/// Reads a pipe to the end, or until `max` bytes have been passed. Setting
+/// `overflow` lets the parent kill a child whose stdout will not be kept.
+fn read_pipe(
+    pipe: Option<Box<dyn Read + Send>>,
+    max: Option<usize>,
+    overflow: &std::sync::atomic::AtomicBool,
+) -> (String, bool) {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    if let Some(mut pipe) = pipe {
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if max.is_some_and(|max| bytes.len() > max) {
+                        truncated = true;
+                        overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), truncated)
 }
 
 /// A read: trimmed stdout when git succeeds with some, else `None`.

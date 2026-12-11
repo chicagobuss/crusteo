@@ -267,6 +267,102 @@ async fn projects_are_added_with_paseos_keys() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Paseo's CLI finds the workspace of `paseo run --workspace <id>`, and of
+/// `PASEO_WORKSPACE_ID` in a terminal, by asking for workspaces matching the
+/// id and taking the one that has it (`cli/src/commands/agent/run.ts`
+/// `resolveExistingRunWorkspace`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_is_found_by_its_id_as_paseos_cli_asks() {
+    let home = scratch("home");
+    let h = harness(&home, &burrow_daemon::ids::server_id()).await;
+    let folder = scratch("plain");
+    let source = json!({"kind": "directory", "path": text(&folder)});
+    let plain = h.create(json!({"source": source, "title": "Plain"})).await;
+    let hidden = h
+        .create(json!({"source": source, "title": "Hidden", "background": true}))
+        .await;
+    let ids = |reply: &Value| -> Vec<String> {
+        (reply["entries"].as_array().unwrap().iter())
+            .map(|entry| entry["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let find = |query: &Value| {
+        json!({"type": "fetch_workspaces_request", "filter": {"query": query},
+               "page": {"limit": 200}})
+    };
+    for made in [&plain, &hidden] {
+        assert!(made["error"].is_null(), "{made}");
+        let id = &made["workspace"]["id"];
+        assert_eq!(ids(&h.request(find(id)).await), [id.as_str().unwrap()]);
+    }
+    // By its folder too; a background workspace only by its id.
+    let by_folder = h.request(find(&json!(text(&folder)))).await;
+    assert_eq!(
+        ids(&by_folder),
+        [plain["workspace"]["id"].as_str().unwrap()]
+    );
+    assert!(ids(&h.request(find(&json!("no such"))).await).is_empty());
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `checkout_status_request`, which Paseo's sidebar reads before archiving a
+/// worktree workspace and refuses to archive past when it fails: a worktree
+/// Burrow cut, with a commit not pushed anywhere and a file git does not
+/// track, and a folder that is not a checkout at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkout_status_of_a_dirty_unpushed_worktree() {
+    let home = scratch("checkout-status-home");
+    let repo = repository("checkout-status");
+    let h = harness(&home, "srv_checkout_status").await;
+    let made = h
+        .create(json!({"source": {"kind": "worktree", "cwd": text(&repo),
+                                  "branchName": "topic/status"}}))
+        .await;
+    assert!(made["error"].is_null(), "{made}");
+    let tree = PathBuf::from(made["workspace"]["workspaceDirectory"].as_str().unwrap());
+    git(
+        &tree,
+        &["commit", "-q", "--allow-empty", "-m", "not pushed"],
+    );
+    std::fs::write(tree.join("untracked.txt"), "new").unwrap();
+
+    let status = h
+        .request(json!({"type": "checkout_status_request", "cwd": text(&tree)}))
+        .await;
+    assert_eq!(status["cwd"], text(&tree).as_str(), "{status}");
+    assert_eq!(status["isGit"], true, "{status}");
+    assert!(status["error"].is_null(), "{status}");
+    assert_eq!(status["currentBranch"], "topic/status", "{status}");
+    assert_eq!(
+        status["isDirty"], true,
+        "an untracked file counts: {status}"
+    );
+    assert_eq!(status["upstreamState"], "none", "never pushed: {status}");
+    assert!(status["aheadOfOrigin"].is_null(), "{status}");
+    assert!(status["upstreamRef"].is_null(), "{status}");
+    assert_eq!(status["isPaseoOwnedWorktree"], true, "{status}");
+    assert_eq!(status["baseRef"], "main", "{status}");
+    assert_eq!(
+        status["aheadBehind"],
+        json!({"ahead": 1, "behind": 0}),
+        "{status}"
+    );
+    assert!(status["mainRepoRoot"].is_string(), "{status}");
+
+    let plain = scratch("checkout-status-plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let not_git = h
+        .request(json!({"type": "checkout_status_request", "cwd": text(&plain)}))
+        .await;
+    assert_eq!(not_git["isGit"], false, "{not_git}");
+    assert!(not_git["error"].is_null(), "{not_git}");
+    assert!(not_git["isDirty"].is_null(), "{not_git}");
+    assert_eq!(not_git["hasRemote"], false, "{not_git}");
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspaces_are_made_for_folders_and_for_new_worktrees() {
     let home = scratch("home");

@@ -100,7 +100,8 @@ async fn needs_you_and_the_agent_list_follow_the_fleet() {
     assert_eq!(ny.parts[1]["ask"]["title"], "Bash");
     assert_eq!(ny.parts[1]["workspace"], "shop-search");
     assert_eq!(ny.parts[2]["state"], "failed");
-    assert_eq!(ny.parts[2]["labels"], json!(["infra", "billing"]));
+    // Its workspace's labels are not its place: it has no tiers.
+    assert!(ny.parts[2].get("tiers").is_none(), "{}", ny.parts[2]);
     assert_eq!(ny.parts[2]["notify"], true);
     phone
         .until("the lists", |p| {

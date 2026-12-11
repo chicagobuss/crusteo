@@ -631,7 +631,7 @@ fn activity_at(agent: &Agent) -> &str {
         .raw
         .get("attentionTimestamp")
         .and_then(Value::as_str)
-        .or(agent.updated_at.as_deref())
+        .or(agent.activity_at())
         .unwrap_or("")
 }
 

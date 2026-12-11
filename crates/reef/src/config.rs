@@ -1,8 +1,7 @@
 //! What Reef reads at start: a hosts file in crusteo's `hosts.json`
 //! format, and its own data dir, which holds its client id and the device
 //! tokens phones sign in with. Reef never reads crusteo's own
-//! `client-id.json`: its files have names of their own. Those crusteo-hub
-//! left are moved into place by [`crate::legacy`].
+//! `client-id.json`: its files have names of their own.
 
 use std::fs;
 use std::net::SocketAddr;
@@ -54,6 +53,15 @@ pub struct ReefConfig {
     /// Where `record.json` and the sinks' cursors are, when not in
     /// `data_dir`: the demo records into a dir given it, saving nothing else.
     pub record_dir: Option<PathBuf>,
+    /// Pause points a test can arm in routing (`notice-answer`,
+    /// `notice-claim`, `notice-delivered`); inert otherwise.
+    pub barriers: burrow_protocol::barrier::Barriers,
+    /// Find: its backends and its built-in index, kept in `data_dir` (in
+    /// memory without one). None is no index and no backends; the binary
+    /// reads `search.json` ([`search_config`]).
+    pub search: Option<crate::search::Config>,
+    /// The services `/api/proxy/<name>/` passes to (`proxy.json`).
+    pub proxy: Option<crate::proxy::Config>,
 }
 
 impl ReefConfig {
@@ -70,8 +78,25 @@ impl ReefConfig {
             host_names: Vec::new(),
             usage: None,
             record_dir: None,
+            barriers: Default::default(),
+            search: None,
+            proxy: None,
         }
     }
+}
+
+/// Find's config, from `search.json` in the data dir: the built-in index
+/// alone when there is no file.
+pub fn search_config(data_dir: &Path) -> Result<crate::search::Config, String> {
+    let config = crate::search::Config::load(&data_dir.join(crate::search::config::FILE))?;
+    Ok(config.unwrap_or_default())
+}
+
+/// The proxy's targets, from `proxy.json` in the data dir: none when there
+/// is no file.
+pub fn proxy_config(data_dir: &Path) -> Result<crate::proxy::Config, String> {
+    let config = crate::proxy::Config::load(&data_dir.join(crate::proxy::FILE))?;
+    Ok(config.unwrap_or_default())
 }
 
 /// The command line.
@@ -103,8 +128,7 @@ options:
   --port <n>        port to listen on (default 6798)
   --bind <addr>     address to listen on (default 127.0.0.1)
   --data-dir <dir>  where Reef keeps its client id and device tokens
-                    (default: a `reef-data` folder next to the hosts file;
-                    a `hub` folder there, from crusteo-hub, becomes it)
+                    (default: a `reef-data` folder next to the hosts file)
   --token <token>   accept this device token instead of the tokens file
   --open            no device tokens: anyone who can reach Reef can use it
   --host-name <name>  a DNS name Reef is reached by, such as the one
@@ -197,13 +221,48 @@ pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, 
 }
 
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(value).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|err| format!("{}: {err}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|err| format!("{}: {err}", path.display()))
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or("config");
+    let tmp = path.with_file_name(format!(".{stem}.{}.{n}.tmp", std::process::id()));
+    // Owner-only (0600 on Unix), synced, then renamed over the file, its
+    // directory synced: what is saved stays after a power loss and keeps
+    // host passwords and device tokens private.
+    let written = (|| {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {err}", path.display()));
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let synced = fs::File::open(dir).and_then(|dir| dir.sync_all());
+        synced.map_err(|err| format!("{}: {err}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// Saves the hosts, in crusteo's format, replacing the file whole.

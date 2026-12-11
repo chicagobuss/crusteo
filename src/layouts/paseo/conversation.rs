@@ -22,7 +22,7 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::text::{SelectionFormat, TextView, TextViewState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, FollowMode, InteractiveElement, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
     Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -127,6 +127,12 @@ pub struct Conversation {
     archive_finished: ArchiveFinished,
     /// A timeline item to scroll to once it is in the rows.
     reveal: Option<String>,
+    /// An entry Find found in older history: scrolled to once the page that
+    /// holds it is loaded. Its epoch is kept, so a same-numbered entry of
+    /// another epoch is not the one.
+    reveal_entry: Option<EntryJump>,
+    /// The find jump already copied off the session, by its generation.
+    find_jump_seen: u64,
     /// Fills its width instead of keeping to a column for reading, as in
     /// a Lanes card, whose lane sets how wide it is.
     wide: bool,
@@ -142,6 +148,17 @@ pub struct Conversation {
     keyboard: FocusHandle,
     /// A left press began in the stream; its release settles the keyboard.
     pressed: bool,
+    find_mark: Option<String>,
+    reveal_clear: Pixels,
+    // Lets refresh tell that older history was prepended (see there).
+    first_item: Option<String>,
+}
+
+// By item id, not row index: rows are rebuilt as older history loads.
+#[derive(Clone, Debug, Default)]
+pub struct ScrollMark {
+    following: bool,
+    top: Option<(String, Pixels)>,
 }
 
 /// Pending questions' forms by permission id.
@@ -197,6 +214,124 @@ struct TrackRow {
     detail: Option<String>,
     bucket: Bucket,
     created_at: String,
+}
+
+/// A find hit's place: the epoch its sequence belongs to, the sequence, and
+/// the time.
+#[derive(Clone)]
+struct EntryJump {
+    epoch: String,
+    seq: u64,
+    at: String,
+    /// Where the history began when the jump last asked for an older page.
+    /// A read that ends with it still there (the host is offline, or said
+    /// no) ends the jump, or each failure would ask at once for the next.
+    asked_at: Option<Option<u64>>,
+}
+
+/// What to do with a find jump, from the timeline loaded so far.
+#[derive(Debug, PartialEq, Eq)]
+enum JumpStep {
+    /// The conversation has no cursor yet. Keep the jump; it is not a failure.
+    Wait,
+    /// Page further back. The entry is older than what is loaded.
+    FetchOlder,
+    /// The epoch is a different one, or the history does not go back that
+    /// far. Drop the jump, and do not say it failed.
+    Drop,
+    /// The loaded page covers the sequence. Look the item up.
+    Show,
+}
+
+fn jump_step(loaded: Option<(&str, u64, bool)>, epoch: &str, seq: u64) -> JumpStep {
+    let Some((have, start, has_older)) = loaded else {
+        return JumpStep::Wait;
+    };
+    if have != epoch {
+        return JumpStep::Drop;
+    }
+    if seq < start {
+        return if has_older {
+            JumpStep::FetchOlder
+        } else {
+            JumpStep::Drop
+        };
+    }
+    JumpStep::Show
+}
+
+fn user_seq(item: &fleet::timeline::Item) -> Option<u64> {
+    match &item.kind {
+        ItemKind::User { seq, .. } => *seq,
+        _ => None,
+    }
+}
+
+/// The item a record points at. A user item with that sequence wins. Anything
+/// else has to share the record's time and sit in the gap between the user
+/// sequences around it. Two items in that gap with the same time are not
+/// guessed between: the first one is not assumed to be the hit.
+fn entry_index(items: &[&fleet::timeline::Item], seq: u64, at: &str) -> Option<usize> {
+    if let Some(index) = items.iter().position(|item| user_seq(item) == Some(seq)) {
+        return Some(index);
+    }
+    let mut found = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.timestamp != at {
+            continue;
+        }
+        let before = items[..index].iter().rev().find_map(|item| user_seq(item));
+        let after = items[index + 1..].iter().find_map(|item| user_seq(item));
+        let in_gap =
+            before.is_none_or(|earlier| earlier < seq) && after.is_none_or(|later| seq < later);
+        if in_gap {
+            found.push(index);
+        }
+    }
+    if found.len() == 1 {
+        return Some(found[0]);
+    }
+    if !found.is_empty() {
+        // Two items share that exact time. Guessing would land on the
+        // earlier one, which is not the hit.
+        return None;
+    }
+    // The time string did not match. A different shape, with millis or
+    // without, still lands on the nearest item at or after it.
+    let wanted = fleet::clock::parse_iso(at)?;
+    items.iter().position(|item| {
+        fleet::clock::parse_iso(&item.timestamp).is_some_and(|have| have >= wanted)
+    })
+}
+
+enum RevealOf {
+    Scroll(usize),
+    /// The list is not built yet. Look again when it is.
+    Keep,
+    /// The page covers the place and the list has rows, but this entry has
+    /// no row. Looking further will not give it one.
+    Stop,
+}
+
+fn reveal_of(row: Option<usize>, rows_empty: bool) -> RevealOf {
+    if let Some(row) = row {
+        RevealOf::Scroll(row)
+    } else if rows_empty {
+        RevealOf::Keep
+    } else {
+        RevealOf::Stop
+    }
+}
+
+/// Whether the session can drop its pending jump. Shown, or given up: a
+/// later open must not jump there again. While history is still loading,
+/// a view that does not exist yet may still need it.
+fn settles_find_jump(step: &JumpStep, reveal: Option<&RevealOf>) -> bool {
+    match step {
+        JumpStep::Wait | JumpStep::FetchOlder => false,
+        JumpStep::Drop => true,
+        JumpStep::Show => matches!(reveal, Some(RevealOf::Scroll(_)) | Some(RevealOf::Stop)),
+    }
 }
 
 impl Conversation {
@@ -318,11 +453,16 @@ impl Conversation {
             wide: false,
             archive_finished: ArchiveFinished::Idle,
             reveal: None,
+            reveal_entry: None,
+            find_jump_seen: 0,
             replies: Rc::default(),
             copy_menu: None,
             question_forms: Rc::default(),
             keyboard: cx.focus_handle().tab_stop(false),
             pressed: false,
+            find_mark: None,
+            reveal_clear: px(0.),
+            first_item: None,
         };
         let weak = cx.entity().downgrade();
         this.list.set_scroll_handler(move |event, _, cx| {
@@ -553,7 +693,13 @@ impl Conversation {
                             .map(|agent| TrackRow {
                                 id: agent.id.clone(),
                                 provider_subagent: false,
-                                finished: matches!(agent.status.as_str(), "idle" | "error"),
+                                // A stopped CLI (Paseo's `closed`, as every
+                                // agent is after its Burrow restarts) is as
+                                // finished as an idle one.
+                                finished: matches!(
+                                    agent.status.as_str(),
+                                    "idle" | "closed" | "error"
+                                ),
                                 label: agent.display_title(),
                                 detail: None,
                                 // Paseo shows a subagent's own state, not
@@ -931,6 +1077,7 @@ impl Conversation {
         let timeline = &session.timeline;
         if timeline.revision == self.revision {
             self.scroll_pending(cx);
+            self.try_reveal_entry(cx);
             if presentation_changed {
                 cx.notify();
             }
@@ -1001,6 +1148,25 @@ impl Conversation {
             rows.push(Row::Permission(i));
             prints.push(hash_str(&permission.id));
         }
+
+        // gpui's ListState::splice resets the scroll to the start of a
+        // spliced range that contains it, so prepending older history would
+        // jump the reader to the top. Re-anchor on the item they were on.
+        let anchor = if self.list.is_following_tail() {
+            None
+        } else {
+            let top = self.list.logical_scroll_top();
+            let prepended = (self.first_item.as_deref())
+                .and_then(|first| items.iter().position(|item| item.id == first))
+                .filter(|count| *count > 0);
+            match (self.rows.get(top.item_ix), prepended) {
+                (Some(Row::Item { index, .. }), Some(count)) => {
+                    Some((index + count, top.offset_in_item))
+                }
+                _ => None,
+            }
+        };
+        self.first_item = items.first().map(|item| item.id.clone());
 
         // Splice from the first row that changed so the list re-measures
         // only what moved and keeps the scroll position.
@@ -1080,10 +1246,20 @@ impl Conversation {
                 }
             }
         }
+        if let Some((index, offset_in_item)) = anchor
+            && let Some(row) = (rows.iter())
+                .position(|row| matches!(row, Row::Item { index: at, .. } if *at == index))
+        {
+            self.list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item,
+            });
+        }
         self.rows = Rc::new(rows);
         let running = timeline.is_running();
         self.scroll_pending(cx);
         self.try_reveal(cx);
+        self.try_reveal_entry(cx);
 
         if running && !self.ticking {
             self.ticking = true;
@@ -1267,9 +1443,83 @@ impl Conversation {
         )
     }
 
+    pub fn scroll_mark(&self, cx: &App) -> ScrollMark {
+        if self.list.is_following_tail() {
+            return ScrollMark {
+                following: true,
+                top: None,
+            };
+        }
+        let top = self.list.logical_scroll_top();
+        let items: Vec<&str> = (self.session.read(cx).timeline.items())
+            .map(|item| item.id.as_str())
+            .collect();
+        let item = (self.rows.iter().enumerate().skip(top.item_ix)).find_map(|(row, entry)| {
+            let Row::Item { index, .. } = entry else {
+                return None;
+            };
+            let offset = if row == top.item_ix {
+                top.offset_in_item
+            } else {
+                px(0.)
+            };
+            Some((items.get(*index)?.to_string(), offset))
+        });
+        ScrollMark {
+            following: false,
+            top: item,
+        }
+    }
+
+    pub fn restore_scroll(&mut self, mark: &ScrollMark, cx: &mut Context<Self>) {
+        self.reveal = None;
+        self.reveal_entry = None;
+        let row = (mark.top.as_ref()).and_then(|(id, offset)| {
+            let index = (self.session.read(cx).timeline.items()).position(|item| item.id == *id)?;
+            let row = (self.rows.iter())
+                .position(|row| matches!(row, Row::Item { index: at, .. } if *at == index))?;
+            Some((row, *offset))
+        });
+        match row {
+            Some((item_ix, offset_in_item)) if !mark.following => {
+                self.list.pause_following_tail();
+                self.list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item,
+                });
+            }
+            _ => {
+                self.list.set_follow_mode(FollowMode::Tail);
+                self.following = true;
+                self.navigation.set_reading_row(None);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_find_mark(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.find_mark != id {
+            self.find_mark = id;
+            cx.notify();
+        }
+    }
+
+    pub fn viewport(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    /// For when something floats over the top `clear` of the view.
+    pub fn reveal_item_below(&mut self, id: String, clear: Pixels, cx: &mut Context<Self>) {
+        self.reveal_clear = clear;
+        self.reveal = Some(id);
+        self.try_reveal(cx);
+        cx.notify();
+    }
+
     /// Scrolls to a timeline item, now or once its rows are built, as when
     /// find opens a card at a match.
     pub fn reveal_item(&mut self, id: String, cx: &mut Context<Self>) {
+        self.reveal_clear = px(0.);
         self.reveal = Some(id);
         self.try_reveal(cx);
         cx.notify();
@@ -1296,7 +1546,126 @@ impl Conversation {
                 item_ix: row,
                 offset_in_item: px(0.),
             });
+            if self.reveal_clear > px(0.) {
+                self.list.scroll_by(-self.reveal_clear);
+            }
             self.reveal = None;
+        }
+    }
+
+    /// Scrolls to an entry of the timeline Find found, perhaps in history not
+    /// loaded yet. `epoch` and `seq` are its place (from the record id), `at`
+    /// its time. History is paged back until that place is loaded. This does
+    /// not use the prompt index: a reply has no prompt sequence, and saying
+    /// the jump failed paints an error the reader did not ask for.
+    pub fn reveal_entry(&mut self, epoch: String, seq: u64, at: String, cx: &mut Context<Self>) {
+        self.reveal_entry = Some(EntryJump {
+            epoch,
+            seq,
+            at,
+            asked_at: None,
+        });
+        self.list.pause_following_tail();
+        self.try_reveal_entry(cx);
+        cx.notify();
+    }
+
+    fn try_reveal_entry(&mut self, cx: &mut Context<Self>) {
+        // A hit opened before this view existed left its place on the session.
+        let pending = self.session.read(cx).find_jump.clone();
+        if let Some((generation, epoch, seq, at)) = pending
+            && generation != self.find_jump_seen
+        {
+            self.find_jump_seen = generation;
+            self.reveal_entry = Some(EntryJump {
+                epoch,
+                seq,
+                at,
+                asked_at: None,
+            });
+            self.list.pause_following_tail();
+        }
+        let Some(jump) = self.reveal_entry.clone() else {
+            return;
+        };
+        let step = {
+            let session = self.session.read(cx);
+            let loaded = session.timeline.cursor.as_ref().map(|cursor| {
+                (
+                    cursor.epoch.clone(),
+                    cursor.start_seq,
+                    session.timeline.has_older,
+                )
+            });
+            jump_step(
+                loaded
+                    .as_ref()
+                    .map(|(epoch, start, older)| (epoch.as_str(), *start, *older)),
+                &jump.epoch,
+                jump.seq,
+            )
+        };
+        let settled = match step {
+            JumpStep::Wait => false,
+            JumpStep::FetchOlder => {
+                let (start, reading) = {
+                    let session = self.session.read(cx);
+                    let start = session.timeline.cursor.as_ref().map(|c| c.start_seq);
+                    (start, session.reading())
+                };
+                if reading {
+                    false
+                } else if jump.asked_at == Some(start) {
+                    self.reveal_entry = None;
+                    settles_find_jump(&JumpStep::Drop, None)
+                } else {
+                    if let Some(jump) = &mut self.reveal_entry {
+                        jump.asked_at = Some(start);
+                    }
+                    let (host, agent) = (self.host.clone(), self.agent_id.clone());
+                    self.core
+                        .store
+                        .update(cx, |store, cx| store.fetch_older(&host, &agent, cx));
+                    false
+                }
+            }
+            JumpStep::Drop => {
+                self.reveal_entry = None;
+                settles_find_jump(&JumpStep::Drop, None)
+            }
+            JumpStep::Show => {
+                let index = {
+                    let session = self.session.read(cx);
+                    let items: Vec<_> = session.timeline.items().collect();
+                    entry_index(&items, jump.seq, &jump.at)
+                };
+                let row = index.and_then(|index| {
+                    (self.rows.iter())
+                        .position(|row| matches!(row, Row::Item { index: at, .. } if *at == index))
+                });
+                let reveal = reveal_of(row, self.rows.is_empty());
+                let settled = settles_find_jump(&JumpStep::Show, Some(&reveal));
+                match reveal {
+                    RevealOf::Scroll(row) => {
+                        self.list.scroll_to(ListOffset {
+                            item_ix: row,
+                            offset_in_item: px(0.),
+                        });
+                        self.reveal_entry = None;
+                    }
+                    // The page covers the place, and the list has rows, but
+                    // this entry has none (it is hidden, or not one item).
+                    // Stop, rather than paging the rest of the history.
+                    RevealOf::Stop => self.reveal_entry = None,
+                    RevealOf::Keep => {}
+                }
+                settled
+            }
+        };
+        if settled {
+            let generation = self.find_jump_seen;
+            self.session
+                .update(cx, |session, _| session.finish_find_jump(generation));
         }
     }
 
@@ -1695,6 +2064,7 @@ fn fingerprint(item: &fleet::timeline::Item, expanded: bool) -> u64 {
         ItemKind::Todo { items, .. } => items.len().hash(&mut h),
         ItemKind::Notification { message, .. } => message.len().hash(&mut h),
         ItemKind::Compaction { loading, .. } => loading.hash(&mut h),
+        ItemKind::ProviderSwitch { to, carried, .. } => (to, carried).hash(&mut h),
     }
     h.finish()
 }
@@ -1726,6 +2096,12 @@ impl Render for Conversation {
         let agent_id = self.agent_id.clone();
         let remote_images = self.remote_images.clone();
         let host = self.host.clone();
+        let marked = self.find_mark.as_ref().and_then(|id| {
+            let index = (self.session.read(cx).timeline.items()).position(|item| item.id == *id)?;
+            (self.rows.iter())
+                .position(|row| matches!(row, Row::Item { index: at, .. } if *at == index))
+        });
+        let mark_color = with_alpha(p.accent, 0.14);
         let stream = list(self.list.clone(), move |ix, _window, cx| {
             let Some(row) = rows.get(ix).cloned() else {
                 return div().into_any_element();
@@ -1750,6 +2126,7 @@ impl Render for Conversation {
                 .w_full()
                 .flex()
                 .justify_center()
+                .when(marked == Some(ix), |row| row.bg(mark_color))
                 .pl(px(size::CONVERSATION_PADDING_LEFT))
                 .pr(px(size::CONVERSATION_PADDING_RIGHT))
                 .child(
@@ -2299,6 +2676,28 @@ fn render_row(
                         .child(div().flex_1().h(px(1.)).bg(p.border))
                         .into_any_element()
                 }
+                // The chat moved to another provider here: a divider, as a
+                // compaction is.
+                ItemKind::ProviderSwitch {
+                    from,
+                    to,
+                    carried,
+                    truncated,
+                    ..
+                } => {
+                    let label = format!(
+                        "Switched provider: {}",
+                        fleet::timeline::switch_label(from, to, *carried, *truncated)
+                    );
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(div().flex_1().h(px(1.)).bg(p.border))
+                        .child(div().text_size(size::sm()).text_color(p.muted).child(label))
+                        .child(div().flex_1().h(px(1.)).bg(p.border))
+                        .into_any_element()
+                }
             };
             let body = match ago {
                 Some(ago) => div()
@@ -2772,4 +3171,97 @@ fn permission_card(
     )
     .child(row)
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleet::timeline::{Item, ItemKind};
+
+    fn user(seq: u64, at: &str) -> Item {
+        Item {
+            id: format!("u{seq}"),
+            turn_id: None,
+            timestamp: at.into(),
+            kind: ItemKind::User {
+                text: String::new(),
+                images: Vec::new(),
+                image_files: Vec::new(),
+                seq: Some(seq),
+                client_message_id: None,
+                message_id: None,
+            },
+        }
+    }
+
+    fn reply(id: &str, at: &str) -> Item {
+        Item {
+            id: id.into(),
+            turn_id: None,
+            timestamp: at.into(),
+            kind: ItemKind::Assistant {
+                text: String::new(),
+                message_id: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_jump_waits_while_the_conversation_is_unloaded() {
+        assert_eq!(jump_step(None, "e1", 11), JumpStep::Wait);
+        assert_eq!(jump_step(Some(("e2", 1, true)), "e1", 11), JumpStep::Drop);
+        assert_eq!(
+            jump_step(Some(("e1", 20, true)), "e1", 11),
+            JumpStep::FetchOlder
+        );
+        assert_eq!(jump_step(Some(("e1", 20, false)), "e1", 11), JumpStep::Drop);
+        assert_eq!(jump_step(Some(("e1", 1, false)), "e1", 11), JumpStep::Show);
+    }
+
+    #[test]
+    fn a_reply_is_the_one_after_its_prompt_not_an_earlier_twin() {
+        let items = [
+            user(1, "t"),
+            reply("r1", "t"),
+            user(10, "s"),
+            reply("r2", "t"),
+        ];
+        let refs: Vec<&Item> = items.iter().collect();
+        assert_eq!(entry_index(&refs, 11, "t"), Some(3));
+        assert_eq!(entry_index(&refs, 1, "t"), Some(0));
+        let twins = [
+            user(1, "a"),
+            reply("r1", "t"),
+            reply("r2", "t"),
+            user(10, "b"),
+        ];
+        let refs: Vec<&Item> = twins.iter().collect();
+        assert_eq!(entry_index(&refs, 5, "t"), None);
+    }
+
+    #[test]
+    fn a_time_in_another_shape_lands_on_the_nearest_at_or_after() {
+        let items = [
+            user(1, "2026-01-01T00:00:00.000Z"),
+            reply("r1", "2026-01-01T00:00:01.500Z"),
+            reply("r2", "2026-01-01T00:00:05.000Z"),
+        ];
+        let refs: Vec<&Item> = items.iter().collect();
+        assert_eq!(entry_index(&refs, 4, "2026-01-01T00:00:01Z"), Some(1));
+        assert_eq!(entry_index(&refs, 4, "2025-12-31T23:00:00Z"), Some(0));
+        assert_eq!(entry_index(&refs, 4, "2026-02-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn a_jump_still_loading_stays_pending_and_a_dropped_one_is_released() {
+        assert!(!settles_find_jump(&JumpStep::Wait, None));
+        assert!(!settles_find_jump(&JumpStep::FetchOlder, None));
+        assert!(settles_find_jump(&JumpStep::Drop, None));
+        assert!(settles_find_jump(
+            &JumpStep::Show,
+            Some(&RevealOf::Scroll(3))
+        ));
+        assert!(settles_find_jump(&JumpStep::Show, Some(&RevealOf::Stop)));
+        assert!(!settles_find_jump(&JumpStep::Show, Some(&RevealOf::Keep)));
+    }
 }

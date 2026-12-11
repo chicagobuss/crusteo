@@ -44,6 +44,16 @@ button.switch.on::after { transform: translateX(18px); background: #fff; }
 select, input, textarea { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 10px; min-width: 0; }
 [hidden] { display: none !important; }
+.find { flex-shrink: 0; max-height: 40vh; overflow-y: auto; padding: 6px 12px 8px; border-bottom: 1px solid var(--border);
+  background: var(--bg); }
+.findnote { font-size: 12px; color: var(--muted); font-style: italic; padding: 2px 0; }
+.findanswer { font-size: 14px; white-space: pre-wrap; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; margin: 4px 0; }
+.findhead { font-size: 12px; color: var(--muted); padding: 6px 0 2px; }
+.findhit { padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.findhit:hover { background: var(--surface); }
+.findhit .t { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.findhit .s { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chips { display: flex; gap: 4px; overflow: hidden; margin-top: 3px; }
 .chip { --c: var(--faint); flex-shrink: 0; font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 8px; color: var(--c);
   background: color-mix(in srgb, var(--c) 14%, transparent); border: 1px solid color-mix(in srgb, var(--c) 32%, transparent); }
@@ -69,16 +79,17 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
   overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .block .name .n { font-weight: 500; opacity: .7; }
 .block.waiting .name { right: 30px; }
-/* A label raised to a band: its lanes inside one frame, its name on top. */
+/* A tier's band: the lanes sharing it inside one frame, its name on top;
+   a t2's band inside its t1's, a thinner frame. */
 .band { position: absolute; border-radius: 12px; border: 2px solid var(--border); background: color-mix(in srgb, var(--muted) 8%, transparent);
   transition: left .4s, top .4s, width .4s, height .4s; }
+.band.inner { border-width: 1px; border-radius: 10px; }
 .band .name { position: absolute; left: 8px; right: 8px; top: 2px; font-size: 12px; line-height: 16px; font-weight: 700;
   letter-spacing: .02em; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .band.tinted { border-color: color-mix(in srgb, var(--c) 60%, var(--border)); background: color-mix(in srgb, var(--c) 14%, transparent); }
 .band.tinted .name { color: color-mix(in srgb, var(--c) 70%, var(--text)); }
-.mlane .lanehead .bandbtn { font-size: 12.5px; font-weight: 500; padding: 3px 9px; border-radius: 12px; border: 1px solid var(--border);
-  background: var(--surface); color: var(--text); }
-.mlane .lanehead .bandbtns { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.mlane .lanehead .lanetitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.mlane .lanehead .lanetitle .sep { opacity: .6; }
 .block .badge { position: absolute; right: 4px; top: 2px; min-width: 20px; height: 20px; border-radius: 10px; padding: 0 6px;
   background: var(--warn); color: #111; font-weight: 700; font-size: 12px; display: grid; place-items: center; }
 /* Idle is a muted blue, not grey, so it stays apart from the grey of age. */
@@ -410,7 +421,6 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .working { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--run); padding: 2px 0 6px; }
 .queued { display: flex; gap: 4px; align-items: center; font-size: 12px; color: var(--muted); padding: 0 0 4px; }
 .queued .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.queued.bad .t { color: var(--bad); }
 .field { position: relative; display: flex; align-items: flex-end; background: var(--surface); border: 1px solid var(--border);
   border-radius: 18px; padding: 4px 4px 4px 12px; }
 .field .send, .field .steer { align-self: flex-end; }
@@ -469,7 +479,10 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .hostline { display: flex; gap: 8px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--border); }
 .hostline .dots { padding: 0; }
 .hostline .name { font-weight: 600; } .hostline .why { color: var(--muted); font-size: 12px; }
-.hostline.hasprov { border-bottom: none; padding-bottom: 2px; }
+.hostline.hasprov, .hostline.haslink { border-bottom: none; padding-bottom: 2px; }
+.hostlink { font-size: 12px; color: var(--muted); padding: 0 0 6px 18px; border-bottom: 1px solid var(--border); }
+.hostlink.warn { color: var(--warn); }
+.hostlink.open { border-bottom: none; padding-bottom: 0; }
 .hostprov { display: flex; flex-wrap: wrap; gap: 2px 12px; padding: 0 0 6px 18px; border-bottom: 1px solid var(--border);
   font-size: 12px; color: var(--muted); }
 .hostprov .behind { color: var(--warn); }
@@ -529,13 +542,12 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .alink .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .alink .when { flex-shrink: 0; color: var(--faint); font-size: 12px; }
 .alink .new { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
-.chips.edit { flex-wrap: wrap; overflow: visible; gap: 6px; margin-top: 4px; }
-.chip.big { font-size: 13px; line-height: 26px; padding: 0 4px 0 10px; border-radius: 13px; display: inline-flex; align-items: center; gap: 2px; }
-.chip.big button { background: none; border: none; color: inherit; padding: 0 4px; line-height: 0; height: 26px; }
-.chip.add { padding: 0 10px; cursor: pointer; font: inherit; font-size: 13px; line-height: 26px; height: 28px; }
-.chip.add::before { content: "+ "; }
-.newlabel { display: flex; gap: 6px; margin-top: 8px; }
-.newlabel input { flex: 1; }
+/* The tier editor: a row per tier, its name, its value's colour, and what
+   is typed, offered the values under the tiers above. */
+.tierrow { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+.tierrow .tiern { width: 20px; font-size: 13px; font-weight: 650; color: var(--muted); }
+.tierrow .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--border); }
+.tierrow input { flex: 1; min-width: 0; }
 .convsub { display: flex; align-items: center; gap: 6px; margin-top: 2px; min-width: 0; }
 .convsub .spec { flex: 0 1 auto; min-width: 0; font-size: 11px; line-height: 16px; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -564,14 +576,22 @@ button.primary.danger { background: var(--bad); border-color: var(--bad); color:
   <button class="icon" id="gear" aria-label="Settings"></button>
 </div>
 <div class="controls" id="controls" hidden>
-  <input id="query" type="search" placeholder="Search" autocomplete="off">
+  <input id="query" type="search" placeholder="Find" autocomplete="off">
+  <button id="ask" title="Ask a question" hidden>Ask</button>
   <select id="group" aria-label="Group"></select>
+  <select id="depth" aria-label="Tiers shown"></select>
   <select id="host" aria-label="Host"></select>
   <select id="label" aria-label="Label"></select>
-  <select id="bands" aria-label="Bands" hidden></select>
   <select id="state" aria-label="State"></select>
   <select id="background" aria-label="Background workspaces"></select>
   <button id="keytoggle" title="The key to the tiles' colours">Key</button>
+</div>
+<!-- Find beyond what is on screen: Reef's search, and Ask. -->
+<div class="find" id="find" hidden>
+  <div class="findnote" id="findnote" hidden></div>
+  <div class="findanswer" id="findanswer" hidden></div>
+  <div class="findhead" id="findhead" hidden>In older conversations</div>
+  <div id="findhits"></div>
 </div>
 <div class="app phone" id="app">
   <!-- Only for signing in. -->
@@ -586,7 +606,7 @@ button.primary.danger { background: var(--bad); border-color: var(--bad); color:
       <div class="headside">
         <div class="acts">
           <button class="icon" id="bell" aria-label="Notifications for this agent"></button>
-          <button class="icon" id="labels" aria-label="Labels" title="Labels"></button>
+          <button class="icon" id="labels" aria-label="Lane (tiers)" title="Lane (tiers)"></button>
           <button class="icon" id="archive" aria-label="Archive" title="Archive"></button>
           <button class="icon" id="delete" aria-label="Delete" title="Delete"></button>
           <button class="icon" id="close" aria-label="Close"></button>
@@ -652,7 +672,9 @@ let details = {};
 const busy = {};           // action key -> true while it runs
 const failed = {};         // action key -> what went wrong
 const forms = {};          // ask id -> {selected, other}
-let ws = null, open = null, backoff = 1000, nextReq = 0, hosts = [], settings = {}, labelColors = {};
+// `tiers`: Reef's tier values (colour and order), every place an agent can
+// be filtered by, and the colours a value may be given.
+let ws = null, open = null, backoff = 1000, nextReq = 0, hosts = [], settings = {}, tiers = { values: {}, places: [], palette: [] };
 // The conversation last opened: the middle of the views' round (currentAgent).
 let lastAgent = null;
 // The Reef this page talks to: its version and commit, for About.
@@ -662,11 +684,11 @@ let reefInfo = {};
 let convTurns = 3, following = true;
 
 const STATES = { needs_input: "Needs input", failed: "Failed", running: "Working", done: "Done" };
-const GROUPS = { none: "No groups", state: "By state", host: "By host", label: "By label", combination: "By combination",
-  workspace: "By workspace" };
-// The groupings that have bands: by label, and by combination, where the
-// raised labels an agent has are one band together, as in crusteo's Lanes.
-const BANDED = new Set(["label", "combination"]);
+// By lane is by tiers, as crusteo's Lanes: each agent's crusteo_t1,
+// crusteo_t2, … together, under bands of the tiers they share.
+const GROUPS = { none: "No groups", state: "By state", host: "By host", label: "By lane", workspace: "By workspace" };
+// How many tiers By lane draws: a phone has no room for every t3's box.
+const DEPTHS = { 0: "All tiers", 1: "t1 only", 2: "t1 and t2" };
 // How the list is looked at, and what it is empty of.
 const MODES = {
   unseen: { sort: "needs", attention: "unseen", empty: "Nothing new: you've seen every finished turn." },
@@ -676,24 +698,19 @@ const MODES = {
 
 // ---- preferences, per device --------------------------------------------
 
-// Before the rename to Skiff these keys began with hub-. Move them once,
-// so a phone keeps its choices and its token.
-for (const [from, to] of [["hub-prefs", "skiff-prefs"], ["hub-token", "skiff-token"]]) {
-  try {
-    const old = localStorage.getItem(from);
-    if (old !== null) {
-      if (localStorage.getItem(to) === null) localStorage.setItem(to, old);
-      localStorage.removeItem(from);
-    }
-  } catch (e) {}
-}
 
 // background: "" follows Reef's setting, else "shown" or "hidden".
 const prefs = Object.assign({ group: "label", query: "", host: "", label: "", state: "",
-  background: "", filters: false, bands: [], listMode: "unseen" }, (() => { try { return JSON.parse(localStorage.getItem("skiff-prefs")) || {}; } catch (e) { return {}; } })());
-// Labels are how a fleet is organised, as in crusteo's Lanes: group by
-// them unless this device chose otherwise.
+  background: "", filters: false, listMode: "unseen" }, (() => { try { return JSON.parse(localStorage.getItem("skiff-prefs")) || {}; } catch (e) { return {}; } })());
+// Lanes are how a fleet is organised, as in crusteo's: group by them
+// unless this device chose otherwise.
 if (!prefs.groupChosen) prefs.group = "label";
+// By combination was by labels together; a lane is that now. Raised bands
+// and a label filter by id are gone: bands come from the tiers.
+if (!GROUPS[prefs.group]) prefs.group = "label";
+if (!DEPTHS[prefs.depth]) prefs.depth = "0";
+delete prefs.bands;
+if (prefs.label && prefs.label[0] !== "\u0000") prefs.label = "";
 // The map is all there is now, with the list over it; the tabs before it
 // (Needs you, Agents) and their settings are gone.
 prefs.tab = "map";
@@ -711,18 +728,32 @@ function savePrefs() { try { localStorage.setItem("skiff-prefs", JSON.stringify(
 // Whether lists show agents of Paseo's background workspaces: this
 // device's choice, else Reef's.
 function showsBackground() { return prefs.background ? prefs.background === "shown" : settings.show_background !== false; }
-// Background workspaces' agents as a label: the label filter's choice
-// (no label is spelt with a control character) and, by label, their group.
-const BG_LABEL = "\u0000background", BG_GROUP = "background";
+// Background workspaces' agents as a place: the filter's choice (no tier
+// is spelt with a control character) and, by lane, their group. Unplaced
+// is agents with no tier, both.
+const BG_LABEL = "\u0000background", BG_GROUP = "background", UNPLACED = "\u0000unlabelled";
 
+// The token also kept here: a browser that refuses storage (a private
+// window, say) would otherwise lose it on the next reconnect.
+let heldToken = null;
+function keepToken(t) {
+  heldToken = t;
+  try { localStorage.setItem("skiff-token", t); } catch (e) {}
+}
 function token() {
   const hash = new URLSearchParams(location.hash.slice(1));
   if (hash.get("token")) {
-    try { localStorage.setItem("skiff-token", hash.get("token")); } catch (e) {}
+    keepToken(hash.get("token"));
     history.replaceState(null, "", location.pathname);
-    return hash.get("token");
+    return heldToken;
   }
-  try { return localStorage.getItem("skiff-token"); } catch (e) { return null; }
+  try { return localStorage.getItem("skiff-token") || heldToken; } catch (e) { return heldToken; }
+}
+function forgetToken() {
+  const had = heldToken || (() => { try { return localStorage.getItem("skiff-token"); } catch (e) { return null; } })();
+  heldToken = null;
+  try { localStorage.removeItem("skiff-token"); } catch (e) {}
+  return had;
 }
 
 function newId() {
@@ -777,8 +808,12 @@ function connect() {
   };
 }
 
+// While the sign-in form is up, nothing redraws over it, and coming back to
+// the page does not reconnect and empty it.
+let signingIn = false;
 function signIn(problem) {
   // The form is all there is until a token is taken.
+  signingIn = true;
   $("app").className = "app phone";
   $("mappane").hidden = $("convpane").hidden = $("recentpane").hidden = true;
   $("listpane").hidden = false;
@@ -788,7 +823,7 @@ function signIn(problem) {
   form.append(el("div", "small", problem || "Paste the device token Reef printed when it started."));
   const input = el("input"); input.placeholder = "device token"; input.autocomplete = "off";
   form.append(input, el("button", "primary", "Sign in"));
-  form.onsubmit = (e) => { e.preventDefault(); try { localStorage.setItem("skiff-token", input.value.trim()); } catch (err) {} connect(); };
+  form.onsubmit = (e) => { e.preventDefault(); keepToken(input.value.trim()); signingIn = false; connect(); };
   body.append(form);
   status("");
 }
@@ -796,8 +831,10 @@ function signIn(problem) {
 function receive(m) {
   switch (m.type) {
     case "welcome":
-      backoff = 1000; status(""); hosts = m.hosts; settings = m.settings || {}; labelColors = m.labels || {};
+      backoff = 1000; status(""); hosts = m.hosts; settings = m.settings || {}; tiers = m.tiers || tiers;
       reefInfo = m.hub || {};
+      // What Find has: whether this Reef offers Ask.
+      searchOffer = m.search || {}; drawFind();
       // Keep showing what was there until each view's new snapshot replaces
       // it: wiping first flashes "Loading..." and loses the reader's place.
       for (const id in views) views[id].stale = true;
@@ -805,7 +842,7 @@ function receive(m) {
       // Usage is one small view Reef keeps current itself.
       send({ type: "subscribe", id: "usage", view: "usage" });
       return drawAll();
-    case "hosts": hosts = m.hosts; labelColors = m.labels || labelColors; fillSelects(); drawChrome(); drawMap(); drawRecent(); if (sheet === "hosts") drawSheet();
+    case "hosts": hosts = m.hosts; tiers = m.tiers || tiers; fillSelects(); drawChrome(); drawMap(); drawRecent(); if (sheet === "hosts") drawSheet();
       // Not under a finger that is typing: rebuilding would close the keyboard.
       if (panel && panel.kind === "create" && !composing()) drawPanel();
       return sheet && !composing() && drawSheet();
@@ -822,8 +859,7 @@ function receive(m) {
       return;
     case "error":
       if (m.code === "unauthorized") {
-        let had = null;
-        try { had = localStorage.getItem("skiff-token"); localStorage.removeItem("skiff-token"); } catch (e) {}
+        const had = forgetToken();
         ws.onclose = null; ws.close(); ws = null;
         return signIn(had ? "That token was not accepted. Paste a current one." : null);
       }
@@ -898,9 +934,7 @@ function listFilter() {
 // The map, always there under everything else.
 function subscribeList() {
   mapState.focusSent = "";
-  // The labels this device raised to bands; only a label map has them.
-  send({ type: "subscribe", id: "map", view: "map", group: prefs.group, filter: listFilter(), focus: [],
-    bands: BANDED.has(prefs.group) ? prefs.bands : [] });
+  send({ type: "subscribe", id: "map", view: "map", group: prefs.group, filter: listFilter(), focus: [] });
 }
 
 // A filter changed: the map and, if it is up, the list.
@@ -916,6 +950,10 @@ function subscribeConv() {
 function detailKey(item) { return open ? open.host + "/" + open.id + "|" + item.id + "|" + (item.at || "") : ""; }
 
 function openAgent(agent) {
+  // A jump is only for the hit that asked for it. Opening an agent any
+  // other way, or opening one at all, drops a jump that has not landed.
+  // A hit sets its jump again after this returns.
+  find.jump = null;
   if (open && views.conv) send({ type: "unsubscribe", id: "conv" });
   delete views.conv;
   details = {};
@@ -949,6 +987,155 @@ function seenWhileOpen() {
   const a = views.conv && views.conv.fields.agent;
   if (!open || !a || !a.unseen || document.hidden) return;
   if (!markSeen(open)) { clearTimeout(seenLater); seenLater = setTimeout(seenWhileOpen, SEEN_AGAIN_MS + 100); }
+}
+
+// ---- Find: older conversations, and Ask, through Reef -----------------------
+//
+// The same two things as on the desktop. Find filters what is on screen
+// as you type; once typing pauses, or on Enter, Reef's /api/search adds
+// matches in older conversations below. Ask is a question after a ?, or the
+// Ask button, sent to /api/ask on Enter: only when this Reef offers it. An
+// answer may stream, each line replacing the one before. A new keystroke
+// drops the request out, and Reef drops its backend's.
+
+const FIND_PAUSE = 500;
+// What the welcome said Find has (`ask`: whether Ask is offered).
+let searchOffer = {};
+const find = { ctrl: null, timer: null, hits: [], answer: null, note: null, searching: false, jump: null };
+
+function findQuestion(text) {
+  const t = (text || "").trimStart();
+  return t.startsWith("?") ? t.slice(1).trim() : null;
+}
+
+function findReset() {
+  if (find.ctrl) find.ctrl.abort();
+  find.ctrl = null; find.hits = []; find.answer = null; find.note = null; find.searching = false;
+}
+
+// One call to Reef, its answers (one, or a line each) handed to `take`.
+async function findCall(path, body, take) {
+  if (find.ctrl) find.ctrl.abort();
+  const ctrl = new AbortController();
+  find.ctrl = ctrl; find.searching = true; drawFind();
+  const headers = { "Content-Type": "application/json" };
+  const t = token();
+  if (t) headers.Authorization = "Bearer " + t;
+  try {
+    const r = await fetch(path, { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+    if (!r.ok) throw new Error("Reef answered " + r.status);
+    if ((r.headers.get("content-type") || "").includes("ndjson") && r.body && r.body.getReader) {
+      const reader = r.body.getReader(), decoder = new TextDecoder();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let at;
+        while ((at = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, at).trim();
+          buffer = buffer.slice(at + 1);
+          if (line && find.ctrl === ctrl) { take(JSON.parse(line)); drawFind(); }
+        }
+      }
+      if (buffer.trim() && find.ctrl === ctrl) take(JSON.parse(buffer));
+    } else {
+      // The body is already buffered, so parsing it can outlive this query.
+      // Check again once it has been read, or a slow answer overwrites a newer one.
+      const body = await r.json();
+      if (find.ctrl === ctrl) take(body);
+    }
+  } catch (e) {
+    if (e.name !== "AbortError" && find.ctrl === ctrl) find.note = "Find: " + (e.message || "it did not work");
+  }
+  if (find.ctrl === ctrl) { find.ctrl = null; find.searching = false; drawFind(); }
+}
+
+function findSearch() {
+  const q = $("query").value.trim();
+  if (q.length < 2 || findQuestion(q) !== null) return;
+  find.answer = null;
+  findCall("/api/search", { q, limit: 30 }, (a) => { find.hits = a.hits || []; find.note = a.note || null; });
+}
+
+// Hits, then agents an answer cites that no hit is of. A frame with an
+// answer and agents but no hits still lists those agents.
+function findRows(a) {
+  const hits = Array.isArray(a.hits) ? a.hits.slice() : [];
+  for (const agent of a.agents || []) {
+    const id = agent && agent.agent_id;
+    if (!id) continue;
+    const host = agent.host || "";
+    if (hits.some((h) => h.agent_id === id && (h.host || "") === host)) continue;
+    hits.push({
+      host, agent_id: id, title: agent.title || id, snippet: agent.reason || "", kind: "", at: "",
+    });
+  }
+  return hits;
+}
+
+function findAsk() {
+  const q = findQuestion($("query").value);
+  if (!q || !searchOffer.ask) { drawFind(); return; }
+  find.hits = []; find.answer = null; find.note = null;
+  findCall("/api/ask", { q, limit: 30 }, (a) => {
+    // Each line replaces the one before, answer included: a line that no
+    // longer carries one withdraws it.
+    find.hits = findRows(a);
+    find.answer = a.answer || null;
+    find.note = a.note || null;
+  });
+}
+
+// A Find or Ask row opens that agent's conversation. The map's own cards
+// do this by growing into it; a hit has to as well, or the conversation
+// stays hidden behind the map. When the entry's time is one Skiff has
+// loaded, the conversation opens there.
+function openFindHit(h) {
+  if (!h || !h.host || !h.agent_id) return;
+  const title = h.title || h.agent_id;
+  const key = h.host + "/" + h.agent_id;
+  const jump = h.at ? { host: h.host, id: h.agent_id, at: h.at, tries: 0 } : null;
+  if (recent.open || recent.under) {
+    recent.open = false;
+    recent.under = true;
+    $("recentpane").classList.add("under");
+    mapState.fromList = true;
+  }
+  if (mapState.level === "near") {
+    mapState.near = key;
+    openAgent({ host: h.host, id: h.agent_id, title });
+  } else {
+    enterNear(key, null, title);
+  }
+  find.jump = jump;
+  if (find.jump) following = false;
+}
+
+function drawFind() {
+  const q = $("query").value.trim(), asking = findQuestion(q) !== null;
+  $("ask").hidden = !searchOffer.ask;
+  $("query").placeholder = searchOffer.ask ? "Find, or ? to ask" : "Find";
+  const show = !$("controls").hidden && (find.hits.length || find.answer || find.note || find.searching || asking);
+  $("find").hidden = !show;
+  if (!show) return;
+  let note = find.note;
+  if (find.searching) note = asking ? "Asking…" : "Looking in older conversations…";
+  else if (asking && !find.answer && !find.hits.length && !note) {
+    note = searchOffer.ask ? "Enter asks" : "This Reef does not answer questions";
+  }
+  $("findnote").hidden = !note; $("findnote").textContent = note || "";
+  $("findanswer").hidden = !find.answer; $("findanswer").textContent = find.answer || "";
+  $("findhead").hidden = !find.hits.length;
+  const box = $("findhits");
+  box.innerHTML = "";
+  for (const h of find.hits) {
+    const row = el("div", "findhit");
+    row.append(el("div", "t", (h.title || h.agent_id) + " · " + h.host),
+      el("div", "s", [h.kind, h.at ? ago(h.at) : "", h.snippet].filter(Boolean).join(" · ")));
+    row.onclick = () => openFindHit(h);
+    box.append(row);
+  }
 }
 
 // ---- notifications ----------------------------------------------------------
@@ -1134,6 +1321,31 @@ function toggle(label, on, key, onclick) {
   return b;
 }
 
+// The same line the desktop draws from a host's link health.
+function linkAge(ms) {
+  const s = (Date.now() - ms) / 1000;
+  if (!(s >= 0)) return "";
+  if (s < 45) return "now";
+  if (s < 3600) return Math.max(1, Math.floor(s / 60)) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h";
+  return Math.floor(s / 86400) + "d";
+}
+function linkLine(link) {
+  if (!link || !link.state) return null;
+  let head = "link ";
+  if (link.state === "connected") {
+    const age = link.connectedSince ? linkAge(link.connectedSince) : "";
+    head += age ? "up " + age : "up";
+  } else if (link.state === "connecting") head += "connecting";
+  else head += "lost";
+  const parts = [head];
+  const rtt = link.rttMedianMs != null ? link.rttMedianMs : link.rttMs;
+  if (link.state === "connected" && rtt != null) parts.push(rtt + " ms");
+  const drops = link.dropsLastHour || 0;
+  parts.push(drops + " drops/h");
+  const warn = link.state === "lost" || drops > 0 || (link.rttMedianMs > 200);
+  return { text: parts.join(" · "), warn: warn };
+}
 function ago(iso) {
   const s = (Date.now() - Date.parse(iso)) / 1000;
   if (!(s >= 0)) return "";
@@ -1258,6 +1470,7 @@ function listShown() { return recent.open; }
 // What the top bar held when drawChrome last looked, to fit the dials to it.
 let barHeld = "";
 function drawChrome() {
+  if (signingIn) return;
   const app = $("app");
   app.className = "app map";
   $("listpane").hidden = true;
@@ -1272,12 +1485,13 @@ function drawChrome() {
   $("view-list").className = list || recent.under ? "on" : "";
   // The map's own options go while the list is up.
   $("group").hidden = list;
-  $("bands").hidden = list || !BANDED.has(prefs.group);
+  $("depth").hidden = list || prefs.group !== "label";
   $("keytoggle").hidden = list;
   $("keytoggle").className = prefs.ageKeyHidden ? "" : "on";
   // The map's and list's filters mean nothing to one conversation: put
   // away while it is open, back with the map or the list.
   $("controls").hidden = !prefs.filters || mapState.level === "near";
+  drawFind();
   $("options").classList.toggle("on", !!prefs.filters);
   const active = ["host", "label", "state", "query"].filter((k) => prefs[k]).length + (prefs.background ? 1 : 0);
   $("options").innerHTML = icon("sliders") + (active ? '<span class="n">' + active + "</span>" : "");
@@ -1307,51 +1521,68 @@ function fillSelects() {
     s.value = value;
   };
   fill("group", Object.entries(GROUPS), prefs.group);
+  fill("depth", Object.entries(DEPTHS), String(prefs.depth));
   fill("host", [["", "Any host"], ...hosts.map((h) => [h.name, h.name])], prefs.host);
-  // Reef's catalog, by id; a filter saved by name, before labels had ids,
-  // becomes its label's id.
-  const labels = Object.entries(labelColors).map(([id, l]) => [id, l.name]).sort((a, b) => a[1].localeCompare(b[1]));
-  if (prefs.label && prefs.label !== BG_LABEL && !labelColors[prefs.label]) {
-    const named = labels.find(([, name]) => labelKey(name) === labelKey(prefs.label));
-    if (named) { prefs.label = named[0]; savePrefs(); }
+  // Every place, in lane order, each tier in under the one above it: a
+  // place is everyone under it. A place no agent is at any more is kept
+  // while chosen, so the filter does not quietly change.
+  const places = (tiers.places || []).map((p) => [p.key, " ".repeat(p.path.length - 1) + p.path[p.path.length - 1]]);
+  if (prefs.label && ![UNPLACED, BG_LABEL].includes(prefs.label) && !places.some(([k]) => k === prefs.label)) {
+    places.push([prefs.label, placeTitle(prefs.label)]);
   }
   // Background goes with them when they are hidden.
   const dropped = prefs.label === BG_LABEL && !showsBackground();
   if (dropped) { prefs.label = ""; savePrefs(); }
-  fill("label", [["", "Any label"], ...labels, ...(showsBackground() ? [[BG_LABEL, "Background"]] : [])],
+  fill("label", [["", "Any lane"], ...places, [UNPLACED, "Unplaced"], ...(showsBackground() ? [[BG_LABEL, "Background"]] : [])],
     prefs.label);
-  // The map's bands: raise any label, or lower a raised one.
-  const raised = new Set(prefs.bands || []), choices = bandChoices();
-  const up = choices.filter(([k]) => raised.has(k)), down = choices.filter(([k]) => !raised.has(k));
-  // A raised label since deleted is kept (it may come back) but not counted.
-  fill("bands", [["", up.length ? "Bands (" + up.length + ")" : "Bands"],
-    ...up.map(([k, name]) => ["-" + k, "Lower " + name]), ...down.map(([k, name]) => ["+" + k, "Raise " + name])], "");
   fill("state", [["", "Any state"], ...Object.entries(STATES)], prefs.state);
   fill("background", [["", "Background: " + (settings.show_background === false ? "hidden" : "shown") + " (Reef)"],
     ["shown", "Background shown"], ["hidden", "Background hidden"]], prefs.background);
-  $("query").value = prefs.query;
+  // A question is not the saved filter (that stays empty), and a filter
+  // being typed has not been saved yet. A hosts or settings push must not
+  // put the saved text back over either.
+  const draft = $("query");
+  if (findQuestion(draft.value) === null && document.activeElement !== draft) draft.value = prefs.query;
   return dropped;
 }
 
 
-// ---- labels -----------------------------------------------------------------------
+// ---- tiers ------------------------------------------------------------------------
+//
+// An agent's place is its tiers, its own labels crusteo_t1, crusteo_t2, …:
+// each distinct set is a lane, and lanes sharing a tier sit under its band.
+// Reef keeps each value's colour and order and sends them; a value it has
+// not styled yet shows in the colour its name picks.
 
 function labelKey(name) { return name.split(/\s+/).filter(Boolean).join(" ").toLowerCase(); }
-// A label nobody defined yet shows in the colour its name picks, as Reef
-// picks it (Paseo's identity hash), so a new one keeps its colour.
 const IDENTITY = ["#a392d5", "#6aa6ce", "#6cae96", "#cc8f64", "#d87da3", "#9299d5", "#6cacab", "#d88381", "#b29d64", "#7ba1d5"];
 function identityColor(name) {
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (Math.imul(h, 31) + name.charCodeAt(i)) | 0;
   return IDENTITY[Math.abs(h) % IDENTITY.length];
 }
-// Reef sends the catalog's labels by id; rows name them.
-function labelNamed(name) { const key = labelKey(name); return Object.values(labelColors).find((l) => labelKey(l.name) === key); }
-function labelColor(name) { const l = labelNamed(name); return l ? l.color : identityColor(name.trim()); }
-// A label group's colour, from its key ("label:" alone is No label).
-function groupColor(key) {
-  if (!key || !key.startsWith("label:") || key.length <= 6) return "";
-  return (labelColors[key.slice(6)] || {}).color || "";
+function labelColor(name) { const v = (tiers.values || {})[labelKey(name)]; return v ? v.color : identityColor(labelKey(name)); }
+// A place's tiers from its key: a band's ("\0band:[...]") or a lane's
+// ("\0tiers:[...]"); null for any other.
+function placePath(key) {
+  const m = /^\u0000(?:band|tiers):(.*)$/s.exec(key || "");
+  if (!m) return null;
+  try { return JSON.parse(m[1]); } catch (e) { return null; }
+}
+function placeTitle(key) {
+  const path = placePath(key);
+  return path ? path.map((v) => v || "–").join(" › ") : key === UNPLACED ? "Unplaced" : key;
+}
+// The values known for tier `depth` (0 for t1) under `parent`, in Reef's
+// order, for the tier editor's suggestions.
+function tierChoices(depth, parent) {
+  const out = [];
+  for (const p of tiers.places || []) {
+    if (p.path.length !== depth + 1 || !p.path[depth]) continue;
+    if (parent && parent.some((v, i) => labelKey(v || "") !== labelKey(p.path[i] || ""))) continue;
+    if (!out.includes(p.path[depth])) out.push(p.path[depth]);
+  }
+  return out;
 }
 function tint(elm, color) { if (color) { elm.style.setProperty("--c", color); elm.classList.add("tinted"); } }
 function chips(labels) {
@@ -1854,7 +2085,12 @@ function drawConv() {
   for (const turn of v.parts) {
     const t = el("div", "turn");
     if (turn.clipped) t.append(el("div", "small", turn.clipped + " earlier steps"));
-    for (const item of turn.items) { const node = renderItem(item); node.dataset.id = item.id; t.append(node); }
+    for (const item of turn.items) {
+      const node = renderItem(item);
+      node.dataset.id = item.id;
+      if (item.at) node.dataset.at = item.at;
+      t.append(node);
+    }
     if (turn.footer) {
       const f = el("div", "footer");
       f.append(agoSpan("", turn.footer.at, true));
@@ -1865,11 +2101,43 @@ function drawConv() {
   }
   for (const a of v.fields.asks || []) body.append(askCard(a));
   if (failed.archive) body.append(el("div", "error", failed.archive));
+  // A hit asked to open at its entry. Load earlier turns until that time
+  // is on screen, then leave the reader there. Skiff only has the time, so
+  // that is as close as it can land.
+  let jumping = find.jump && open && find.jump.host === open.host && find.jump.id === open.id;
+  if (jumping) {
+    const node = [...body.querySelectorAll("[data-at]")].find((n) => n.dataset.at === find.jump.at);
+    if (node) {
+      following = false;
+      firstDraw = false;
+      node.scrollIntoView({ block: "center" });
+      find.jump = null;
+      return;
+    }
+    if (v.fields.has_older && find.jump.tries < 16 && !busy.older) {
+      find.jump.tries++;
+      busy.older = true;
+      ask({ type: "older", id: "conv", turns: 3 }, () => {
+        delete busy.older;
+        convTurns = Math.min(convTurns + 3, 50);
+        drawConv();
+      });
+    } else if (!busy.older) {
+      // Nothing earlier left, or the tries are used up. Following and the
+      // first draw are both off while a jump is in progress, which would
+      // leave the reader near the top of the history just loaded. Follow
+      // the end again.
+      find.jump = null;
+      jumping = false;
+      following = true;
+    }
+  }
   // Follow the end while there; otherwise put the item being read back
-  // where it was, whatever came or went above it.
+  // where it was, whatever came or went above it. A jump still waiting on
+  // earlier turns must not be pulled back to the end.
   const back = anchor && body.querySelector('[data-id="' + CSS.escape(anchor.id) + '"]');
-  if (firstDraw || following || !back) scroller.scrollTop = scroller.scrollHeight;
-  else scroller.scrollTop += back.getBoundingClientRect().top - anchor.top;
+  if (!jumping && (firstDraw || following || !back)) scroller.scrollTop = scroller.scrollHeight;
+  else if (!jumping) scroller.scrollTop += back.getBoundingClientRect().top - anchor.top;
   firstDraw = false;
 }
 
@@ -2327,6 +2595,7 @@ function renderItem(item) {
     case "todo": return el("div", "item small", item.label + " (" + item.done + "/" + item.total + ")");
     case "notice": return el("div", "item small", item.text);
     case "compaction": return el("div", "item small", "— " + item.label + " —");
+    case "switch": return el("div", "item small", "— Switched provider: " + item.label + " —");
     default: return el("div", "item small", item.kind);
   }
 }
@@ -2350,10 +2619,15 @@ function sizeDraft() {
 // Redrawn only when what it shows changes, so its buttons stay put under
 // a finger while the conversation streams.
 let composerDrawn = "";
+// A provider picked in an agent's details (Paseo 0.19): the next message
+// moves the chat there. By host/agent: {provider, model, label}.
+let switchTo = {};
+const switchKey = (host, id) => host + "/" + id;
 function drawComposer() {
   const v = views.conv;
   const busyNow = working();
-  const drawn = JSON.stringify([open && open.id, busyNow, v && v.fields.queued, busy, failed]);
+  const staged = open && switchTo[switchKey(open.host, open.id)];
+  const drawn = JSON.stringify([open && open.id, busyNow, v && v.fields.queued, v && v.fields.queue_held, v && v.fields.queues, busy, failed, staged]);
   if (drawn === composerDrawn) return;
   composerDrawn = drawn;
   const bar = $("working");
@@ -2366,23 +2640,43 @@ function drawComposer() {
   if (failed.stop) bar.append(el("span", "error", failed.stop));
   const queue = $("queue");
   queue.innerHTML = "";
-  for (const m of (v && v.fields.queued) || []) {
-    const row = el("div", "queued" + (m.error ? " bad" : ""));
-    row.append(el("span", "t", (m.error ? "Not sent: " : "Next: ") + m.text + (m.images ? " [" + m.images + " image(s)]" : "")));
-    row.append(button("Steer", "plain small", "steer:" + m.id, () =>
-      act("steer:" + m.id, { action: "steer", host: open.host, agent: open.id, message_id: m.id })));
-    const drop = button("", "icon", "drop:" + m.id, () =>
-      act("drop:" + m.id, { action: "unqueue", host: open.host, agent: open.id, message_id: m.id }));
-    if (!busy["drop:" + m.id]) drop.innerHTML = icon("close", 14);
-    drop.title = "Drop";
-    row.append(drop);
+  if (staged) {
+    const row = el("div", "queued");
+    row.append(el("span", "t", "Your next message moves this chat to " + staged.label + "."));
+    const keep = el("button", "plain small", "Stay");
+    keep.onclick = () => { delete switchTo[switchKey(open.host, open.id)]; composerDrawn = ""; drawComposer(); drawPanel(); };
+    row.append(keep);
     queue.append(row);
   }
-  $("steer").hidden = !busyNow;
+  // The host's queue for this agent: Steer sends a message into the
+  // running turn now (with everything before it), Drop takes it out. One
+  // already on its way can be neither.
+  const waiting = (v && v.fields.queued) || [];
+  if (waiting.length && v.fields.queue_held) {
+    queue.append(el("div", "queued", "Held after Stop: these go with your next message."));
+  }
+  for (const m of waiting) {
+    const row = el("div", "queued");
+    const from = m.from ? m.from + ": " : "";
+    row.append(el("span", "t", (m.sending ? "Sending: " : "Next: ") + from + m.text));
+    if (!m.sending) {
+      row.append(button("Steer", "plain small", "steer:" + m.id, () =>
+        act("steer:" + m.id, { action: "steer", host: open.host, agent: open.id, message_id: m.id })));
+      const drop = button("", "icon", "drop:" + m.id, () =>
+        act("drop:" + m.id, { action: "unqueue", host: open.host, agent: open.id, message_id: m.id }));
+      if (!busy["drop:" + m.id]) drop.innerHTML = icon("close", 14);
+      drop.title = "Drop";
+      row.append(drop);
+    }
+    queue.append(row);
+  }
+  // A host without a queue takes a message sent mid-turn as a steer.
+  const queues = !!(v && v.fields.queues);
+  $("steer").hidden = !busyNow || !queues;
   $("steer").disabled = !!busy.send;
   $("send").disabled = !!busy.send || !!shrinking;
-  $("send").title = busyNow ? "Queue: send when this turn ends" : "Send";
-  $("send").setAttribute("aria-label", busyNow ? "Queue" : "Send");
+  $("send").title = busyNow ? (queues ? "Queue: send when this turn ends" : "Steer: send into this turn") : "Send";
+  $("send").setAttribute("aria-label", busyNow ? (queues ? "Queue" : "Steer") : "Send");
   $("send-error").hidden = !failed.send;
   $("send-error").textContent = failed.send || "";
 }
@@ -2390,13 +2684,20 @@ function drawComposer() {
 function sendAs(action) {
   const text = $("draft").value;
   if ((!text.trim() && !attached.length) || !open || shrinking) return;
-  const message = { action, host: open.host, agent: open.id, text, message_id: newId() };
+  // `busy`: what the button said (Queue or Send), so Reef does what it showed.
+  const message = { action, host: open.host, agent: open.id, text, message_id: newId(), busy: working() };
   if (attached.length) message.images = attached.map((a) => ({ data: a.data, mime_type: a.mime }));
+  // A switch staged in the details carries this message to the new provider.
+  const key = switchKey(open.host, open.id), staged = switchTo[key];
+  if (staged) Object.assign(message, { action: "switch_provider", provider: staged.provider, model: staged.model || undefined });
   // What you send is what you want to see next.
   following = true;
   toEnd();
   act("send", message, (r) => {
-    if (r.ok) { $("draft").value = ""; sizeDraft(); attached = []; drawAttached(); }
+    if (r.ok) {
+      $("draft").value = ""; sizeDraft(); attached = []; drawAttached();
+      if (staged) { delete switchTo[key]; composerDrawn = ""; drawComposer(); }
+    }
   });
 }
 
@@ -2540,7 +2841,14 @@ function drawSheet() {
       line.append(el("span", "name", h.name));
       const since = h.since ? (h.state === "online" ? "up " : h.state + " ") + ago(h.since) : h.state;
       line.append(el("span", "why", [since, h.agents + " agents", h.version, h.reason].filter(Boolean).join(" · ")));
+      const health = linkLine(h.link);
+      if (health) line.classList.add("haslink");
       box.append(line);
+      if (health) {
+        const row = el("div", "hostlink" + (health.warn ? " warn" : ""), health.text);
+        if (h.providers && h.providers.length) row.classList.add("open");
+        box.append(row);
+      }
       // The CLIs the host runs; one behind the fleet's newest is marked.
       if (h.providers && h.providers.length) {
         line.classList.add("hasprov");
@@ -2611,13 +2919,12 @@ function drawSheet() {
   document.body.append(wrap);
 }
 
-// ---- panels: a new agent, labels, confirmations -------------------------------------------
+// ---- panels: a new agent, an agent's lane, confirmations ----------------------------------
 // Each draws from its own state, kept here, and only when that changes:
 // what is typed is stored as it is typed, so nothing a delta does closes
 // the keyboard or loses it, and a redraw puts the focus back.
 
-let panel = null;          // {kind: "create" | "labels" | "confirm", key, ...}
-const labelDrafts = {};    // a label editor's "New label" text, by editor
+let panel = null;          // {kind: "create" | "tiers" | "confirm", key, ...}
 
 function showPanel(state) { panel = state; drawPanel(); }
 function closePanel() { panel = null; drawPanel(); }
@@ -2636,7 +2943,7 @@ function drawPanel() {
   box.setAttribute("role", "dialog");
   const head = el("div", "phead"), body = el("div", "pbody"), foot = el("div", "pfoot");
   if (panel.kind === "create") drawCreate(head, body, foot);
-  else if (panel.kind === "labels") drawLabels(head, body, foot);
+  else if (panel.kind === "tiers") drawTiers(head, body, foot);
   else if (panel.kind === "details") drawDetails(head, body, foot);
   else if (panel.kind === "about") drawAbout(head, body, foot);
   else drawConfirm(head, body, foot);
@@ -2672,59 +2979,65 @@ function textField(tag, name, value, placeholder, oninput) {
 }
 function panelError(foot, key) { foot.append(failed[key] ? el("div", "error", failed[key]) : el("span", "grow")); }
 
-// Labels, as chips to take off, the fleet's other labels to put on, and a
-// new one by name. `chosen` is changed in place.
-function labelEditor(box, chosen, editor) {
-  const current = el("div", "chips edit");
-  for (const name of chosen) {
-    const chip = el("span", "chip big", name);
-    const color = labelColor(name);
-    if (color) chip.style.setProperty("--c", color);
-    const x = el("button");
-    x.innerHTML = icon("close", 12); x.setAttribute("aria-label", "Remove " + name);
-    x.onclick = () => { chosen.splice(chosen.indexOf(name), 1); drawPanel(); };
-    chip.append(x);
-    current.append(chip);
+// An agent's lane: a place picked whole, or its tiers typed, t1 first,
+// each offered the values already under the tiers above it. `chosen`, the
+// tiers as typed, is changed in place.
+const TIERS_EDITED = 3;
+function tierEditor(box, chosen, editor) {
+  // Any place there is, in one go.
+  const pick = select(editor + "-place", [["", "Pick a lane…"], ...(tiers.places || []).map((p) =>
+    [p.key, " ".repeat(p.path.length - 1) + p.path[p.path.length - 1]])], "", (key) => {
+    const path = placePath(key);
+    if (!path) return;
+    chosen.length = 0;
+    path.forEach((v) => chosen.push(v || ""));
+    drawPanel();
+  });
+  box.append(pick);
+  const lists = [];
+  const offer = (i) => {
+    const list = lists[i];
+    list.innerHTML = "";
+    const parent = chosen.slice(0, i).map((v) => (v || "").trim() || null);
+    for (const v of tierChoices(i, parent)) { const o = el("option"); o.value = v; list.append(o); }
+  };
+  const lane = el("div", "small");
+  const shown = () => {
+    const path = tierPath(chosen);
+    lane.textContent = path.length ? "Lane: " + path.map((v) => v || "–").join(" › ") : "Unplaced: no tiers";
+  };
+  for (let i = 0; i < TIERS_EDITED; i++) {
+    const row = el("div", "tierrow");
+    const list = el("datalist");
+    list.id = editor + "-tier-" + i;
+    lists.push(list);
+    const input = textField("input", editor + "-t" + (i + 1), chosen[i] || "", i ? "none" : "none (unplaced)", (v) => {
+      chosen[i] = v;
+      for (let j = i + 1; j < TIERS_EDITED; j++) offer(j);
+      shown();
+    });
+    input.setAttribute("list", list.id);
+    const swatch = el("i", "swatch");
+    if ((chosen[i] || "").trim()) swatch.style.background = labelColor(chosen[i]);
+    row.append(el("span", "tiern", "t" + (i + 1)), swatch, input, list);
+    box.append(row);
   }
-  if (!chosen.length) current.append(el("span", "small", "No labels"));
-  box.append(current);
-  const known = Object.values(labelColors).map((l) => l.name)
-    .filter((n) => !chosen.some((c) => labelKey(c) === labelKey(n))).sort((a, b) => a.localeCompare(b));
-  if (known.length) {
-    const offer = el("div", "chips edit");
-    for (const name of known) {
-      const b = el("button", "chip add", name);
-      const color = labelColor(name);
-      if (color) b.style.setProperty("--c", color);
-      b.onclick = () => { chosen.push(name); drawPanel(); };
-      offer.append(b);
-    }
-    box.append(offer);
-  }
-  const row = el("div", "newlabel");
-  const input = textField("input", editor + "-label", labelDrafts[editor] || "", "New label", (v) => { labelDrafts[editor] = v; });
-  const add = () => { if (takeLabelDraft(chosen, editor)) drawPanel(); };
-  input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } };
-  const b = el("button", "", "Add");
-  b.onclick = add;
-  row.append(input, b);
-  box.append(row);
+  for (let i = 0; i < TIERS_EDITED; i++) offer(i);
+  shown();
+  box.append(lane);
 }
-// A label typed but not added yet counts: it is added before saving.
-function takeLabelDraft(chosen, editor) {
-  const name = (labelDrafts[editor] || "").split(/\s+/).filter(Boolean).join(" ");
-  labelDrafts[editor] = "";
-  if (!name) return false;
-  if (!chosen.some((c) => labelKey(c) === labelKey(name))) chosen.push(name);
-  return true;
+// The tiers typed, as Reef takes them: spaces collapsed, none trailing.
+function tierPath(chosen) {
+  const path = chosen.map((v) => (v || "").split(/\s+/).filter(Boolean).join(" ") || null);
+  while (path.length && !path[path.length - 1]) path.pop();
+  return path;
 }
 
 // The new-agent form. Its choices come from Reef per host (the host's
 // providers and workspaces); the last ones used on each host are kept.
 const OTHER = "\u0000other";
-// Its labels start as the workspace's default (those its agents share) and
-// start again when the workspace changes; `labelsFor` is the one they are for.
-const createForm = { host: "", provider: "", model: "", mode: "", thinking: "", workspace: "", cwd: "", labels: [], labelsFor: null, text: "" };
+// Its tiers start as those of the lane the map is in, if any.
+const createForm = { host: "", provider: "", model: "", mode: "", thinking: "", workspace: "", cwd: "", tiers: [], text: "" };
 const createOptions = {};  // host -> {loading, error, data}
 
 function remembered(host) { return ((prefs.create || {}).hosts || {})[host] || {}; }
@@ -2736,6 +3049,7 @@ function openCreate() {
   const host = current || online.find((h) => h.name === last) || online[0] || hosts[0];
   delete failed.create;
   pickHost(host ? host.name : "");
+  createForm.tiers = laneTiers();
   showPanel({ kind: "create", key: "create" });
 }
 
@@ -2754,9 +3068,21 @@ function loadOptions(host) {
   ask({ type: "create_options", host }, (r) => {
     createOptions[host] = r.ok ? { data: r } : { error: (r.error && r.error.message) || "Could not load the choices", data: known.data };
     if (panel && panel.kind === "create") drawPanel();
+    if (panel && panel.kind === "details" && panel.host === host) drawPanel();
     if (open && open.host === host) drawSpec();
   });
 }
+
+// One model's effort for an id: that effort, else the model's default,
+// else its first. `fellBack` when the id itself was not offered.
+function effortOf(model, id) {
+  const options = (model && model.thinking) || [];
+  const chosen = options.find((t) => t.id === id)
+    || options.find((t) => model && t.id === model.thinking_default)
+    || options[0] || null;
+  return { options, chosen, fellBack: !!(chosen && id !== chosen.id) };
+}
+function choiceOptions(list) { return (list || []).map((item) => [item.id, item.label]); }
 
 // What the form shows: the choices made, else each one's default.
 function createChoices() {
@@ -2767,9 +3093,8 @@ function createChoices() {
   const provider = ready.find((p) => p.id === f.provider) || ready.find((p) => p.id === "claude") || ready[0] || null;
   const models = (provider && provider.models) || [], modes = (provider && provider.modes) || [];
   const model = models.find((m) => m.id === f.model) || models.find((m) => m.default) || models[0] || null;
-  const mode = modes.find((m) => m.id === f.mode) || modes.find((m) => m.id === provider.mode) || null;
-  const thinkings = (model && model.thinking) || [];
-  const thinking = thinkings.find((t) => t.id === f.thinking) || thinkings.find((t) => t.id === model.thinking_default) || thinkings[0] || null;
+  const mode = modes.find((m) => m.id === f.mode) || modes.find((m) => provider && m.id === provider.mode) || null;
+  const thinking = effortOf(model, f.thinking).chosen;
   const workspaces = data.workspaces || [];
   const other = f.workspace === OTHER || !workspaces.length;
   const workspace = other ? null : workspaces.find((w) => w.id === f.workspace) || workspaces[0];
@@ -2795,7 +3120,7 @@ function drawCreate(head, body, foot) {
     field(left, "Provider");
     left.append(select("provider", c.ready.map((p) => [p.id, p.label]), c.provider.id, pick("provider")));
     field(right, "Model");
-    right.append(select("model", c.provider.models.map((m) => [m.id, m.label]), c.model ? c.model.id : "", pick("model")));
+    right.append(select("model", choiceOptions(c.provider.models), c.model ? c.model.id : "", pick("model")));
     pair.append(left, right);
     body.append(pair);
     if (c.provider.modes.length || c.thinking) {
@@ -2803,13 +3128,13 @@ function drawCreate(head, body, foot) {
       if (c.provider.modes.length) {
         const box = el("div");
         field(box, "Mode");
-        box.append(select("mode", c.provider.modes.map((m) => [m.id, m.label]), c.mode ? c.mode.id : "", pick("mode")));
+        box.append(select("mode", choiceOptions(c.provider.modes), c.mode ? c.mode.id : "", pick("mode")));
         pair2.append(box);
       }
       if (c.thinking) {
         const box = el("div");
         field(box, "Thinking");
-        box.append(select("thinking", c.model.thinking.map((t) => [t.id, t.label]), c.thinking.id, pick("thinking")));
+        box.append(select("thinking", choiceOptions(c.model.thinking), c.thinking.id, pick("thinking")));
         pair2.append(box);
       }
       body.append(pair2);
@@ -2828,11 +3153,8 @@ function drawCreate(head, body, foot) {
     } else {
       body.append(el("div", "small", c.workspace.directory));
     }
-    const place = f.host + "/" + (c.other ? OTHER : c.workspace.id);
-    if (f.labelsFor !== place) { f.labels = defaultLabels(c); f.labelsFor = place; }
-    field(body, "Labels");
-    labelEditor(body, f.labels, "create");
-    body.append(el("div", "small", "This agent's own. " + (c.other ? "" : "It starts with the labels this workspace's agents share.")));
+    field(body, "Lane");
+    tierEditor(body, f.tiers, "create");
     field(body, "First message");
     const text = textField("textarea", "text", f.text, "What should the agent do?", (v) => { f.text = v; });
     text.rows = 4; text.autocapitalize = "sentences";
@@ -2848,16 +3170,14 @@ function drawCreate(head, body, foot) {
 function submitCreate() {
   const c = createChoices(), f = createForm;
   if (!c || !c.provider || busy.create) return;
-  takeLabelDraft(f.labels, "create");
   const text = f.text.trim(), cwd = f.cwd.trim();
   failed.create = !text ? "Write what the agent should do" : c.other && !cwd ? "Type a directory on " + f.host : "";
   if (failed.create) return drawPanel();
   delete failed.create;
   const message = { action: "create", host: f.host, provider: c.provider.id, text, message_id: newId() };
-  // Left as they started, Reef works the default out itself.
-  const start = defaultLabels(c);
-  const same = start.length === f.labels.length && f.labels.every((l) => start.some((s) => labelKey(s) === labelKey(l)));
-  if (!same) message.labels = f.labels.slice();
+  // Its lane from the start; with none it is unplaced.
+  const path = tierPath(f.tiers);
+  if (path.length) message.tiers = path;
   if (c.model) message.model = c.model.id;
   if (c.mode) message.mode = c.mode.id;
   if (c.thinking) message.thinking = c.thinking.id;
@@ -2868,36 +3188,39 @@ function submitCreate() {
     prefs.create.hosts[f.host] = { provider: message.provider, model: message.model, mode: message.mode, thinking: message.thinking,
       workspace: c.other ? OTHER : message.workspace, cwd: c.other ? cwd : "" };
     savePrefs();
-    f.text = ""; f.labels = []; f.labelsFor = null;
+    f.text = ""; f.tiers = [];
     closePanel();
-    if (r.labels_error) flash("Created, but not labelled", r.labels_error);
     const title = text.split("\n")[0];
     if (prefs.tab === "map") enterNear(r.key, null); else openAgent({ host: r.host, id: r.agent, title });
   });
   drawPanel();
 }
 
-function defaultLabels(c) { return c.other ? [] : [...(c.workspace.labels || [])]; }
-
-// The open agent's own labels.
-function openLabels() {
-  if (!open) return;
-  const agent = (views.conv && views.conv.fields.agent) || open;
-  delete failed.relabel;
-  labelDrafts.labels = "";
-  showPanel({ kind: "labels", key: "relabel", host: open.host, id: open.id, workspace: agent.workspace, labels: [...(agent.labels || [])] });
+// The tiers of the lane the map is in, for a new agent made there.
+function laneTiers() {
+  const L = mapState.layout;
+  const block = mapState.level !== "far" && L && L.blocks.find((b) => b.key === mapState.lane);
+  return block && block.path ? block.path.map((v) => v || "") : [];
 }
 
-function drawLabels(head, body, foot) {
-  head.append(el("h3", "", "Labels"));
+// The open agent's lane, its tiers: its own labels, so other agents in its
+// workspace keep theirs.
+function openTiers() {
+  if (!open) return;
+  const agent = (views.conv && views.conv.fields.agent) || open;
+  delete failed.set_tiers;
+  showPanel({ kind: "tiers", key: "set_tiers", host: open.host, id: open.id, tiers: (agent.tiers || []).map((v) => v || "") });
+}
+
+function drawTiers(head, body, foot) {
+  head.append(el("h3", "", "Lane"));
   body.classList.add("form");
-  body.append(el("div", "lead small", "These are this agent’s own: other agents in “" + (panel.workspace || "its workspace") + "” keep theirs."));
-  labelEditor(body, panel.labels, "labels");
-  panelError(foot, "relabel");
+  body.append(el("div", "lead small", "An agent’s lane is its tiers, its own labels crusteo_t1 to crusteo_t3. Lanes that share a tier sit under its band."));
+  tierEditor(body, panel.tiers, "tiers");
+  panelError(foot, "set_tiers");
   const target = panel;
-  foot.append(button("Save", "primary", "relabel", () => {
-    takeLabelDraft(target.labels, "labels");
-    act("relabel", { action: "relabel", host: target.host, agent: target.id, labels: target.labels }, (r) => {
+  foot.append(button("Move", "primary", "set_tiers", () => {
+    act("set_tiers", { action: "set_tiers", host: target.host, agent: target.id, tiers: tierPath(target.tiers) }, (r) => {
       if (panel !== target) return;
       if (r.ok) closePanel(); else drawPanel();
     });
@@ -2974,6 +3297,206 @@ function saveRename() {
   });
 }
 
+// The id a details picker shows: what was just chosen, until the fleet
+// says the same, else what the agent runs now.
+function picked(field, fallback) {
+  const draft = panel && panel.draft;
+  if (draft && Object.prototype.hasOwnProperty.call(draft, field)) return draft[field];
+  return fallback || "";
+}
+function settleDraft(agent, modeId) {
+  const draft = panel.draft;
+  if (!draft) return;
+  if (draft.model !== undefined && draft.model === (agent.model || "")) delete draft.model;
+  if (draft.thinking !== undefined && draft.thinking === (agent.thinking || "")) delete draft.thinking;
+  if (draft.mode !== undefined && draft.mode === (modeId || "")) delete draft.mode;
+}
+function sameDetails(host, id) {
+  return panel && panel.kind === "details" && panel.host === host && panel.id === id;
+}
+// "Saved" and a fallback note stay a few seconds, then a redraw clears them.
+function fresh(at) { return at && Date.now() - at < 4000; }
+function scheduleClear(id) {
+  clearTimeout(panel.saveTimer);
+  panel.saveTimer = setTimeout(() => {
+    if (panel && panel.kind === "details" && panel.id === id) drawPanel();
+  }, 4200);
+}
+function rememberSaved(field) {
+  panel.saved = Object.assign({}, panel.saved, { [field]: Date.now() });
+  scheduleClear(panel.id);
+}
+// A change that waits for the next turn, and only these: Claude's effort,
+// Codex's model, effort and mode, Antigravity's model.
+function waitsForNextTurn(provider, field) {
+  if (provider === "claude") return field === "thinking";
+  if (provider === "codex") return field === "model" || field === "thinking" || field === "mode";
+  if (provider === "antigravity") return field === "model";
+  return false;
+}
+function settingNotes(provider, field, action, running) {
+  const notes = [];
+  if (busy[action]) notes.push(["small", "Saving…"]);
+  else if (failed[action]) notes.push(["error", failed[action]]);
+  else if (fresh(panel.saved && panel.saved[field])) notes.push(["small", "Saved"]);
+  if (field === "thinking" && panel.effortNote && fresh(panel.effortNote.at)) notes.push(["small", panel.effortNote.text]);
+  if (running && waitsForNextTurn(provider, field)) notes.push(["small", "Applies from the next turn"]);
+  return notes;
+}
+function pickerLine(box, name, control, notes) {
+  const line = el("div", "fact");
+  line.append(el("span", "k", name));
+  const v = el("span", "v");
+  control.setAttribute("aria-label", name);
+  control.style.maxWidth = "100%";
+  v.append(control);
+  line.append(v);
+  box.append(line);
+  for (const [cls, text] of notes) box.append(el("div", cls + " note-left", text));
+}
+// The choices, with the current id kept when the list has not got it, so
+// the select does not jump to another.
+function optionsFor(list, current) {
+  const options = choiceOptions(list);
+  if (current && !options.some((o) => o[0] === current)) options.unshift([current, current]);
+  else if (!current) options.unshift(["", "—"]);
+  return options;
+}
+
+// Model, effort or mode: sent as it changes. An error puts the picker
+// back; the fleet's next picture is what stays on success.
+function saveSetting(action, field, value) {
+  if (!value || busy[action]) return;
+  const agent = (views.conv && views.conv.fields.agent) || open || {};
+  const details = (views.conv && views.conv.fields.details) || {};
+  const current = field === "mode" ? picked("mode", details.mode) : picked(field, agent[field]);
+  if (value === current) return;
+  const host = panel.host, id = panel.id;
+  panel.draft = Object.assign({}, panel.draft, { [field]: value });
+  if (panel.saved) delete panel.saved[field];
+  if (field === "thinking") delete panel.effortNote;
+  act(action, { action, host, agent: id, [field]: value }, (r) => {
+    if (!sameDetails(host, id)) return;
+    if (!r.ok && panel.draft) delete panel.draft[field];
+    else rememberSaved(field);
+    drawPanel();
+  });
+  drawPanel();
+}
+
+// A new model brings that model's efforts. One it does not offer falls
+// back to its default, which is sent too; none leaves Effort disabled.
+function saveModel(modelId) {
+  if (!modelId || busy.set_model || busy.set_thinking) return;
+  const agent = (views.conv && views.conv.fields.agent) || open || {};
+  if (modelId === picked("model", agent.model)) return;
+  const host = panel.host, id = panel.id;
+  const data = (createOptions[host] || {}).data;
+  const provider = data && (data.providers || []).find((p) => p.id === agent.provider);
+  const model = provider && (provider.models || []).find((m) => m.id === modelId);
+  const effort = effortOf(model, picked("thinking", agent.thinking));
+  const sendEffort = effort.fellBack && effort.chosen ? effort.chosen.id : "";
+  const note = sendEffort ? "Effort set to " + (effort.chosen.label || effort.chosen.id) + ", this model's default" : "";
+  panel.draft = Object.assign({}, panel.draft, { model: modelId });
+  if (sendEffort) panel.draft.thinking = sendEffort;
+  if (panel.saved) delete panel.saved.model;
+  delete panel.effortNote;
+  act("set_model", { action: "set_model", host, agent: id, model: modelId }, (r) => {
+    if (!sameDetails(host, id)) return;
+    if (!r.ok) {
+      if (panel.draft) { delete panel.draft.model; if (sendEffort) delete panel.draft.thinking; }
+      drawPanel();
+      return;
+    }
+    rememberSaved("model");
+    if (sendEffort) {
+      act("set_thinking", { action: "set_thinking", host, agent: id, thinking: sendEffort }, (r2) => {
+        if (!sameDetails(host, id)) return;
+        if (!r2.ok) { if (panel.draft) delete panel.draft.thinking; }
+        else {
+          rememberSaved("thinking");
+          panel.effortNote = { text: note, at: Date.now() };
+          scheduleClear(id);
+        }
+        drawPanel();
+      });
+    }
+    drawPanel();
+  });
+  drawPanel();
+}
+
+// The provider: a fact, or, on a host that switches providers (Paseo 0.19)
+// and runs another, a picker that stages a switch for the next message.
+function drawProvider(runs, agent, names) {
+  const host = agent.host || (open && open.host);
+  const data = (createOptions[host] || {}).data;
+  const ready = ((data && data.providers) || []).filter((p) => p.ready !== false);
+  if (!data || !data.switching || ready.length < 2) { fact(runs, "Provider", names.provider); return; }
+  const key = switchKey(host, open.id), staged = switchTo[key];
+  const shown = staged ? staged.provider : agent.provider;
+  const options = ready.map((p) => [p.id, p.label || p.id]);
+  if (!options.some((o) => o[0] === shown)) options.unshift([shown, names.provider || shown]);
+  const pick = select("provider", options, shown, (id) => {
+    if (id === agent.provider) delete switchTo[key];
+    else {
+      const to = ready.find((p) => p.id === id) || {};
+      const model = ((to.models || []).find((m) => m.default) || (to.models || [])[0] || {}).id || "";
+      switchTo[key] = { provider: id, model, label: to.label || id };
+    }
+    composerDrawn = ""; drawComposer(); drawPanel();
+  });
+  const notes = [];
+  if (staged) notes.push(["small", "Your next message moves this chat to " + staged.label + ", with its conversation."]);
+  if (staged && agent.state === "running" && !data.switch_queues) notes.push(["warn small", "This host switches between turns: wait for this one to end."]);
+  pickerLine(runs, "Provider", pick, notes);
+}
+
+// Model, effort and mode, once the host's choices are in. Mode stays a
+// fact when the provider offers a single mode.
+function drawRunPickers(runs, agent, d, names) {
+  const host = agent.host || (open && open.host);
+  const data = (createOptions[host] || {}).data;
+  const provider = data && (data.providers || []).find((p) => p.id === agent.provider);
+  const models = (provider && provider.models) || [];
+  const modes = (provider && provider.modes) || [];
+  // No model named: the provider's default, as the fact used to say.
+  const namedModel = picked("model", agent.model);
+  const shownModel = namedModel || ((models.find((m) => m.default) || models[0] || {}).id || "");
+  const model = models.find((m) => m.id === shownModel) || null;
+  const efforts = (model && model.thinking) || [];
+  const running = agent.state === "running";
+  if (!models.length) {
+    fact(runs, "Model", names.model && names.model + (names.modelDefault ? " (its default)" : ""));
+    fact(runs, "Effort", names.effort);
+  } else {
+    let modelOptions = optionsFor(models, shownModel);
+    if (!namedModel && names.modelDefault) {
+      modelOptions = modelOptions.map(([id, label]) => [id, id === shownModel ? label + " (its default)" : label]);
+    }
+    const modelSelect = select("model", modelOptions, shownModel, saveModel);
+    modelSelect.disabled = !!(busy.set_model || busy.set_thinking);
+    pickerLine(runs, "Model", modelSelect, settingNotes(agent.provider, "model", "set_model", running));
+    if (!model) fact(runs, "Effort", names.effort);
+    else if (!efforts.length) {
+      const none = select("thinking", [["", "—"]], "", () => {});
+      none.disabled = true;
+      pickerLine(runs, "Effort", none, []);
+    } else {
+      const effortId = picked("thinking", agent.thinking);
+      const effortSelect = select("thinking", optionsFor(efforts, effortId), effortId, (v) => saveSetting("set_thinking", "thinking", v));
+      effortSelect.disabled = !!(busy.set_thinking || busy.set_model);
+      pickerLine(runs, "Effort", effortSelect, settingNotes(agent.provider, "thinking", "set_thinking", running));
+    }
+  }
+  if (modes.length > 1) {
+    const modeId = picked("mode", d.mode);
+    const modeSelect = select("mode", optionsFor(modes, modeId), modeId, (v) => saveSetting("set_mode", "mode", v));
+    modeSelect.disabled = !!busy.set_mode;
+    pickerLine(runs, "Mode", modeSelect, settingNotes(agent.provider, "mode", "set_mode", running));
+  } else fact(runs, "Mode", names.mode);
+}
+
 function drawDetails(head, body) {
   const v = views.conv, agent = (v && v.fields.agent) || open || {};
   const d = (v && v.fields.details) || {};
@@ -3008,12 +3531,11 @@ function drawDetails(head, body) {
   if (failed.rename) body.append(el("div", "error", failed.rename));
   body.append(el("div", "lead small", [STATES[agent.state], agent.unseen ? "unseen" : ""].filter(Boolean).join(", ")));
 
+  settleDraft(agent, d.mode);
   const names = specOf(agent, d.mode);
   const runs = section(body, "Runs on");
-  fact(runs, "Provider", names.provider);
-  fact(runs, "Model", names.model && names.model + (names.modelDefault ? " (its default)" : ""));
-  fact(runs, "Effort", names.effort);
-  fact(runs, "Mode", names.mode);
+  drawProvider(runs, agent, names);
+  drawRunPickers(runs, agent, d, names);
   if (typeof agent.context === "number") {
     fact(runs, "Context", agent.context + "% full", agent.context >= 90 ? "bad" : agent.context >= 80 ? "warn" : "");
   }
@@ -3050,13 +3572,13 @@ function drawDetails(head, body) {
   if (last) fact(times, "Last turn", [last.footer.secs ? "took " + duration(last.footer.secs) : "", "ended " + when(last.footer.at)].filter(Boolean).join(", "));
   if (d.last_error) fact(times, "Last error", d.last_error, "bad");
 
-  const yours = section(body, "Labels and notifications");
+  const yours = section(body, "Lane and notifications");
   const chipsRow = chips(agent.labels);
-  if (!(agent.labels || []).length) chipsRow.append(el("span", "small", "No labels"));
-  const edit = el("button", "small", "Edit");
-  edit.onclick = () => { closePanel(); openLabels(); };
+  if (!(agent.labels || []).length) chipsRow.append(el("span", "small", "Unplaced"));
+  const edit = el("button", "small", "Move");
+  edit.onclick = () => { closePanel(); openTiers(); };
   const labelLine = el("div", "fact");
-  labelLine.append(el("span", "k", "Labels"));
+  labelLine.append(el("span", "k", "Lane"));
   const lv = el("span", "v"); lv.append(chipsRow, edit); labelLine.append(lv);
   yours.append(labelLine);
   const bellKey = "notify:" + (agent.host || open.host) + "/" + (agent.id || open.id);
@@ -3190,21 +3712,6 @@ function splitMin(weights, length, min) {
   return sizes;
 }
 
-// The label groups this device can raise, by name: Reef's catalog.
-function bandChoices() {
-  return Object.entries(labelColors).map(([id, l]) => ["label:" + id, l.name]).sort((a, b) => a[1].localeCompare(b[1]));
-}
-
-// Raises a label group to a band on this device's map, or lowers it (a
-// combined band lowers all its labels: `key` may be a list).
-function setBand(key, raised) {
-  const bands = new Set(prefs.bands || []);
-  for (const one of [].concat(key)) { if (raised) bands.add(one); else bands.delete(one); }
-  prefs.bands = [...bands]; savePrefs();
-  if (mapState.level === "mid") leaveMid();
-  fillSelects(); subscribeList();
-}
-
 function mapView() { return views.map; }
 function mapCards() {
   const cards = new Map();
@@ -3276,64 +3783,113 @@ function textWidth(text) {
   return textCanvas.measureText(text).width;
 }
 
+// Drawn `depth` tiers deep (0: all), lanes sharing their first `depth`
+// tiers are one block, and the bands of deeper tiers go. `laneOf` takes a
+// tile's own lane to its block, `pathOf` to that lane's whole path.
+function laneBlocks(lanes, depth) {
+  const laneOf = new Map(), pathOf = new Map(), out = [], merged = new Map();
+  for (const lane of lanes) {
+    pathOf.set(lane.key, lane.path || null);
+    const path = lane.path;
+    if (!depth || !path || path.length < depth) { out.push(lane); laneOf.set(lane.key, lane.key); continue; }
+    const prefix = path.slice(0, depth);
+    const key = "\u0000band:" + JSON.stringify(prefix);
+    if (!merged.has(key)) {
+      const block = { key, label: prefix.map((v) => v || "–").join(" › "), path: prefix, merged: true,
+        color: labelColor(prefix[depth - 1] || "–"),
+        bands: (lane.bands || []).filter((b) => (placePath(b.key) || []).length < depth) };
+      merged.set(key, block); out.push(block);
+    }
+    laneOf.set(lane.key, key);
+  }
+  return { lanes: out, laneOf, pathOf };
+}
+
 function packMap() {
   const v = mapView();
   const box = $("map");
   const W = box.clientWidth, H = box.clientHeight;
   if (!v || !W || !H) return null;
-  const lanes = v.fields.lanes || [];
+  const depth = prefs.group === "label" ? Number(prefs.depth) || 0 : 0;
+  const { lanes, laneOf, pathOf } = laneBlocks(v.fields.lanes || [], depth);
   const byLane = new Map(lanes.map((l) => [l.key, []]));
-  for (const t of v.parts) if (byLane.has(t.lane)) byLane.get(t.lane).push(t);
+  for (const t of v.parts) { const k = laneOf.get(t.lane); if (byLane.has(k)) byLane.get(k).push(t); }
   const pad = 6;
   const weight = (l) => (byLane.get(l.key).length || 1) + 3;
-  // A band's lanes come together (Reef sorts them so). Each band is a
-  // section of its own across the map, its name on a strip on top and its
-  // lanes packed inside, and the other lanes share one section: packed all
-  // in one, a small lane beside a big band could only be a sliver.
-  const sections = [], plain = [];
+  // The lanes as the tree of their bands: Reef sends each lane's bands,
+  // its t1's and its t2's where they hold more than one lane, outermost
+  // first, and a band's lanes together.
+  const root = [];
   for (const lane of lanes) {
-    if (!lane.band) { plain.push(lane); continue; }
-    const last = sections[sections.length - 1];
-    if (last && last.band.key === lane.band.key) last.lanes.push(lane);
-    else sections.push({ band: lane.band, lanes: [lane] });
+    let into = root;
+    for (const band of lane.bands || []) {
+      const last = into[into.length - 1];
+      if (last && last.band && last.band.key === band.key) into = last.children;
+      else { const node = { band, children: [] }; into.push(node); into = node.children; }
+    }
+    into.push({ lane });
   }
-  if (plain.length) sections.push({ band: null, lanes: plain });
+  const weightOf = (n) => (n.lane ? weight(n.lane) : n.children.reduce((a, c) => a + weightOf(c), 0));
+  // Each top band is a section of its own across the map, and each run of
+  // lanes outside bands one: packed all in one, a small lane beside a big
+  // band could only be a sliver.
+  const sections = [];
+  for (const n of root) {
+    const last = sections[sections.length - 1];
+    if (n.lane && last && !last.band) last.children.push(n);
+    else sections.push(n.lane ? { band: null, children: [n] } : n);
+  }
+  const placed = [], bands = [];
+  // Rects are in the outer ones' terms, `pad` in: a block sits 3px inside
+  // its rect, a band's frame 1px.
+  const packInto = (nodes, r, depth) => {
+    packRects(nodes.map(weightOf), r.w, r.h).forEach((q, j) => {
+      const rect = { x: r.x + q.x, y: r.y + q.y, w: q.w, h: q.h };
+      if (nodes[j].lane) placed.push({ lane: nodes[j].lane, r: rect });
+      else frame(nodes[j], rect, depth);
+    });
+  };
+  // A band: its frame, its name on a strip on top, its lanes and inner
+  // bands packed inside.
+  const frame = (n, r, depth) => {
+    const f = { key: n.band.key, label: n.band.label, color: n.band.color, depth,
+      x: r.x + pad + 1, y: r.y + pad + 1, w: Math.max(r.w - 2, 10), h: Math.max(r.h - 2, 10) };
+    bands.push(f);
+    const inset = depth ? 2 : 1;
+    packInto(n.children, { x: f.x + inset - pad, y: f.y + BAND_HEAD - pad,
+      w: Math.max(f.w - inset * 2, 10), h: Math.max(f.h - BAND_HEAD - inset, 10) }, depth + 1);
+  };
   const IW = W - pad * 2, IH = H - pad * 2;
   // Stacked along the longer side, each at least MIN_SECTION thick.
   const along = IH >= IW;
-  const sizes = splitMin(sections.map((s) => s.lanes.reduce((a, l) => a + weight(l), 0)), along ? IH : IW, MIN_SECTION);
-  const placed = [], bands = [];
+  const sizes = splitMin(sections.map(weightOf), along ? IH : IW, MIN_SECTION);
   let off = 0;
   sections.forEach((s, i) => {
     const sec = along ? { x: 0, y: off, w: IW, h: sizes[i] } : { x: off, y: 0, w: sizes[i], h: IH };
     off += sizes[i];
-    if (!s.band) {
-      packRects(s.lanes.map(weight), sec.w, sec.h).forEach((q, j) =>
-        placed.push({ lane: s.lanes[j], r: { x: sec.x + q.x, y: sec.y + q.y, w: q.w, h: q.h } }));
-      return;
-    }
-    const f = { key: s.band.key, label: s.band.label, x: sec.x + pad + 1, y: sec.y + pad + 1,
-      w: Math.max(sec.w - 2, 10), h: Math.max(sec.h - 2, 10) };
-    bands.push(f);
-    // Inner rects in the outer ones' terms: a block sits 3px inside its rect.
-    const top = BAND_HEAD, inset = 1;
-    packRects(s.lanes.map(weight), Math.max(f.w - inset * 2, 10), Math.max(f.h - top - inset, 10)).forEach((q, j) =>
-      placed.push({ lane: s.lanes[j], r: { x: f.x + inset + q.x - pad, y: f.y + top + q.y - pad, w: q.w, h: q.h } }));
+    if (s.band) frame(s, sec, 0); else packInto(s.children, sec, 0);
   });
+  // A lane's block names the tiers after those its bands name (they run
+  // from t1 down), or its last when they name them all; its own view the lot.
+  const heading = (lane) => {
+    const named = (lane.bands || []).length, path = lane.path;
+    if (!named || !path || !path.length) return lane.label;
+    return path.slice(Math.min(named, path.length - 1)).map((v) => v || "–").join(" › ");
+  };
   const blocks = placed.map(({ lane, r }) => {
-    const b = { key: lane.key, label: lane.label, x: r.x + pad + 3, y: r.y + pad + 3, w: Math.max(r.w - 6, 10), h: Math.max(r.h - 6, 10),
-      tiles: byLane.get(lane.key), band: lane.band || null, group: lane.group || null, labels: lane.labels || [] };
+    const b = { key: lane.key, label: lane.label, name: heading(lane), x: r.x + pad + 3, y: r.y + pad + 3, w: Math.max(r.w - 6, 10), h: Math.max(r.h - 6, 10),
+      tiles: byLane.get(lane.key), path: lane.path || null, color: lane.color || "", merged: !!lane.merged };
     // The name's strip takes two lines when one cannot hold it.
     const waiting = b.tiles.some(waits);
     const room = b.w - 8 - 12 - (waiting ? 26 : 0);
-    b.head = textWidth(b.label + " " + b.tiles.length) > room ? 40 : 24;
+    b.head = textWidth(b.name + " " + b.tiles.length) > room ? 40 : 24;
     const iw = b.w - 8, ih = b.h - b.head - 4, n = Math.max(b.tiles.length, 1);
     let t = Math.max(4, Math.floor(Math.sqrt((iw * ih) / n)));
     while (t > 4 && Math.floor(iw / t) * Math.floor(ih / t) < n) t--;
     b.tile = t; b.cols = Math.max(1, Math.floor(iw / t));
     return b;
   });
-  return { W, H, blocks, bands };
+  return { W, H, blocks, bands, laneOf, pathOf };
 }
 
 function camTransform(animate) {
@@ -3388,17 +3944,32 @@ function ageStep(at) {
 }
 $("agekey").querySelector("i").style.background = "linear-gradient(90deg, " + AGES[0] + ", " + AGES[AGE_LEVELS] + ")";
 
+// A name as nodes that may break after a hyphen, underscore, slash or dot,
+// where browsers (Firefox) otherwise break mid-word first: "company-" /
+// "brain". A name with none still breaks where it must (overflow-wrap).
+function breakable(text) {
+  const nodes = [];
+  for (const part of text.split(/(?<=[-_/.])(?=.)/)) {
+    if (nodes.length) nodes.push(document.createElement("wbr"));
+    nodes.push(document.createTextNode(part));
+  }
+  return nodes;
+}
+
 function drawFar() {
   const L = mapState.layout;
   const board = $("board");
   board.style.width = L.W + "px"; board.style.height = L.H + "px";
   const seenBlocks = new Set(), seenTiles = new Set(), seenBands = new Set();
-  for (const f of L.bands || []) {
+  // Bands under everything else, an outer one under those inside it.
+  const under = [...board.children].find((c) => !c.classList.contains("band")) || null;
+  for (const f of [...(L.bands || [])].sort((a, b) => a.depth - b.depth)) {
     seenBands.add(f.key);
     let fe = bandEls.get(f.key);
-    if (!fe) { fe = el("div", "band"); fe.append(el("div", "name")); board.prepend(fe); bandEls.set(f.key, fe); }
+    if (!fe) { fe = el("div", "band"); fe.append(el("div", "name")); bandEls.set(f.key, fe); }
+    board.insertBefore(fe, under);
     Object.assign(fe.style, { left: f.x + "px", top: f.y + "px", width: f.w + "px", height: f.h + "px" });
-    fe.className = "band"; fe.style.removeProperty("--c"); tint(fe, groupColor(f.key));
+    fe.className = "band" + (f.depth ? " inner" : ""); fe.style.removeProperty("--c"); tint(fe, f.color);
     fe.querySelector(".name").textContent = f.label;
   }
   for (const [k, e] of bandEls) if (!seenBands.has(k)) { e.remove(); bandEls.delete(k); }
@@ -3407,12 +3978,14 @@ function drawFar() {
     let be = blockEls.get(b.key);
     if (!be) {
       be = el("div", "block"); be.append(el("div", "name"), el("div", "badge"));
-      board.append(be); blockEls.set(b.key, be);
+      // Under the tiles: a block made after them (a new lane, another
+      // grouping or depth) would otherwise hide the ones it holds.
+      board.insertBefore(be, board.querySelector(".tile")); blockEls.set(b.key, be);
     }
     Object.assign(be.style, { left: b.x + "px", top: b.y + "px", width: b.w + "px", height: b.h + "px" });
-    be.className = "block"; be.style.removeProperty("--c"); tint(be, groupColor(b.key));
+    be.className = "block"; be.style.removeProperty("--c"); tint(be, b.color);
     const name = be.querySelector(".name");
-    name.textContent = b.label + " ";
+    name.replaceChildren(...breakable(b.name + " "));
     name.append(el("span", "n", String(b.tiles.length)));
     const waiting = b.tiles.filter(waits).length;
     be.classList.toggle("waiting", waiting > 0);
@@ -3492,23 +4065,17 @@ function drawMid() {
     line = el("button", "resort idle"); line.setAttribute("aria-label", "Sort now"); line.append(el("i"));
     line.onclick = () => { if (sortPending(midSort)) resort(midSort); };
   }
-  const title = block ? (block.band ? block.band.label + " › " + block.label : block.label) : "";
-  head.append(back, el("span", "", title), el("span", "n", String(tiles.length)));
-  // A lane's labels can be raised to bands, on this device (a combination's
-  // each by name); a band's lane lowers its band, every label of it.
-  if (block && BANDED.has(prefs.group)) {
-    const bandButton = (text, key, raised) => {
-      const b = el("button", "bandbtn", text);
-      b.onclick = () => setBand(key, raised);
-      return b;
-    };
-    const box = el("span", "bandbtns");
-    if (block.band) box.append(bandButton("Lower band", block.band.labels || block.band.key, false));
-    const raisable = block.labels || [];
-    if (raisable.length === 1) box.append(bandButton("Raise to band", raisable[0].key, true));
-    else for (const l of raisable) box.append(bandButton("Raise " + l.label, l.key, true));
-    if (box.childElementCount) head.append(box);
-  }
+  // The lane's whole place, each tier in its own colour.
+  const title = el("span", "lanetitle");
+  if (block && block.path) {
+    block.path.forEach((v, i) => {
+      if (i) title.append(el("span", "sep", " › "));
+      const part = el("span", "", v || "–");
+      if (v) part.style.color = "color-mix(in srgb, " + labelColor(v) + " 70%, var(--text))";
+      title.append(part);
+    });
+  } else if (block) title.textContent = block.label;
+  head.append(back, title, el("span", "n", String(tiles.length)));
   head.append(line);
   space.style.height = rows * (MID_BOX_H + GAP) + GAP + "px";
   const top = lane.scrollTop - 60, bottom = lane.scrollTop + lane.clientHeight;
@@ -3528,8 +4095,11 @@ function drawMid() {
     Object.assign(card.style, { left: GAP + col * (cw + GAP) + "px", top: y + "px", width: cw + "px", height: MID_BOX_H + "px" });
     card.append(el("div", "name", c.title || "…"));
     card.append(el("div", "line", [STATES[t.state], ago(c.at || t.at + ":00Z")].filter(Boolean).join(" · ")));
-    // A subagent names its parent before its host.
+    // A subagent names its parent before its host. In a block of several
+    // lanes, an agent's tiers below the block come first.
     const where = el("div", "host");
+    const own = block && block.merged ? (mapState.layout.pathOf.get(t.lane) || []).slice(block.path.length).filter(Boolean) : [];
+    if (own.length) where.append(own.join(" › "), " · ");
     if (c.parent) where.append(parentLink(c), " · ");
     where.append(c.host || t.agent.split("/")[0]);
     card.append(where);
@@ -3754,8 +4324,9 @@ function flyTo(host, id) {
     mapState.flash = agent; drawMid();
     setTimeout(() => { mapState.flash = null; }, 2600);
   };
-  if (mapState.level === "mid" && mapState.lane === tile.lane) show();
-  else setTimeout(() => enterMid(tile.lane, show), mapState.level === "near" ? 280 : 0);
+  const L = mapState.layout, block = (L && L.laneOf.get(tile.lane)) || tile.lane;
+  if (mapState.level === "mid" && mapState.lane === block) show();
+  else setTimeout(() => enterMid(block, show), mapState.level === "near" ? 280 : 0);
 }
 
 // ---- map gestures: one finger pans, two pinch; the wheel and trackpad
@@ -4080,8 +4651,8 @@ $("close").onclick = () => openAgent(null);
 $("bell").onclick = () => { const a = views.conv && views.conv.fields.agent; if (a) toggleNotify(a); };
 $("archive").onclick = () => confirmGone("archive");
 $("delete").onclick = () => confirmGone("delete");
-$("labels").onclick = openLabels;
-$("convlabels").onclick = openLabels;
+$("labels").onclick = openTiers;
+$("convlabels").onclick = openTiers;
 // The left of the header: the agent's details (not when that tap ended a
 // selection of its name).
 {
@@ -4090,25 +4661,40 @@ $("convlabels").onclick = openLabels;
   headtext.title = "Agent details";
 }
 $("new").onclick = openCreate;
-for (const id of ["group", "host", "label", "state", "background"]) {
+for (const id of ["group", "depth", "host", "label", "state", "background"]) {
   $(id).onchange = () => {
     prefs[id] = $(id).value; if (id === "group") prefs.groupChosen = true; savePrefs();
     // The label filter offers Background only while it is shown.
     if (id === "background") fillSelects();
-    // Another grouping is another map: out of the lane it was in.
-    if (id === "group" && mapState.level === "mid") leaveMid();
+    // Another grouping or depth is another map: out of the lane it was in.
+    if ((id === "group" || id === "depth") && mapState.level === "mid") leaveMid();
     refilter(); drawAll();
   };
 }
-// "+label:<id>" raises that label to a band, "-label:<id>" lowers it.
-$("bands").onchange = () => {
-  const v = $("bands").value;
-  if (v) setBand(v.slice(1), v[0] === "+");
-};
 let typing = null;
+// Find: typing filters what is on screen at once; once it pauses, or on
+// Enter, Reef is asked for older conversations too. A leading ? makes it a
+// question: no filtering, no search, Enter (or Ask) asks.
 $("query").oninput = () => {
-  clearTimeout(typing);
-  typing = setTimeout(() => { prefs.query = $("query").value; savePrefs(); refilter(); drawChrome(); }, 300);
+  clearTimeout(typing); clearTimeout(find.timer); findReset();
+  if (findQuestion($("query").value) === null) {
+    typing = setTimeout(() => { prefs.query = $("query").value; savePrefs(); refilter(); drawChrome(); }, 300);
+    find.timer = setTimeout(findSearch, FIND_PAUSE);
+  } else if (prefs.query) {
+    prefs.query = ""; savePrefs(); refilter(); drawChrome();
+  }
+  drawFind();
+};
+$("query").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault(); clearTimeout(find.timer);
+  if (findQuestion($("query").value) === null) findSearch(); else findAsk();
+});
+$("ask").onclick = () => {
+  const q = $("query");
+  if (findQuestion(q.value) === null) { q.value = "? " + q.value.trim(); q.oninput(); }
+  q.focus();
+  if (findQuestion(q.value)) findAsk();
 };
 $("draft").addEventListener("input", sizeDraft);
 $("draft").addEventListener("keydown", (e) => {
@@ -4162,7 +4748,7 @@ setInterval(keepAges, 30000);
 setInterval(() => { if (prefs.tab === "map" && mapState.layout && !document.hidden) drawFar(); }, 30000);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
-  if (!ws) connect();
+  if (!ws && !signingIn) connect();
   // Back to a conversation whose turn ended while away: now it is seen.
   seenWhileOpen();
 });

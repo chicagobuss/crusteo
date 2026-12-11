@@ -8,16 +8,17 @@ use std::rc::Rc;
 
 use paseo_client::proto::{Agent, Bucket, Workspace};
 
-use crate::directory::{DirChange, LabelDef, label_key};
-use crate::labels::{Catalog, LabelId};
+use crate::directory::{DirChange, label_key};
 use crate::sidebar::natural;
+use crate::tiers::Path;
 use crate::{Fleet, Host, HostId};
 
 /// How a column decides which agents it owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LaneGrouping {
-    /// The workspace's labels. An agent with several labels is in each column.
-    /// A background workspace is in the Background column instead.
+    /// The agent's tiers ([`crate::tiers`]): one lane per distinct path, and
+    /// Unplaced for none. A background workspace's agents are in the
+    /// Background column instead.
     #[default]
     Label,
     /// The project, merged across hosts by project key (same rule as the sidebar).
@@ -57,52 +58,15 @@ impl LaneGrouping {
     }
 }
 
-/// Which label-derived columns the client displays. Other groupings ignore this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LabelLaneMode {
-    #[default]
-    Labels,
-    Combinations,
-    Both,
-}
-impl LabelLaneMode {
-    pub const ALL: [Self; 3] = [Self::Labels, Self::Combinations, Self::Both];
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Labels => "labels",
-            Self::Combinations => "combinations",
-            Self::Both => "both",
-        }
-    }
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "combinations" => Self::Combinations,
-            "both" => Self::Both,
-            _ => Self::Labels,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Labels => "Labels",
-            Self::Combinations => "Combinations",
-            Self::Both => "Both",
-        }
-    }
-}
-
-/// Label-derived membership mode, column order and collapse remembered by the client.
+/// Column order and collapse remembered by the client.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaneState {
-    pub label_mode: LabelLaneMode,
     /// Keys the user has arranged, front to back. Columns not listed sort
     /// after these.
     pub order: Vec<String>,
     pub collapsed: BTreeSet<String>,
     /// Leaves out background workspaces and their agents.
     pub hide_background: bool,
-    /// The lane keys of labels shown as bands: their agents' lanes sit
-    /// together under the label, split by their other labels. See [`LaneBand`].
-    pub bands: BTreeSet<String>,
 }
 
 /// A workspace the column's draft can create an agent in.
@@ -125,6 +89,8 @@ pub struct LaneCard {
     pub title: String,
     pub provider: String,
     pub model: Option<String>,
+    /// When the agent last did something ([`Agent::activity_at`]): not its
+    /// `updatedAt`, which a label written to move it moves too.
     pub updated_at: Option<String>,
     pub bucket: Bucket,
     pub attention_reason: Option<String>,
@@ -134,10 +100,11 @@ pub struct LaneCard {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LaneKind {
+    /// One tier path's agents.
     Label,
-    Combination,
-    Unlabelled,
-    /// Paseo's background workspaces, whatever their labels.
+    /// Agents with no tier.
+    Unplaced,
+    /// Paseo's background workspaces, whatever their agents' tiers.
     Background,
     #[default]
     Other,
@@ -149,52 +116,17 @@ pub struct Lane {
     pub key: String,
     pub kind: LaneKind,
     pub title: String,
-    /// Label colour name (`red`, `violet`, …) when this column is a label.
+    /// Label colour name (`red`, `violet`, …): a tier lane's first tier's.
     pub color: Option<String>,
-    /// Normalized, sorted label members. Empty for unlabelled/non-label lanes.
-    pub label_keys: Vec<String>,
+    /// A tier lane's path, t1 first; empty for every other lane.
+    pub path: Path,
     pub hosts: Vec<HostId>,
     pub cards: Vec<LaneCard>,
     pub workspaces: Vec<LaneWorkspace>,
     pub collapsed: bool,
-    /// The band this lane sits under, when its agents have a label shown as one.
-    pub band: Option<LaneBand>,
-}
-
-/// A label shown as a band, or, by combinations, several of them together.
-/// Its agents' lanes sit side by side under it, each titled by the agents'
-/// other labels, and those with no other label in one lane of their own.
-/// Collapsed, the whole band goes to one tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaneBand {
-    /// The banded label's lane key, or its labels' combination key.
-    pub key: String,
-    pub title: String,
-    /// Label colour name, for a band of one label.
-    pub color: Option<String>,
-    /// The lane keys of its labels, as [`LaneState::bands`] has them.
-    pub labels: Vec<String>,
-    pub collapsed: bool,
-}
-
-const BAND_PREFIX: &str = "\u{0}band:";
-
-/// What remembers that the band `band` is collapsed, among the collapsed
-/// lane keys; no lane has this key.
-pub fn band_collapse_key(band: &str) -> String {
-    format!("{BAND_PREFIX}{band}")
-}
-
-/// A lane under a band, keyed apart from the lane of the same labels
-/// without one.
-pub fn is_band_key(key: &str) -> bool {
-    key.starts_with(BAND_PREFIX)
 }
 
 impl Lane {
-    pub fn is_combination(&self) -> bool {
-        self.kind == LaneKind::Combination
-    }
     pub fn bucket_counts(&self) -> [(Bucket, usize); 5] {
         Bucket::GROUP_ORDER.map(|bucket| {
             (
@@ -208,38 +140,79 @@ impl Lane {
     }
 }
 
-/// Agents with no workspace label land here, and the column sorts last
-/// unless the user has placed it.
-pub const UNLABELLED: &str = "\u{0}unlabelled";
+/// Agents with no tier land here, and the column sorts last unless the
+/// user has placed it. (The key is the one Unlabelled had, so a saved
+/// position carries over.)
+pub const UNPLACED: &str = "\u{0}unlabelled";
 
 /// Background workspaces and their agents land here, and only here, when
-/// grouping by label: like Unlabelled, it sorts last unless placed, just
-/// after Unlabelled. Label filters use the same key to choose them.
+/// grouping by label: like Unplaced, it sorts last unless placed, just
+/// after Unplaced. Label filters use the same key to choose them.
 pub const BACKGROUND: &str = "\u{0}background";
 
-/// What a label filter matches a workspace by: its label keys, else
-/// [`UNLABELLED`]; a background workspace only by [`BACKGROUND`], as the
-/// Background lane holds it alone. No workspace (not arrived yet) counts
-/// as unlabelled, as the lanes place it.
-pub fn filter_labels(workspace: Option<&Workspace>) -> Vec<String> {
-    match workspace {
-        Some(workspace) if workspace.background => vec![BACKGROUND.to_string()],
-        Some(workspace) => {
-            let keys: Vec<String> = label_set(workspace).into_keys().collect();
-            if keys.is_empty() {
-                vec![UNLABELLED.to_string()]
-            } else {
-                keys
-            }
-        }
-        None => vec![UNLABELLED.to_string()],
+/// An agent label as a filter key: `key=value`, a tier's value matched as
+/// lanes match it.
+fn agent_filter_key(key: &str, value: &str) -> String {
+    match crate::tiers::tier_of(key) {
+        Some(_) => format!("{key}={}", label_key(value)),
+        None => format!("{key}={value}"),
     }
 }
 
+/// A workspace label as a filter key, apart from any agent label.
+pub fn workspace_filter_key(name: &str) -> String {
+    format!("\u{0}workspace:{}", label_key(name))
+}
+
+/// Every label a filter can choose, by filter key ([`filter_keys`]), with
+/// its name: each label a live agent shows (a tier as `t1: home`, any
+/// other as `key=value`), then every workspace label a host defines or a
+/// workspace has (`Ops (workspace)`), each set sorted by name.
+pub fn filter_choices(fleet: &Fleet) -> Vec<(String, String)> {
+    let mut agent: BTreeMap<String, String> = BTreeMap::new();
+    let mut workspace: BTreeMap<String, String> = BTreeMap::new();
+    for host in &fleet.hosts {
+        for found in host.directory.agents.values() {
+            if found.archived_at.is_some() {
+                continue;
+            }
+            for (key, value) in crate::tiers::shown(&found.labels) {
+                let name = match crate::tiers::tier_of(&key) {
+                    Some(tier) => format!("t{tier}: {}", label_key(&value)),
+                    None => format!("{key}={value}"),
+                };
+                agent.entry(agent_filter_key(&key, &value)).or_insert(name);
+            }
+        }
+        let defined = host.directory.labels.iter().map(|def| &def.name);
+        let used = host.directory.workspaces.values().flat_map(|w| &w.labels);
+        for name in defined
+            .chain(used)
+            .filter(|name| !label_key(name).is_empty())
+        {
+            (workspace.entry(workspace_filter_key(name)))
+                .or_insert_with(|| format!("{} (workspace)", name.trim()));
+        }
+    }
+    let by_name = |set: BTreeMap<String, String>| {
+        let mut set: Vec<(String, String)> = set.into_iter().collect();
+        set.sort_by(|(_, a), (_, b)| natural(a, b));
+        set
+    };
+    let mut choices = by_name(agent);
+    choices.extend(by_name(workspace));
+    choices
+}
+
 /// What a label filter matches a card by, or, with no agent, a workspace's
-/// box. In reef mode, the agent's labels by id (a box: those of the
-/// workspace's agents, or the ones it would give a new one if it has
-/// none), as its lanes are keyed; else [`filter_labels`].
+/// box:
+/// - each label the agent shows ([`crate::tiers::shown`]) as `key=value`,
+///   its tiers among them, and [`UNPLACED`] when it has no tier;
+/// - its workspace's labels, by [`workspace_filter_key`];
+/// - a box, the labels of the workspace's agents on the board, or
+///   [`UNPLACED`] with none, as the lanes place it;
+/// - in a background workspace, only [`BACKGROUND`], as the Background
+///   lane holds it alone.
 pub fn filter_keys(
     fleet: &Fleet,
     host: &HostId,
@@ -247,40 +220,40 @@ pub fn filter_keys(
     agent: Option<&str>,
 ) -> Vec<String> {
     let found = workspace.and_then(|id| fleet.workspace(host, id));
-    let Some(catalog) = &fleet.labels else {
-        return filter_labels(found);
-    };
     if found.is_some_and(|w| w.background) {
         return vec![BACKGROUND.to_string()];
     }
     let directory = fleet.host(host).map(|h| &h.directory);
-    let ids: Vec<LabelId> = match agent {
+    let agents: Vec<&Agent> = match agent {
         Some(agent) => (directory.and_then(|d| d.agents.get(agent)))
-            .map(|agent| crate::labels::effective(agent, found, catalog))
-            .unwrap_or_default(),
-        None => {
-            let agents: Vec<&Agent> = (directory.into_iter())
-                .flat_map(|d| d.agents.values())
-                .filter(|a| a.archived_at.is_none() && a.workspace_id.as_deref() == workspace)
-                .collect();
-            let mut ids: Vec<LabelId> = Vec::new();
-            for agent in &agents {
-                for id in crate::labels::effective(agent, found, catalog) {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-            match (agents.is_empty(), found) {
-                (true, Some(workspace)) => catalog.from_paseo(&workspace.labels),
-                _ => ids,
-            }
+            .into_iter()
+            .collect(),
+        None => (directory.into_iter())
+            .flat_map(|d| d.agents.values())
+            .filter(|a| a.archived_at.is_none() && a.workspace_id.as_deref() == workspace)
+            .collect(),
+    };
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |key: String| {
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     };
-    if ids.is_empty() {
-        return vec![UNLABELLED.to_string()];
+    for agent in &agents {
+        if crate::tiers::path(&agent.labels).is_empty() {
+            push(UNPLACED.to_string());
+        }
+        for (key, value) in crate::tiers::shown(&agent.labels) {
+            push(agent_filter_key(&key, &value));
+        }
     }
-    ids.iter().map(LabelId::to_string).collect()
+    if agents.is_empty() {
+        push(UNPLACED.to_string());
+    }
+    for name in found.iter().flat_map(|w| &w.labels) {
+        push(workspace_filter_key(name));
+    }
+    keys
 }
 
 pub struct LaneView;
@@ -290,9 +263,7 @@ impl LaneView {
         let mut cols: BTreeMap<String, Acc> = BTreeMap::new();
         let hide = state.hide_background;
         match grouping {
-            LaneGrouping::Label => {
-                collect_labels(fleet, &mut cols, state.label_mode, &state.bands, hide)
-            }
+            LaneGrouping::Label => collect_tiers(fleet, &mut cols, hide),
             LaneGrouping::Project => collect_projects(fleet, &mut cols, hide),
             LaneGrouping::Host => collect_hosts(fleet, &mut cols, hide),
             LaneGrouping::Workspace => collect_workspaces(fleet, &mut cols, hide),
@@ -301,7 +272,7 @@ impl LaneView {
             .into_iter()
             .map(|(key, acc)| acc.finish(key, state))
             .collect();
-        sort_lanes(&mut lanes, state, grouping);
+        sort_lanes(fleet, &mut lanes, state, grouping);
         lanes
     }
 }
@@ -310,8 +281,7 @@ struct Acc {
     kind: LaneKind,
     title: String,
     color: Option<String>,
-    label_keys: Vec<String>,
-    band: Option<LaneBand>,
+    path: Path,
     hosts: Vec<HostId>,
     cards: Vec<LaneCard>,
     workspaces: Vec<LaneWorkspace>,
@@ -319,13 +289,12 @@ struct Acc {
 }
 
 impl Acc {
-    fn new(title: String, color: Option<String>, kind: LaneKind, label_keys: Vec<String>) -> Self {
+    fn new(title: String, color: Option<String>, kind: LaneKind, path: Path) -> Self {
         Self {
             kind,
             title,
             color,
-            label_keys,
-            band: None,
+            path,
             hosts: Vec::new(),
             cards: Vec::new(),
             workspaces: Vec::new(),
@@ -361,32 +330,18 @@ impl Acc {
     fn finish(mut self, key: String, state: &LaneState) -> Lane {
         self.cards.sort_by(card_order);
         self.workspaces.sort_by(workspace_order);
-        let band = self.band.map(|band| band.in_state(state));
         Lane {
-            collapsed: collapsed_in(state, &key, band.as_ref()),
+            collapsed: crate::bands::hidden(&key, &state.collapsed),
             key,
             kind: self.kind,
             title: self.title,
             color: self.color,
-            label_keys: self.label_keys,
+            path: self.path,
             hosts: self.hosts,
             cards: self.cards,
             workspaces: self.workspaces,
-            band,
         }
     }
-}
-
-impl LaneBand {
-    fn in_state(mut self, state: &LaneState) -> Self {
-        self.collapsed = state.collapsed.contains(&band_collapse_key(&self.key));
-        self
-    }
-}
-
-/// A lane is hidden when it is collapsed itself or its band is.
-fn collapsed_in(state: &LaneState, key: &str, band: Option<&LaneBand>) -> bool {
-    state.collapsed.contains(key) || band.is_some_and(|band| band.collapsed)
 }
 
 fn lane_workspace(host: &HostId, workspace: &Workspace) -> LaneWorkspace {
@@ -407,7 +362,7 @@ fn lane_card(host: &HostId, agent: &Agent, workspace_name: String) -> LaneCard {
         title: agent.display_title(),
         provider: agent.provider_id().to_string(),
         model: agent.model_label().map(str::to_string),
-        updated_at: agent.updated_at.clone(),
+        updated_at: agent.activity_at().map(str::to_string),
         bucket: agent.bucket(),
         attention_reason: agent.attention_reason.clone(),
         parent: agent.parent_agent_id.clone(),
@@ -420,7 +375,7 @@ fn workspace_order(a: &LaneWorkspace, b: &LaneWorkspace) -> std::cmp::Ordering {
         .then(a.workspace_id.cmp(&b.workspace_id))
 }
 
-/// Most urgent first, then most recently updated. Total, so a lane's card
+/// Most urgent first, then most recently active. Total, so a lane's card
 /// order never depends on the order cards were added.
 fn card_order(a: &LaneCard, b: &LaneCard) -> std::cmp::Ordering {
     urgency(a.bucket)
@@ -440,24 +395,23 @@ fn column<'a>(
         .or_insert_with(|| Acc::new(title, color, LaneKind::Other, vec![]))
 }
 
-/// One label-derived column that a workspace belongs to.
+/// The column an agent or a workspace belongs to.
+#[derive(Clone)]
 struct Slot {
     kind: LaneKind,
     key: String,
     title: String,
     color: Option<String>,
-    label_keys: Vec<String>,
-    band: Option<LaneBand>,
+    path: Path,
 }
 impl Slot {
-    fn unlabelled() -> Self {
+    fn unplaced() -> Self {
         Self {
-            kind: LaneKind::Unlabelled,
-            key: UNLABELLED.into(),
-            title: "Unlabelled".into(),
+            kind: LaneKind::Unplaced,
+            key: UNPLACED.into(),
+            title: "unplaced".into(),
             color: None,
-            label_keys: vec![],
-            band: None,
+            path: Path::new(),
         }
     }
     fn background() -> Self {
@@ -466,177 +420,38 @@ impl Slot {
             key: BACKGROUND.into(),
             title: "Background".into(),
             color: None,
-            label_keys: vec![],
-            band: None,
+            path: Path::new(),
+        }
+    }
+    /// The lane of `path`, in its colour ([`crate::tiers::lane_color`]);
+    /// Unplaced for none.
+    fn tier(fleet: &Fleet, path: Path) -> Self {
+        if path.is_empty() {
+            return Self::unplaced();
+        }
+        Self {
+            kind: LaneKind::Label,
+            key: crate::tiers::lane_key(&path),
+            title: crate::tiers::title(&path),
+            color: crate::tiers::lane_color(fleet, &path),
+            path,
         }
     }
     fn column<'a>(&self, cols: &'a mut BTreeMap<String, Acc>) -> &'a mut Acc {
         column_lazy(cols, &self.key, || {
-            let mut acc = Acc::new(
+            Acc::new(
                 self.title.clone(),
                 self.color.clone(),
                 self.kind,
-                self.label_keys.clone(),
-            );
-            acc.band = self.band.clone();
-            acc
+                self.path.clone(),
+            )
         })
     }
-
-    /// This lane of an agent's other labels, under `band`.
-    fn in_band(&self, band: &LaneBand, band_keys: &[String]) -> Self {
-        let mut label_keys: Vec<String> =
-            band_keys.iter().chain(&self.label_keys).cloned().collect();
-        label_keys.sort();
-        label_keys.dedup();
-        Self {
-            kind: self.kind,
-            key: format!("{BAND_PREFIX}{}\u{0}{}", band.key, self.key),
-            title: self.title.clone(),
-            color: self.color.clone(),
-            label_keys,
-            band: Some(band.clone()),
-        }
-    }
-
-    /// The lane under `band` for agents with no label but the band's.
-    fn band_only(band: &LaneBand, band_keys: &[String], kind: LaneKind) -> Self {
-        Self {
-            kind,
-            key: format!("{BAND_PREFIX}{}\u{0}\u{0}only", band.key),
-            title: format!("just {}", band.title),
-            color: band.color.clone(),
-            label_keys: band_keys.to_vec(),
-            band: Some(band.clone()),
-        }
-    }
 }
 
-/// An agent's (or workspace's) label lanes from `singles`, its labels' own
-/// lanes in title order, as `mode` says. The labels in `bands` take their
-/// lanes under a band instead: one band per label, or, by combinations, one
-/// for all of them, holding the lanes of the rest of its labels.
-fn arrange(singles: Vec<Slot>, mode: LabelLaneMode, bands: &BTreeSet<String>) -> Vec<Slot> {
-    let (banded, rest): (Vec<Slot>, Vec<Slot>) = singles
-        .into_iter()
-        .partition(|slot| bands.contains(&slot.key));
-    if banded.is_empty() {
-        return combine(rest, mode);
-    }
-    let groups: Vec<Vec<Slot>> = match mode {
-        LabelLaneMode::Combinations => vec![banded],
-        LabelLaneMode::Labels | LabelLaneMode::Both => {
-            banded.into_iter().map(|s| vec![s]).collect()
-        }
-    };
-    let inner = combine(rest, mode);
-    let mut slots = Vec::new();
-    for group in groups {
-        let kind = if group.len() > 1 {
-            LaneKind::Combination
-        } else {
-            LaneKind::Label
-        };
-        let labels = group.iter().map(|slot| slot.key.clone()).collect();
-        let combined = combine(group, LabelLaneMode::Combinations).remove(0);
-        let band = LaneBand {
-            key: combined.key,
-            title: combined.title,
-            color: combined.color,
-            labels,
-            collapsed: false,
-        };
-        let band_keys = combined.label_keys;
-        if inner.is_empty() {
-            slots.push(Slot::band_only(&band, &band_keys, kind));
-        }
-        slots.extend(inner.iter().map(|slot| slot.in_band(&band, &band_keys)));
-    }
-    slots
-}
-
-/// The lanes `singles` give by `mode`: each label's own, their exact
-/// combination, or both. A single label has one lane in every mode.
-fn combine(singles: Vec<Slot>, mode: LabelLaneMode) -> Vec<Slot> {
-    match (mode, singles.len() > 1) {
-        (LabelLaneMode::Labels, _) | (_, false) => singles,
-        (LabelLaneMode::Combinations | LabelLaneMode::Both, true) => {
-            let mut keys: Vec<String> = (singles.iter())
-                .flat_map(|slot| slot.label_keys.iter().cloned())
-                .collect();
-            keys.sort();
-            let encoded = serde_json::to_string(&keys).expect("strings serialize");
-            let title: Vec<&str> = singles.iter().map(|slot| slot.title.as_str()).collect();
-            let combo = Slot {
-                kind: LaneKind::Combination,
-                key: format!("{COMBINATION_PREFIX}{encoded}"),
-                title: title.join(" + "),
-                color: None,
-                label_keys: keys,
-                band: None,
-            };
-            match mode {
-                LabelLaneMode::Both => {
-                    let mut slots = singles;
-                    slots.push(combo);
-                    slots
-                }
-                _ => vec![combo],
-            }
-        }
-    }
-}
-
-fn collect_labels(
-    fleet: &Fleet,
-    cols: &mut BTreeMap<String, Acc>,
-    mode: LabelLaneMode,
-    bands: &BTreeSet<String>,
-    hide: bool,
-) {
-    if let Some(catalog) = &fleet.labels {
-        return collect_agent_labels(fleet, catalog, cols, mode, bands, hide);
-    }
-    let labels = LabelIndex::new(fleet);
-    let unlabelled = vec![Slot::unlabelled()];
-    for host in &fleet.hosts {
-        // Resolve each workspace only once, then share its slots with agents.
-        let mut slots: HashMap<&str, Vec<Slot>> = HashMap::new();
-        for workspace in shown_workspaces(host, hide) {
-            let resolved = label_slots(workspace, &labels, mode, bands);
-            for slot in &resolved {
-                slot.column(cols).workspace(host.id(), workspace);
-            }
-            slots.insert(workspace.id.as_str(), resolved);
-        }
-        for agent in live_agents(host, hide) {
-            let workspace = agent
-                .workspace_id
-                .as_ref()
-                .and_then(|id| host.directory.workspaces.get(id));
-            let agent_slots = workspace
-                .and_then(|workspace| slots.get(workspace.id.as_str()))
-                .unwrap_or(&unlabelled);
-            let workspace_name = workspace_name(workspace);
-            for slot in agent_slots {
-                slot.column(cols)
-                    .card(host.id(), agent, workspace_name.clone());
-            }
-        }
-    }
-}
-
-/// Reef mode: each agent goes in the lanes of its own labels
-/// ([`crate::labels::effective`]); a workspace in every lane one of its
-/// agents is in, or, with none on the board, in its Paseo labels' lanes.
-fn collect_agent_labels(
-    fleet: &Fleet,
-    catalog: &Catalog,
-    cols: &mut BTreeMap<String, Acc>,
-    mode: LabelLaneMode,
-    bands: &BTreeSet<String>,
-    hide: bool,
-) {
+/// Each agent goes in the lane of its tiers; a workspace in every lane one
+/// of its agents is in, or, with none on the board, in Unplaced.
+fn collect_tiers(fleet: &Fleet, cols: &mut BTreeMap<String, Acc>, hide: bool) {
     for host in &fleet.hosts {
         let mut by_workspace: HashMap<&str, Vec<&Agent>> = HashMap::new();
         for agent in live_agents(host, hide) {
@@ -645,9 +460,9 @@ fn collect_agent_labels(
                 .as_ref()
                 .and_then(|id| host.directory.workspaces.get(id));
             let name = workspace_name(workspace);
-            for slot in agent_slots(catalog, workspace, agent, mode, bands) {
-                slot.column(cols).card(host.id(), agent, name.clone());
-            }
+            agent_slot(fleet, workspace, agent)
+                .column(cols)
+                .card(host.id(), agent, name);
             if let Some(workspace) = workspace {
                 by_workspace
                     .entry(workspace.id.as_str())
@@ -657,82 +472,37 @@ fn collect_agent_labels(
         }
         for workspace in shown_workspaces(host, hide) {
             let agents = (by_workspace.get(workspace.id.as_str())).map_or(&[][..], Vec::as_slice);
-            for slot in workspace_slots(catalog, workspace, agents, mode, bands) {
+            for slot in workspace_slots(fleet, workspace, agents) {
                 slot.column(cols).workspace(host.id(), workspace);
             }
         }
     }
 }
 
-/// An agent's lanes in reef mode: its labels', or Unlabelled; a background
-/// workspace's agents only Background, as without a catalog.
-fn agent_slots(
-    catalog: &Catalog,
-    workspace: Option<&Workspace>,
-    agent: &Agent,
-    mode: LabelLaneMode,
-    bands: &BTreeSet<String>,
-) -> Vec<Slot> {
+/// An agent's lane: its tiers', or Unplaced; a background workspace's
+/// agents only Background.
+fn agent_slot(fleet: &Fleet, workspace: Option<&Workspace>, agent: &Agent) -> Slot {
     if workspace.is_some_and(|workspace| workspace.background) {
-        return vec![Slot::background()];
+        return Slot::background();
     }
-    id_slots(
-        catalog,
-        &crate::labels::effective(agent, workspace, catalog),
-        mode,
-        bands,
-    )
+    Slot::tier(fleet, crate::tiers::path(&agent.labels))
 }
 
-/// A workspace's lanes in reef mode: every lane of `agents` (its agents on
-/// the board), or, with none, its Paseo labels' lanes.
-fn workspace_slots(
-    catalog: &Catalog,
-    workspace: &Workspace,
-    agents: &[&Agent],
-    mode: LabelLaneMode,
-    bands: &BTreeSet<String>,
-) -> Vec<Slot> {
+/// A workspace's lanes: every lane of `agents` (its agents on the board),
+/// sorted by key, or, with none, Unplaced.
+fn workspace_slots(fleet: &Fleet, workspace: &Workspace, agents: &[&Agent]) -> Vec<Slot> {
     if workspace.background {
         return vec![Slot::background()];
     }
     if agents.is_empty() {
-        return id_slots(catalog, &catalog.from_paseo(&workspace.labels), mode, bands);
+        return vec![Slot::unplaced()];
     }
     let mut slots: Vec<Slot> = (agents.iter())
-        .flat_map(|agent| agent_slots(catalog, Some(workspace), agent, mode, bands))
+        .map(|agent| agent_slot(fleet, Some(workspace), agent))
         .collect();
     slots.sort_by(|a, b| a.key.cmp(&b.key));
     slots.dedup_by(|a, b| a.key == b.key);
     slots
-}
-
-/// The lanes for a set of catalog labels: one per label, keyed by its id
-/// and titled and coloured by the catalog, and with combinations as
-/// `mode` says; Unlabelled when there are none.
-fn id_slots(
-    catalog: &Catalog,
-    ids: &[LabelId],
-    mode: LabelLaneMode,
-    bands: &BTreeSet<String>,
-) -> Vec<Slot> {
-    let mut labels: Vec<&crate::labels::Label> =
-        ids.iter().filter_map(|id| catalog.get(id)).collect();
-    if labels.is_empty() {
-        return vec![Slot::unlabelled()];
-    }
-    labels.sort_by(|a, b| natural(&a.name, &b.name).then(a.id.cmp(&b.id)));
-    let singles: Vec<Slot> = (labels.iter())
-        .map(|label| Slot {
-            kind: LaneKind::Label,
-            key: label.id.to_string(),
-            title: label.name.clone(),
-            color: Some(label.color.clone()),
-            label_keys: vec![label.id.to_string()],
-            band: None,
-        })
-        .collect();
-    arrange(singles, mode, bands)
 }
 
 /// Like [`column`], without allocating when the column already exists.
@@ -745,32 +515,6 @@ fn column_lazy<'a>(
         cols.insert(key.to_string(), init());
     }
     cols.get_mut(key).expect("just inserted")
-}
-
-/// Every host's label definitions by key. The first host to define a label
-/// wins, the same answer as asking each host's directory in order.
-struct LabelIndex<'a>(HashMap<String, &'a LabelDef>);
-
-impl<'a> LabelIndex<'a> {
-    fn new(fleet: &'a Fleet) -> Self {
-        let mut index = HashMap::new();
-        for host in &fleet.hosts {
-            for def in &host.directory.labels {
-                index.entry(label_key(&def.name)).or_insert(def);
-            }
-        }
-        Self(index)
-    }
-
-    fn title(&self, key: &str, raw: &str) -> String {
-        self.0
-            .get(key)
-            .map_or_else(|| raw.to_string(), |def| def.name.clone())
-    }
-
-    fn color(&self, key: &str) -> Option<String> {
-        self.0.get(key).map(|def| def.color.clone())
-    }
 }
 
 fn collect_projects(fleet: &Fleet, cols: &mut BTreeMap<String, Acc>, hide: bool) {
@@ -870,100 +614,6 @@ fn shown_agent(host: &Host, agent: &Agent, hide: bool) -> bool {
     agent.archived_at.is_none() && !(hide && host.directory.in_background(agent))
 }
 
-const COMBINATION_PREFIX: &str = "\u{0}label-set:";
-
-/// Reserved namespace and JSON tuple encoding keep set identities independent
-/// of display titles, separators inside names, and label order.
-/// Classify a saved source key even after its lane disappears on relabeling;
-/// consumers need not reconstruct or interpret the set's serialized members.
-pub fn is_combination_key(key: &str) -> bool {
-    key.starts_with(COMBINATION_PREFIX)
-}
-
-/// A lane key saved before labels had ids (a label's name key, or a
-/// combination of them) as reef mode keys that lane: by the ids of the
-/// catalog's labels those names stand for. None when it needs no change,
-/// or names a label the catalog lacks.
-pub fn key_with_ids(catalog: &Catalog, key: &str) -> Option<String> {
-    let id_of = |name: &str| -> Option<String> {
-        if catalog.get(&LabelId::new(name)).is_some() {
-            return Some(name.to_string());
-        }
-        let label = catalog
-            .by_paseo_name(name)
-            .or_else(|| catalog.by_name(name))?;
-        Some(label.id.to_string())
-    };
-    let mapped = match key.strip_prefix(COMBINATION_PREFIX) {
-        Some(encoded) => {
-            let names: Vec<String> = serde_json::from_str(encoded).ok()?;
-            let mut ids: Vec<String> = names.iter().map(|n| id_of(n)).collect::<Option<_>>()?;
-            ids.sort();
-            ids.dedup();
-            let encoded = serde_json::to_string(&ids).expect("strings serialize");
-            format!("{COMBINATION_PREFIX}{encoded}")
-        }
-        None if key.starts_with('\u{0}') => return None,
-        None => id_of(key)?,
-    };
-    (mapped != key).then_some(mapped)
-}
-
-/// Normal label keys retain their existing saved state. Escape only labels
-/// that enter the reserved control-character namespace used by synthetic lanes.
-fn label_lane_key(name: &str) -> String {
-    let key = label_key(name);
-    if key.starts_with('\0') {
-        format!(
-            "\u{0}label:{}",
-            serde_json::to_string(&key).expect("string serializes")
-        )
-    } else {
-        key
-    }
-}
-
-/// Canonical sorted label members, retaining the first raw spelling for display.
-pub fn label_set(workspace: &Workspace) -> BTreeMap<String, &str> {
-    let mut members = BTreeMap::new();
-    for raw in &workspace.labels {
-        let key = label_key(raw);
-        if !key.is_empty() {
-            members.entry(key).or_insert(raw.as_str());
-        }
-    }
-    members
-}
-
-fn label_slots(
-    workspace: &Workspace,
-    labels: &LabelIndex<'_>,
-    mode: LabelLaneMode,
-    bands: &BTreeSet<String>,
-) -> Vec<Slot> {
-    // Its labels' lanes would show it twice; the Background lane is enough.
-    if workspace.background {
-        return vec![Slot::background()];
-    }
-    let members = label_set(workspace);
-    if members.is_empty() {
-        return vec![Slot::unlabelled()];
-    }
-    // In key order, so a combination is titled in that order.
-    let singles: Vec<Slot> = members
-        .iter()
-        .map(|(key, raw)| Slot {
-            kind: LaneKind::Label,
-            key: label_lane_key(key),
-            title: labels.title(key, raw),
-            color: labels.color(key),
-            label_keys: vec![key.clone()],
-            band: None,
-        })
-        .collect();
-    arrange(singles, mode, bands)
-}
-
 /// Same fallback as the sidebar: project key, else `host\0projectId`.
 fn project_key(host: &Host, workspace: &Workspace) -> String {
     let project = host.directory.projects.get(&workspace.project_id);
@@ -1033,61 +683,70 @@ fn column_urgency(lane: &Lane) -> u8 {
         .unwrap_or(u8::MAX)
 }
 
-/// Sorts lanes by [`lane_order`], then gathers each band's lanes where its
-/// first one sorted, keeping their order, so a band is never split.
 fn sort_lanes<T: std::borrow::Borrow<Lane>>(
-    lanes: &mut Vec<T>,
+    fleet: &Fleet,
+    lanes: &mut [T],
     state: &LaneState,
     grouping: LaneGrouping,
 ) {
-    lanes.sort_by(|a, b| lane_order(a.borrow(), b.borrow(), state, grouping));
-    if !lanes.iter().any(|lane| lane.borrow().band.is_some()) {
-        return;
+    if grouping == LaneGrouping::Label {
+        let ranks = crate::bands::ranks(&state.order, &[]);
+        return lanes.sort_by(|a, b| tier_order(fleet, a.borrow(), b.borrow(), &ranks));
     }
-    let mut runs: Vec<(Option<String>, Vec<T>)> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
-    for lane in lanes.drain(..) {
-        match lane.borrow().band.as_ref().map(|band| band.key.clone()) {
-            Some(band) => match at.get(&band) {
-                Some(&ix) => runs[ix].1.push(lane),
-                None => {
-                    at.insert(band.clone(), runs.len());
-                    runs.push((Some(band), vec![lane]));
-                }
-            },
-            None => runs.push((None, vec![lane])),
-        }
-    }
-    lanes.extend(runs.into_iter().flat_map(|(_, run)| run));
+    lanes.sort_by(|a, b| lane_order(a.borrow(), b.borrow(), state));
 }
 
-/// The user's arrangement first, then most urgent, then by title. Total,
-/// because ties fall back to the unique key.
-fn lane_order(a: &Lane, b: &Lane, state: &LaneState, grouping: LaneGrouping) -> std::cmp::Ordering {
+/// Grouping by label, the tier tree ([`crate::bands`]): each band's lanes
+/// together, where the user put them. What the user has not placed goes
+/// after what they have: at the top, tier lanes, then Unplaced, then
+/// Background; tiers by their paths ([`crate::tiers::path_order`]), a lane
+/// before the lanes under it. Total, because ties fall back to the key.
+fn tier_order(
+    fleet: &Fleet,
+    a: &Lane,
+    b: &Lane,
+    ranks: &crate::bands::Ranks,
+) -> std::cmp::Ordering {
+    let path = |lane: &Lane| (lane.kind == LaneKind::Label).then(|| lane.path.clone());
+    let (pa, pb) = (path(a), path(b));
+    match crate::bands::tree_order((&a.key, pa.as_ref()), (&b.key, pb.as_ref()), ranks) {
+        Ok(order) => order,
+        Err(unranked) => {
+            let first = if unranked.depth == 0 {
+                trailing(a).cmp(&trailing(b))
+            } else {
+                // The lane itself before the lanes under it.
+                unranked.b_lane.cmp(&unranked.a_lane)
+            };
+            first
+                .then_with(|| crate::tiers::path_order(fleet, &a.path, &b.path))
+                .then(a.key.cmp(&b.key))
+        }
+    }
+}
+
+/// Other groupings: the user's arrangement first, then most urgent first,
+/// then by title. Total, because ties fall back to the unique key.
+fn lane_order(a: &Lane, b: &Lane, state: &LaneState) -> std::cmp::Ordering {
     let ao = state.order.iter().position(|key| key == &a.key);
     let bo = state.order.iter().position(|key| key == &b.key);
     match (ao, bo) {
         (Some(i), Some(j)) => i.cmp(&j),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => trailing(a, grouping)
-            .cmp(&trailing(b, grouping))
-            .then_with(|| {
-                column_urgency(a)
-                    .cmp(&column_urgency(b))
-                    .then(natural(&a.title, &b.title))
-                    .then(a.key.cmp(&b.key))
-            }),
+        (None, None) => column_urgency(a)
+            .cmp(&column_urgency(b))
+            .then(natural(&a.title, &b.title))
+            .then(a.key.cmp(&b.key)),
     }
 }
 
-/// Where a lane the user has not placed goes: with the rest (0), or, when
-/// grouping by label, after them as Unlabelled (1) then Background (2).
-fn trailing(lane: &Lane, grouping: LaneGrouping) -> u8 {
-    match lane.key.as_str() {
-        _ if grouping != LaneGrouping::Label => 0,
-        UNLABELLED => 1,
-        BACKGROUND => 2,
+/// Grouping by label, where a lane the user has not placed goes: tier lanes
+/// (0), then Unplaced (1), then Background (2).
+fn trailing(lane: &Lane) -> u8 {
+    match lane.kind {
+        LaneKind::Unplaced => 1,
+        LaneKind::Background => 2,
         _ => 0,
     }
 }
@@ -1168,10 +827,8 @@ impl LaneModel {
         fleet: &Fleet,
         changes: impl IntoIterator<Item = (&'a HostId, &'a DirChange)>,
     ) {
-        if self.grouping == LaneGrouping::Label
-            && let Some(catalog) = &fleet.labels
-        {
-            return self.apply_agent_labels(fleet, catalog, changes);
+        if self.grouping == LaneGrouping::Label {
+            return self.apply_tiers(fleet, changes);
         }
         let mut agents: Vec<(&HostId, String)> = Vec::new();
         let mut workspaces: Vec<(&HostId, &str)> = Vec::new();
@@ -1188,12 +845,11 @@ impl LaneModel {
         }
         workspaces.sort_unstable();
         workspaces.dedup();
-        let labels = LabelIndex::new(fleet);
         let mut touched = BTreeSet::new();
         // A workspace's agents follow it, so their cards are patched below
         // along with the agents that changed themselves.
         for &(host, id) in &workspaces {
-            let Some(moved) = self.patch_workspace(fleet, &labels, host, id, &mut touched) else {
+            let Some(moved) = self.patch_workspace(fleet, host, id, &mut touched) else {
                 return self.rebuild(fleet);
             };
             agents.extend(moved.into_iter().map(|agent| (host, agent)));
@@ -1201,25 +857,24 @@ impl LaneModel {
         agents.sort_unstable();
         agents.dedup();
         for (host, id) in agents {
-            self.patch(fleet, &labels, host, &id, &mut touched);
+            self.patch(fleet, host, &id, &mut touched);
         }
         if touched.is_empty() {
             return;
         }
         self.settle(fleet, &touched);
-        sort_lanes(&mut self.lanes, &self.state, self.grouping);
+        sort_lanes(fleet, &mut self.lanes, &self.state, self.grouping);
         self.reindex();
     }
 
-    /// [`Self::apply`] in reef mode, grouped by label: agents move by their
-    /// own labels, and a workspace follows its agents. A changed workspace
-    /// moves the agents that inherit its labels; every agent that moved
-    /// re-places the workspaces it left and joined. Catalog changes come as
-    /// [`DirChange::Bulk`].
-    fn apply_agent_labels<'a>(
+    /// [`Self::apply`] grouped by label: agents move by their tiers, and a
+    /// workspace follows its agents. A changed workspace re-places its
+    /// agents (it may have gone to or from the background); every agent
+    /// that moved re-places the workspaces it left and joined. Style
+    /// changes come as [`DirChange::Bulk`].
+    fn apply_tiers<'a>(
         &mut self,
         fleet: &Fleet,
-        catalog: &Catalog,
         changes: impl IntoIterator<Item = (&'a HostId, &'a DirChange)>,
     ) {
         let mut agents: BTreeSet<(HostId, String)> = BTreeSet::new();
@@ -1246,7 +901,7 @@ impl LaneModel {
                 agents.extend(inheritors.map(|agent| (host_id.clone(), agent.id.clone())));
             }
         }
-        let (mode, hide) = (self.state.label_mode, self.state.hide_background);
+        let hide = self.state.hide_background;
         let mut touched = BTreeSet::new();
         for (host_id, id) in &agents {
             workspaces.extend((self.card_workspaces(host_id, id)).map(|w| (host_id.clone(), w)));
@@ -1261,23 +916,22 @@ impl LaneModel {
                     if let Some(workspace) = workspace {
                         workspaces.insert((host_id.clone(), workspace.id.clone()));
                     }
-                    let mut slots = agent_slots(catalog, workspace, agent, mode, &self.state.bands);
-                    slots.sort_by(|a, b| a.key.cmp(&b.key));
+                    let slot = agent_slot(fleet, workspace, agent);
                     let card = lane_card(host.id(), agent, workspace_name(workspace));
-                    (slots, Some(card))
+                    (vec![slot], Some(card))
                 }
                 _ => (Vec::new(), None),
             };
             self.place_card(host_id, id, slots, card, &mut touched);
         }
         for (host_id, workspace) in &workspaces {
-            self.place_workspace(fleet, catalog, host_id, workspace, &mut touched);
+            self.place_workspace(fleet, host_id, workspace, &mut touched);
         }
         if touched.is_empty() {
             return;
         }
         self.settle(fleet, &touched);
-        sort_lanes(&mut self.lanes, &self.state, self.grouping);
+        sort_lanes(fleet, &mut self.lanes, &self.state, self.grouping);
         self.reindex();
     }
 
@@ -1298,18 +952,17 @@ impl LaneModel {
         found.into_iter()
     }
 
-    /// Reef mode: moves a workspace's entry to the lanes its agents are in
-    /// now ([`workspace_slots`]), or takes it out of every lane when it is
-    /// gone or hidden.
+    /// Moves a workspace's entry to the lanes its agents are in now
+    /// ([`workspace_slots`]), or takes it out of every lane when it is gone
+    /// or hidden.
     fn place_workspace(
         &mut self,
         fleet: &Fleet,
-        catalog: &Catalog,
         host_id: &HostId,
         id: &str,
         touched: &mut BTreeSet<String>,
     ) {
-        let (mode, hide) = (self.state.label_mode, self.state.hide_background);
+        let hide = self.state.hide_background;
         let host = fleet.host(host_id);
         let workspace = (host.and_then(|host| host.directory.workspaces.get(id)))
             .filter(|workspace| !(hide && workspace.background));
@@ -1319,7 +972,7 @@ impl LaneModel {
                     .filter(|agent| agent.workspace_id.as_deref() == Some(id))
                     .filter(|agent| shown_agent(host, agent, hide))
                     .collect();
-                workspace_slots(catalog, workspace, &agents, mode, &self.state.bands)
+                workspace_slots(fleet, workspace, &agents)
             }
             _ => Vec::new(),
         };
@@ -1373,14 +1026,7 @@ impl LaneModel {
     }
 
     /// Moves one agent's cards to the lanes it now belongs in.
-    fn patch(
-        &mut self,
-        fleet: &Fleet,
-        labels: &LabelIndex<'_>,
-        host_id: &HostId,
-        id: &str,
-        touched: &mut BTreeSet<String>,
-    ) {
+    fn patch(&mut self, fleet: &Fleet, host_id: &HostId, id: &str, touched: &mut BTreeSet<String>) {
         let host = fleet.host(host_id);
         let hide = self.state.hide_background;
         let agent = host.and_then(|host| {
@@ -1393,7 +1039,7 @@ impl LaneModel {
                     .as_ref()
                     .and_then(|id| host.directory.workspaces.get(id));
                 (
-                    self.slots(host, workspace, labels),
+                    self.slots(host, workspace),
                     Some(lane_card(host.id(), agent, workspace_name(workspace))),
                 )
             }
@@ -1454,7 +1100,6 @@ impl LaneModel {
     fn patch_workspace(
         &mut self,
         fleet: &Fleet,
-        labels: &LabelIndex<'_>,
         host_id: &HostId,
         id: &str,
         touched: &mut BTreeSet<String>,
@@ -1464,7 +1109,7 @@ impl LaneModel {
         let workspace =
             (host.directory.workspaces.get(id)).filter(|workspace| !(hide && workspace.background));
         let slots = match workspace {
-            Some(workspace) => self.slots(host, Some(workspace), labels),
+            Some(workspace) => self.slots(host, Some(workspace)),
             None => Vec::new(),
         };
         for slot in &slots {
@@ -1485,7 +1130,7 @@ impl LaneModel {
             .collect();
         for &ix in &held {
             let stays = slots.iter().any(|slot| slot.key == self.lanes[ix].key);
-            if !stays && !self.title_is_fixed(&self.lanes[ix], labels) {
+            if !stays && !self.title_is_fixed() {
                 return None;
             }
         }
@@ -1533,18 +1178,16 @@ impl LaneModel {
         let ix = match self.index.get(&slot.key) {
             Some(&ix) => ix,
             None => {
-                let band = slot.band.clone().map(|band| band.in_state(&self.state));
                 self.lanes.push(Rc::new(Lane {
                     key: slot.key.clone(),
                     kind: slot.kind,
                     title: slot.title.clone(),
                     color: slot.color.clone(),
-                    label_keys: slot.label_keys.clone(),
+                    path: slot.path.clone(),
                     hosts: Vec::new(),
                     cards: Vec::new(),
                     workspaces: Vec::new(),
-                    collapsed: collapsed_in(&self.state, &slot.key, band.as_ref()),
-                    band,
+                    collapsed: crate::bands::hidden(&slot.key, &self.state.collapsed),
                 }));
                 let ix = self.lanes.len() - 1;
                 self.index.insert(slot.key.clone(), ix);
@@ -1594,25 +1237,18 @@ impl LaneModel {
 
     /// The lanes an agent or workspace of `host` in `workspace` belongs in,
     /// keyed and titled by the same rules the collectors use, sorted by key.
-    fn slots(
-        &self,
-        host: &Host,
-        workspace: Option<&Workspace>,
-        labels: &LabelIndex<'_>,
-    ) -> Vec<Slot> {
+    /// Not for grouping by label, where an agent goes by its own tiers
+    /// ([`Self::apply_tiers`]).
+    fn slots(&self, host: &Host, workspace: Option<&Workspace>) -> Vec<Slot> {
         let other = |key: String, title: String| Slot {
             kind: LaneKind::Other,
             key,
             title,
             color: None,
-            label_keys: Vec::new(),
-            band: None,
+            path: Path::new(),
         };
         let mut slots = match (self.grouping, workspace) {
-            (LaneGrouping::Label, Some(workspace)) => {
-                label_slots(workspace, labels, self.state.label_mode, &self.state.bands)
-            }
-            (LaneGrouping::Label, None) => vec![Slot::unlabelled()],
+            (LaneGrouping::Label, _) => unreachable!("label lanes go by agents: apply_tiers"),
             (LaneGrouping::Project, Some(workspace)) => {
                 let key = project_key(host, workspace);
                 let title = project_title(host, workspace, &key);
@@ -1635,10 +1271,9 @@ impl LaneModel {
 
     /// True when a lane's title cannot depend on which of its workspaces a
     /// full build met first, so one leaving cannot change it.
-    fn title_is_fixed(&self, lane: &Lane, labels: &LabelIndex<'_>) -> bool {
+    fn title_is_fixed(&self) -> bool {
         match self.grouping {
-            LaneGrouping::Label => lane.label_keys.iter().all(|key| labels.0.contains_key(key)),
-            LaneGrouping::Host => true,
+            LaneGrouping::Label | LaneGrouping::Host => true,
             LaneGrouping::Project | LaneGrouping::Workspace => false,
         }
     }
@@ -1830,17 +1465,14 @@ pub fn order_with_new_lanes(
     )
 }
 
-/// In reef mode, the labels an agent made from `lane` takes so it lands in
-/// that lane: a label lane's, none from Unlabelled. None elsewhere: it
-/// takes its workspace's default.
-pub fn lane_label_ids(lane: &Lane, fleet: &Fleet) -> Option<Vec<LabelId>> {
-    fleet.labels.as_ref()?;
+/// The tiers an agent made from `lane`, or dropped on it, takes so it lands
+/// in that lane: a tier lane's path, none from Unplaced. None elsewhere,
+/// where a lane says nothing about tiers.
+pub fn lane_path(lane: &Lane) -> Option<Path> {
     match lane.kind {
-        LaneKind::Label | LaneKind::Combination => {
-            Some(lane.label_keys.iter().map(LabelId::new).collect())
-        }
-        LaneKind::Unlabelled => Some(Vec::new()),
-        _ => None,
+        LaneKind::Label => Some(lane.path.clone()),
+        LaneKind::Unplaced => Some(Path::new()),
+        LaneKind::Background | LaneKind::Other => None,
     }
 }
 
@@ -1890,7 +1522,7 @@ pub fn visible_focus_lane(lanes: &[Rc<Lane>], focused: Option<&str>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::directory::{Directory, LabelDef};
+    use crate::directory::Directory;
     use crate::{Host, HostConfig};
     use paseo_client::proto::Project;
     use serde_json::json;
@@ -1954,47 +1586,44 @@ mod tests {
         dir.agents.insert(agent.id.clone(), agent);
     }
 
-    fn label_mode_fixture() -> Fleet {
-        let mut left = Directory {
-            labels: vec![
-                LabelDef {
-                    name: "A".into(),
-                    color: "red".into(),
-                },
-                LabelDef {
-                    name: "B".into(),
-                    color: "teal".into(),
-                },
-            ],
-            ..Default::default()
-        };
-        for (id, labels) in [
-            ("ab", vec![" B ", "a", "A", ""]),
-            ("abc", vec!["c", "a", "b"]),
-            ("single", vec!["a"]),
-            ("unlabelled", vec![" "]),
-            ("empty", vec!["c", "b", "a"]),
-        ] {
-            put_workspace(&mut left, workspace(id, "p", id, &labels));
-            if id != "empty" {
-                put_agent(
-                    &mut left,
-                    agent(id, id, "idle", "2026-10-02T00:00:00Z", None),
-                );
+    /// `agent` with `tiers` as its `crusteo_t<n>` labels; an empty string
+    /// leaves that tier out.
+    fn tiered(mut agent: Agent, tiers: &[&str]) -> Agent {
+        for (ix, value) in tiers.iter().enumerate() {
+            if !value.is_empty() {
+                agent.labels.insert(crate::tiers::key(ix + 1), json!(value));
             }
         }
-        put_agent(
-            &mut left,
-            agent("orphan", "missing", "idle", "2026-10-02T00:00:00Z", None),
-        );
-        let mut archived = agent("archived", "ab", "idle", "2026-10-02T00:00:00Z", None);
+        agent
+    }
+
+    fn tier_fixture() -> Fleet {
+        let mut left = Directory::default();
+        // One shared workspace, as a folder agents doing different work share.
+        put_workspace(&mut left, workspace("shared", "p", "shared", &["Ops"]));
+        put_workspace(&mut left, workspace("spare", "p", "spare", &[]));
+        let t = "2026-10-02T00:00:00Z";
+        for (id, tiers) in [
+            ("search", &["home", "search"][..]),
+            ("search-test", &["home", "search", "testing"][..]),
+            ("home", &["Home "][..]),
+            ("bill", &["work", "billing"][..]),
+            ("orphan-t2", &["", "search"][..]),
+            ("loose", &[][..]),
+        ] {
+            put_agent(
+                &mut left,
+                tiered(agent(id, "shared", "idle", t, None), tiers),
+            );
+        }
+        let mut archived = tiered(agent("archived", "shared", "idle", t, None), &["home"]);
         archived.archived_at = Some("2026-10-03T00:00:00Z".into());
         put_agent(&mut left, archived);
         let mut right = Directory::default();
-        put_workspace(&mut right, workspace("ba", "p", "ba", &["a", "B"]));
+        put_workspace(&mut right, workspace("w", "p", "w", &[]));
         put_agent(
             &mut right,
-            agent("ab", "ba", "idle", "2026-10-02T00:00:00Z", None),
+            tiered(agent("search-2", "w", "idle", t, None), &["home", "SEARCH"]),
         );
         Fleet {
             labels: None,
@@ -2003,350 +1632,181 @@ mod tests {
     }
 
     #[test]
-    fn lane_keys_saved_by_name_become_their_labels_ids() {
-        use crate::labels::Catalog;
-        let mut catalog = Catalog::default();
-        let ux = catalog.create("UX", "blue").unwrap();
-        let ops = catalog.create("ops", "red").unwrap();
-        assert_eq!(key_with_ids(&catalog, "ux"), Some(ux.to_string()));
-        assert_eq!(key_with_ids(&catalog, ux.as_str()), None, "already an id");
-        assert_eq!(key_with_ids(&catalog, "gone"), None);
-        assert_eq!(key_with_ids(&catalog, UNLABELLED), None);
-        let names = format!("{COMBINATION_PREFIX}[\"ops\",\"ux\"]");
-        let mut ids = vec![ux.to_string(), ops.to_string()];
-        ids.sort();
-        let want = format!(
-            "{COMBINATION_PREFIX}{}",
-            serde_json::to_string(&ids).unwrap()
-        );
-        assert_eq!(key_with_ids(&catalog, &names), Some(want.clone()));
-        assert_eq!(key_with_ids(&catalog, &want), None);
-        let partly = format!("{COMBINATION_PREFIX}[\"gone\",\"ux\"]");
-        assert_eq!(key_with_ids(&catalog, &partly), None);
-    }
-
-    #[test]
-    fn in_reef_mode_agents_go_by_their_own_labels_and_workspaces_follow() {
-        use crate::labels::{self, Catalog, ImportHost};
-        let mut dir = Directory {
-            labels: vec![
-                LabelDef {
-                    name: "ux".into(),
-                    color: "blue".into(),
-                },
-                LabelDef {
-                    name: "ops".into(),
-                    color: "red".into(),
-                },
-            ],
-            ..Default::default()
-        };
-        put_workspace(&mut dir, workspace("w", "p", "app", &["ux"]));
-        put_workspace(&mut dir, workspace("empty", "p", "spare", &["ops"]));
-        let mut catalog = Catalog::default();
-        catalog.import(
-            &[ImportHost {
-                labels: &dir.labels,
-                workspaces: dir.workspaces.values().collect(),
-            }],
-            |_| "violet".into(),
-        );
-        let ops = catalog.by_name("ops").unwrap().id.clone();
-        let ux = catalog.by_name("ux").unwrap().id.clone();
-        // One agent inherits its workspace's "ux"; the other chose "ops".
-        put_agent(
-            &mut dir,
-            agent("inherits", "w", "idle", "2026-10-02T00:00:00Z", None),
-        );
-        let mut chose = agent("chose", "w", "idle", "2026-10-02T00:00:00Z", None);
-        chose.labels.insert(
-            labels::KEY.into(),
-            json!(labels::encode(std::slice::from_ref(&ops))),
-        );
-        put_agent(&mut dir, chose);
-        let fleet = Fleet {
-            hosts: vec![host("mac", dir)],
-            labels: Some(catalog),
-        };
-        let lanes = LaneView::build(&fleet, LaneGrouping::Label, &LaneState::default());
-        let lane = |id: &LabelId| lanes.iter().find(|lane| lane.key == id.as_str()).unwrap();
-        let cards = |lane: &Lane| {
-            lane.cards
-                .iter()
-                .map(|c| c.agent_id.clone())
-                .collect::<Vec<_>>()
-        };
-        let boxes = |lane: &Lane| {
-            lane.workspaces
-                .iter()
-                .map(|w| w.workspace_id.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(cards(lane(&ux)), ["inherits"]);
-        assert_eq!(cards(lane(&ops)), ["chose"]);
-        // The workspace is in both lanes, each with only its own agent; the
-        // empty one goes by its own Paseo label.
-        assert_eq!(boxes(lane(&ux)), ["w"]);
-        assert_eq!(boxes(lane(&ops)), ["w", "empty"]);
-        assert_eq!(lane(&ops).title, "ops");
-        assert_eq!(lane(&ops).color.as_deref(), Some("red"));
-        assert!(lanes.iter().all(|lane| lane.key != UNLABELLED));
-    }
-
-    #[test]
-    fn three_label_modes_partition_exact_sets_and_both_keeps_each_lane_unique() {
-        let fleet = label_mode_fixture();
-        let build = |label_mode| {
-            LaneView::build(
-                &fleet,
-                LaneGrouping::Label,
-                &LaneState {
-                    label_mode,
-                    ..Default::default()
-                },
-            )
-        };
-        let labels = build(LabelLaneMode::Labels);
-        assert_eq!(labels.len(), 4);
-        assert!(labels.iter().all(|lane| !lane.is_combination()));
-        let a = labels.iter().find(|lane| lane.key == "a").unwrap();
-        assert_eq!(a.cards.len(), 4); // ab on two hosts, abc, and single.
-        assert_eq!(a.color.as_deref(), Some("red"));
-        let exact = build(LabelLaneMode::Combinations);
-        assert_eq!(exact.len(), 4); // a, a+b, a+b+c, unlabelled; no b+c subset.
-        let ab = exact
-            .iter()
-            .find(|lane| lane.label_keys == ["a", "b"])
-            .unwrap();
-        assert_eq!(ab.title, "A + B");
-        assert_eq!(ab.cards.len(), 2);
-        assert_eq!(ab.hosts, [HostId::new("left"), HostId::new("right")]);
-        assert!(ab.cards.iter().all(|card| card.agent_id == "ab"));
-        let abc = exact
-            .iter()
-            .find(|lane| lane.label_keys == ["a", "b", "c"])
-            .unwrap();
-        assert_eq!(abc.cards.len(), 1);
-        assert_eq!(abc.workspaces.len(), 2); // Includes a workspace with no agents, usable for a draft.
-        let single = exact.iter().find(|lane| lane.key == "a").unwrap();
-        assert_eq!(single.cards.len(), 1);
-        assert_eq!(single.cards[0].agent_id, "single");
-        let both = build(LabelLaneMode::Both);
-        assert_eq!(both.len(), 6);
-        assert_eq!(
-            both.iter()
-                .map(|lane| &lane.key)
-                .collect::<BTreeSet<_>>()
-                .len(),
-            both.len()
-        );
-        assert_eq!(both.iter().filter(|lane| lane.key == "a").count(), 1);
-        assert_eq!(both.iter().filter(|lane| lane.key == UNLABELLED).count(), 1);
-        let copies = |cards: &[Lane], host: &str, agent: &str| {
-            cards
-                .iter()
-                .flat_map(|lane| &lane.cards)
-                .filter(|card| card.host.as_str() == host && card.agent_id == agent)
-                .count()
-        };
-        assert_eq!(copies(&labels, "left", "ab"), 2);
-        assert_eq!(copies(&exact, "left", "ab"), 1);
-        assert_eq!(copies(&both, "left", "ab"), 3);
-        assert_eq!(copies(&both, "left", "abc"), 4);
-        assert_eq!(copies(&both, "left", "single"), 1);
-        assert_eq!(copies(&both, "left", "unlabelled"), 1);
-        assert_eq!(copies(&both, "left", "orphan"), 1);
-        assert_eq!(copies(&both, "left", "archived"), 0);
-        assert_eq!(
-            both.iter()
-                .find(|lane| lane.key == ab.key)
-                .unwrap()
-                .label_keys,
-            ab.label_keys
-        );
-    }
-
-    #[test]
-    fn a_banded_label_gathers_its_agents_lanes_by_their_other_labels() {
-        let fleet = label_mode_fixture();
-        let build = |label_mode, bands: &[&str], collapsed: &[String]| {
-            LaneView::build(
-                &fleet,
-                LaneGrouping::Label,
-                &LaneState {
-                    label_mode,
-                    bands: bands.iter().map(|key| key.to_string()).collect(),
-                    collapsed: collapsed.iter().cloned().collect(),
-                    ..Default::default()
-                },
-            )
-        };
-        let under = |lanes: &[Lane], band: &str| -> Vec<String> {
-            (lanes.iter())
-                .filter(|lane| lane.band.as_ref().is_some_and(|b| b.title == band))
-                .map(|lane| lane.title.clone())
-                .collect()
-        };
-        let agents = |lanes: &[Lane], band: &str, title: &str| -> Vec<String> {
-            let lane = (lanes.iter())
-                .find(|lane| {
-                    lane.title == title && lane.band.as_ref().is_some_and(|b| b.title == band)
-                })
-                .unwrap();
-            lane.cards
-                .iter()
-                .map(|card| card.agent_id.clone())
-                .collect()
-        };
-        // Each band's lanes sit together, wherever its first one sorts.
-        let together = |lanes: &[Lane]| {
-            let keys: Vec<Option<&str>> = (lanes.iter())
-                .map(|lane| lane.band.as_ref().map(|band| band.key.as_str()))
-                .collect();
-            for band in keys.iter().flatten() {
-                let first = keys.iter().position(|k| *k == Some(band)).unwrap();
-                let last = keys.iter().rposition(|k| *k == Some(band)).unwrap();
-                assert!(
-                    keys[first..=last].iter().all(|k| *k == Some(band)),
-                    "{keys:?}"
-                );
-            }
-        };
-
-        // By label: A's agents go under A, by their other labels; an agent
-        // with A alone in a lane of its own. A has no lane apart from the band.
-        let labels = build(LabelLaneMode::Labels, &["a"], &[]);
-        together(&labels);
-        assert!(labels.iter().all(|lane| lane.key != "a"));
-        let mut titles = under(&labels, "A");
-        titles.sort();
-        assert_eq!(titles, ["B", "c", "just A"]);
-        assert_eq!(agents(&labels, "A", "just A"), ["single"]);
-        assert_eq!(agents(&labels, "A", "B").len(), 3); // ab on two hosts, and abc.
-        let b = labels
-            .iter()
-            .find(|lane| lane.title == "B" && lane.band.is_some())
-            .unwrap();
-        assert_eq!(b.label_keys, ["a", "b"]);
-        assert!(
-            labels
-                .iter()
-                .any(|lane| lane.key == UNLABELLED && lane.band.is_none())
-        );
-
-        // By combination: the rest of an agent's labels make one lane.
-        let exact = build(LabelLaneMode::Combinations, &["a"], &[]);
-        together(&exact);
-        let mut titles = under(&exact, "A");
-        titles.sort();
-        assert_eq!(titles, ["B", "B + c", "just A"]);
-        assert_eq!(agents(&exact, "A", "B + c"), ["abc"]);
-
-        // Two bands: by label an agent with both shows under each, by
-        // combination under one band of the two.
-        let two = build(LabelLaneMode::Labels, &["a", "b"], &[]);
-        together(&two);
-        assert!(agents(&two, "A", "just A").contains(&"ab".to_string()));
-        assert!(agents(&two, "B", "just B").contains(&"ab".to_string()));
-        let joined = build(LabelLaneMode::Combinations, &["a", "b"], &[]);
-        together(&joined);
-        assert_eq!(agents(&joined, "A + B", "just A + B").len(), 2);
-        assert_eq!(agents(&joined, "A + B", "c"), ["abc"]);
-        assert_eq!(agents(&joined, "A", "just A"), ["single"]);
-
-        // A collapsed band hides all of its lanes and says so; others stay.
-        let band = labels.iter().find_map(|lane| lane.band.clone()).unwrap();
-        let folded = build(
-            LabelLaneMode::Labels,
-            &["a"],
-            &[band_collapse_key(&band.key)],
-        );
-        for lane in &folded {
-            assert_eq!(lane.collapsed, lane.band.is_some(), "{}", lane.title);
-            assert_eq!(
-                lane.band.as_ref().is_some_and(|b| b.collapsed),
-                lane.band.is_some()
-            );
-        }
-        assert!(
-            folded
-                .iter()
-                .all(|lane| lane.key != band_collapse_key(&band.key))
-        );
-        assert!(
-            folded
-                .iter()
-                .filter(|lane| lane.band.is_some())
-                .all(|lane| is_band_key(&lane.key))
-        );
-    }
-
-    #[test]
-    fn combination_identity_is_canonical_collision_free_and_preserves_state() {
-        let fleet = label_mode_fixture();
-        let labels = LabelIndex::new(&fleet);
-        let resolve = |names: &[&str]| {
-            label_slots(
-                &workspace("w", "p", "w", names),
-                &labels,
-                LabelLaneMode::Combinations,
-                &BTreeSet::new(),
-            )
-            .remove(0)
-        };
-        let ab = resolve(&["A", "b"]);
-        let reordered = resolve(&[" b ", "a", "A", ""]);
-        assert_eq!(ab.key, reordered.key);
-        assert_ne!(resolve(&["a + b", "c"]).key, resolve(&["a", "b + c"]).key);
-        assert_ne!(resolve(&["a,b", "c"]).key, resolve(&["a", "b,c"]).key);
-        assert_ne!(resolve(&[&ab.key]).key, ab.key); // Raw names cannot enter synthetic namespace.
-        assert_ne!(resolve(&[UNLABELLED]).key, UNLABELLED);
-        assert!(!is_combination_key(&resolve(&[&ab.key]).key));
-        let state = LaneState {
-            label_mode: LabelLaneMode::Both,
-            order: vec![ab.key.clone()],
-            collapsed: BTreeSet::from([ab.key.clone()]),
-            hide_background: false,
-            bands: BTreeSet::new(),
-        };
-        let both = LaneView::build(&fleet, LaneGrouping::Label, &state);
-        assert_eq!(both[0].key, ab.key);
-        assert!(both[0].collapsed);
-        let exact = LaneView::build(
-            &fleet,
-            LaneGrouping::Label,
-            &LaneState {
-                label_mode: LabelLaneMode::Combinations,
-                ..state
+    fn each_tier_path_is_its_own_lane_and_untiered_agents_are_unplaced() {
+        let mut fleet = tier_fixture();
+        let mut catalog = crate::labels::Catalog::default();
+        let styles = &mut catalog.tiers.values;
+        styles.insert(
+            "home".into(),
+            crate::tiers::Style {
+                color: "amber".into(),
+                order: 0,
             },
         );
-        assert_eq!(exact[0].key, ab.key);
-        assert!(exact[0].collapsed);
+        styles.insert(
+            "work".into(),
+            crate::tiers::Style {
+                color: "red".into(),
+                order: 1,
+            },
+        );
+        fleet.labels = Some(catalog);
+        let lanes = LaneView::build(&fleet, LaneGrouping::Label, &LaneState::default());
+        let titles: Vec<&str> = lanes.iter().map(|lane| lane.title.as_str()).collect();
+        // Paths sort tier by tier: a missing t1 first, then by style, and a
+        // shorter path before its longer ones; Unplaced last.
+        assert_eq!(
+            titles,
+            [
+                "– › search",
+                "home",
+                "home › search",
+                "home › search › testing",
+                "work › billing",
+                "unplaced",
+            ]
+        );
+        let lane = |title: &str| lanes.iter().find(|lane| lane.title == title).unwrap();
+        let cards = |title: &str| -> Vec<String> {
+            (lane(title).cards.iter())
+                .map(|c| format!("{}/{}", c.host, c.agent_id))
+                .collect()
+        };
+        // Values match as labels do, across hosts.
+        let mut search = cards("home › search");
+        search.sort();
+        assert_eq!(search, ["left/search", "right/search-2"]);
+        assert_eq!(
+            lane("home › search").hosts,
+            [HostId::new("left"), HostId::new("right")]
+        );
+        assert_eq!(cards("home"), ["left/home"], "archived agents stay off");
+        assert_eq!(cards("unplaced"), ["left/loose"]);
+        // Coloured by t2, else t1, so lanes under one t1 differ and a t3
+        // lane keeps its parent's colour; each lane has its path and one kind.
+        let picked = crate::tiers::style(&fleet, "search").color;
+        assert_eq!(lane("home").color.as_deref(), Some("amber"));
+        assert_eq!(lane("home › search").color.as_deref(), Some(&*picked));
+        assert_eq!(
+            lane("home › search › testing").color.as_deref(),
+            Some(&*picked)
+        );
+        assert_eq!(lane("– › search").color.as_deref(), Some(&*picked));
+        let billing = crate::tiers::style(&fleet, "billing").color;
+        assert_eq!(lane("work › billing").color.as_deref(), Some(&*billing));
+        assert_eq!(lane("unplaced").kind, LaneKind::Unplaced);
+        assert_eq!(
+            lane("work › billing").path,
+            vec![Some("work".to_string()), Some("billing".to_string())]
+        );
+        // The shared workspace is in every lane one of its agents is in; an
+        // empty one is unplaced.
+        let boxes = |title: &str| -> Vec<String> {
+            (lane(title).workspaces.iter())
+                .map(|w| w.workspace_id.clone())
+                .collect()
+        };
+        assert_eq!(boxes("work › billing"), ["shared"]);
+        assert_eq!(boxes("home › search › testing"), ["shared"]);
+        assert_eq!(boxes("unplaced"), ["shared", "spare"]);
+        // Workspace labels never make a lane.
+        assert!(
+            lanes
+                .iter()
+                .all(|lane| !lane.title.to_lowercase().contains("ops"))
+        );
     }
 
     #[test]
-    fn label_mode_does_not_change_project_host_or_workspace_grouping() {
-        let fleet = label_mode_fixture();
-        for grouping in [
-            LaneGrouping::Host,
-            LaneGrouping::Project,
-            LaneGrouping::Workspace,
-        ] {
-            let original = LaneView::build(&fleet, grouping, &LaneState::default());
-            for label_mode in [LabelLaneMode::Combinations, LabelLaneMode::Both] {
-                assert_eq!(
-                    LaneView::build(
-                        &fleet,
-                        grouping,
-                        &LaneState {
-                            label_mode,
-                            ..Default::default()
-                        }
-                    ),
-                    original
-                );
-            }
+    fn a_saved_order_keeps_each_band_together_where_its_first_lane_is() {
+        let fleet = tier_fixture();
+        let key = |path: &[&str]| {
+            let path: Path = path.iter().map(|v| Some(v.to_string())).collect();
+            crate::tiers::lane_key(&path)
+        };
+        // Saved with work between home's lanes, and home's own lane last.
+        let state = LaneState {
+            order: vec![
+                key(&["work", "billing"]),
+                key(&["home", "search"]),
+                key(&["home"]),
+            ],
+            ..LaneState::default()
+        };
+        let lanes = LaneView::build(&fleet, LaneGrouping::Label, &state);
+        let titles: Vec<&str> = lanes.iter().map(|lane| lane.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "work › billing",
+                "home › search",
+                "home › search › testing",
+                "home",
+                "– › search",
+                "unplaced",
+            ]
+        );
+        // Collapsing a band hides its lanes, its sub-bands' too.
+        let state = LaneState {
+            collapsed: [crate::bands::key(&[Some("home".into())])].into(),
+            ..LaneState::default()
+        };
+        let lanes = LaneView::build(&fleet, LaneGrouping::Label, &state);
+        let hidden: Vec<&str> = (lanes.iter())
+            .filter(|lane| lane.collapsed)
+            .map(|lane| lane.title.as_str())
+            .collect();
+        assert_eq!(hidden, ["home", "home › search", "home › search › testing"]);
+    }
+
+    #[test]
+    fn a_retiered_agent_moves_lanes_as_a_full_build_places_it() {
+        let mut fleet = tier_fixture();
+        let state = LaneState::default();
+        let mut model = LaneModel::build(&fleet, LaneGrouping::Label, &state);
+        let left = HostId::new("left");
+        let agents = &mut fleet.hosts[0].directory.agents;
+        let bill = agents.get_mut("bill").unwrap();
+        bill.labels.insert("crusteo_t2".into(), json!(""));
+        bill.labels.insert("crusteo_t3".into(), json!("testing"));
+        let loose = agents.get_mut("loose").unwrap();
+        loose.labels.insert("crusteo_t1".into(), json!("work"));
+        let changes = [
+            DirChange::AgentUpdated("bill".into()),
+            DirChange::AgentUpdated("loose".into()),
+        ];
+        model.apply(&fleet, changes.iter().map(|change| (&left, change)));
+        let full = LaneView::build(&fleet, LaneGrouping::Label, &state);
+        let patched: Vec<Lane> = model.lanes().iter().map(|l| (**l).clone()).collect();
+        assert_eq!(patched, full);
+        assert_eq!(model.rebuilds(), 0);
+        let titles: Vec<&str> = full.iter().map(|lane| lane.title.as_str()).collect();
+        assert!(titles.contains(&"work › – › testing") && titles.contains(&"work"));
+        assert!(!titles.contains(&"work › billing"));
+        // Only the empty workspace is left unplaced.
+        let unplaced = full.iter().find(|lane| lane.key == UNPLACED).unwrap();
+        assert!(unplaced.cards.is_empty());
+        assert_eq!(unplaced.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn tier_values_cannot_collide_with_the_reserved_lanes_and_keep_saved_state() {
+        let fleet = tier_fixture();
+        let search = crate::tiers::lane_key(&[Some("home".into()), Some("search".into())]);
+        // A tier spelled like a reserved key is still a tier lane.
+        for raw in [UNPLACED, BACKGROUND, search.as_str()] {
+            let key = crate::tiers::lane_key(&[Some(raw.into())]);
+            assert!(crate::tiers::is_lane_key(&key) && key != raw);
         }
+        let state = LaneState {
+            order: vec![search.clone()],
+            collapsed: BTreeSet::from([search.clone()]),
+            hide_background: false,
+        };
+        let lanes = LaneView::build(&fleet, LaneGrouping::Label, &state);
+        assert_eq!(lanes[0].key, search);
+        assert!(lanes[0].collapsed);
+        assert!(lanes[1..].iter().all(|lane| !lane.collapsed));
     }
 
     #[test]
@@ -2437,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn by_label_background_workspaces_have_one_lane_after_unlabelled() {
+    fn by_label_background_workspaces_have_one_lane_after_unplaced() {
         let mut dir = Directory::default();
         put_workspace(&mut dir, workspace("w-ab", "p", "front", &["a", "b"]));
         put_workspace(&mut dir, workspace("w-none", "p", "loose", &[]));
@@ -2450,29 +1910,26 @@ mod tests {
         let mut empty = workspace("w-bg-empty", "p", "w-bg-empty", &["a"]);
         empty.background = true;
         put_workspace(&mut dir, empty);
-        for (id, ws) in [
-            ("fg", "w-ab"),
-            ("loose", "w-none"),
-            ("bg-ab", "w-bg-ab"),
-            ("bg", "w-bg"),
+        for (id, ws, tiers) in [
+            ("fg", "w-ab", &["a"][..]),
+            ("loose", "w-none", &[][..]),
+            ("bg-ab", "w-bg-ab", &["a"][..]),
+            ("bg", "w-bg", &[][..]),
         ] {
             put_agent(
                 &mut dir,
-                agent(id, ws, "idle", "2026-10-02T00:00:00Z", None),
+                tiered(agent(id, ws, "idle", "2026-10-02T00:00:00Z", None), tiers),
             );
         }
         let fleet = Fleet {
             labels: None,
             hosts: vec![host("alpha", dir)],
         };
-        for label_mode in LabelLaneMode::ALL {
-            let state = LaneState {
-                label_mode,
-                ..Default::default()
-            };
+        {
+            let state = LaneState::default();
             let lanes = LaneView::build(&fleet, LaneGrouping::Label, &state);
             let last = &lanes[lanes.len() - 1];
-            assert_eq!(lanes[lanes.len() - 2].key, UNLABELLED, "{label_mode:?}");
+            assert_eq!(lanes[lanes.len() - 2].key, UNPLACED);
             assert_eq!(
                 (last.key.as_str(), last.kind),
                 (BACKGROUND, LaneKind::Background)
@@ -2491,7 +1948,6 @@ mod tests {
             }
             // Placed by the user, it goes where they put it, like any lane.
             let placed = LaneState {
-                label_mode,
                 order: vec![BACKGROUND.into()],
                 ..Default::default()
             };
@@ -2499,13 +1955,12 @@ mod tests {
             assert_eq!(lanes[0].key, BACKGROUND);
             // Hidden, there is no Background lane.
             let hidden = LaneState {
-                label_mode,
                 hide_background: true,
                 ..Default::default()
             };
             let lanes = LaneView::build(&fleet, LaneGrouping::Label, &hidden);
             assert!(lanes.iter().all(|lane| lane.key != BACKGROUND));
-            assert_eq!(lanes.last().unwrap().key, UNLABELLED);
+            assert_eq!(lanes.last().unwrap().key, UNPLACED);
         }
         // Other groupings have no Background lane; their own lanes hold it.
         for grouping in [
@@ -2533,100 +1988,50 @@ mod tests {
     }
 
     #[test]
-    fn label_filters_see_background_workspaces_only_as_background() {
-        let mut bg = workspace("w", "p", "w", &["Ops", "a"]);
-        assert_eq!(filter_labels(Some(&bg)), ["a", "ops"]);
-        bg.background = true;
-        assert_eq!(filter_labels(Some(&bg)), [BACKGROUND]);
-        let none = workspace("n", "p", "n", &[" "]);
-        assert_eq!(filter_labels(Some(&none)), [UNLABELLED]);
-        assert_eq!(filter_labels(None), [UNLABELLED]);
-    }
-
-    #[test]
-    fn label_grouping_splits_multi_label_and_keeps_unlabelled_last() {
+    fn label_filters_match_any_shown_label_workspace_labels_and_unplaced() {
         let mut dir = Directory::default();
-        put_workspace(
-            &mut dir,
-            workspace(
-                "w-both",
-                "p",
-                "both",
-                &["Atlas", "atlas", " ATLAS ", "devtools"],
-            ),
+        put_workspace(&mut dir, workspace("w", "p", "w", &["Ops"]));
+        put_workspace(&mut dir, workspace("empty", "p", "empty", &[]));
+        let mut bg = workspace("bg", "p", "bg", &["ops"]);
+        bg.background = true;
+        put_workspace(&mut dir, bg);
+        let mut placed = tiered(
+            agent("placed", "w", "idle", "t", None),
+            &["work", "billing"],
         );
-        put_workspace(&mut dir, workspace("w-atl", "p", "atl", &["atlas"]));
-        put_workspace(&mut dir, workspace("w-none", "p", "loose", &[]));
-        dir.labels = vec![
-            LabelDef {
-                name: "Atlas".into(),
-                color: "violet".into(),
-            },
-            LabelDef {
-                name: "devtools".into(),
-                color: "teal".into(),
-            },
-        ];
-        put_agent(
-            &mut dir,
-            agent("both", "w-both", "idle", "2026-10-02T00:00:00Z", None),
-        );
-        put_agent(
-            &mut dir,
-            agent(
-                "needs",
-                "w-atl",
-                "idle",
-                "2026-10-02T01:00:00Z",
-                Some("permission"),
-            ),
-        );
-        put_agent(
-            &mut dir,
-            agent(
-                "loose",
-                "w-none",
-                "idle",
-                "2026-10-02T02:00:00Z",
-                Some("error"),
-            ),
-        );
+        placed.labels.insert("role".into(), json!("builder"));
+        placed.labels.insert("workstream".into(), json!(""));
+        put_agent(&mut dir, placed);
+        put_agent(&mut dir, agent("loose", "w", "idle", "t", None));
+        put_agent(&mut dir, agent("hidden", "bg", "idle", "t", None));
         let fleet = Fleet {
             labels: None,
-            hosts: vec![host("alpha", dir)],
+            hosts: vec![host("h", dir)],
         };
-        let lanes = LaneView::build(&fleet, LaneGrouping::Label, &LaneState::default());
-        let titles: Vec<_> = lanes.iter().map(|lane| lane.title.as_str()).collect();
-        // "needs" makes Atlas more urgent than devtools. Unlabelled is last
-        // even though its card failed.
-        assert_eq!(titles, ["Atlas", "devtools", "Unlabelled"]);
-        assert_eq!(lanes[0].color.as_deref(), Some("violet"));
-        assert!(!lanes[0].collapsed);
-        assert!(!lanes[2].collapsed);
-
-        let both_in = |title: &str| {
-            lanes
-                .iter()
-                .find(|lane| lane.title == title)
-                .unwrap()
-                .cards
-                .iter()
-                .any(|card| card.agent_id == "both")
-        };
-        assert!(both_in("Atlas") && both_in("devtools"));
-        // Repeated/case/whitespace aliases create one card per agent per lane.
-        assert_eq!(lanes[0].cards.len(), 2);
-        assert_eq!(lanes[1].cards.len(), 1);
-        assert!(!both_in("Unlabelled"));
-        let unlabelled = lanes
-            .iter()
-            .find(|lane| lane.title == "Unlabelled")
-            .unwrap();
-        assert_eq!(unlabelled.cards.len(), 1);
-        assert_eq!(unlabelled.cards[0].agent_id, "loose");
-        // Needs input sorts ahead of the idle card in the Atlas column.
-        assert_eq!(lanes[0].cards[0].agent_id, "needs");
-        assert_eq!(lanes[0].cards[1].agent_id, "both");
+        let h = HostId::new("h");
+        let ops = workspace_filter_key("ops");
+        assert_eq!(
+            filter_keys(&fleet, &h, Some("w"), Some("placed")),
+            [
+                "crusteo_t1=work",
+                "crusteo_t2=billing",
+                "role=builder",
+                ops.as_str()
+            ]
+        );
+        assert_eq!(
+            filter_keys(&fleet, &h, Some("w"), Some("loose")),
+            [UNPLACED, &ops]
+        );
+        // A box: its agents' labels together; an empty one is unplaced.
+        let boxed = filter_keys(&fleet, &h, Some("w"), None);
+        assert!(boxed.contains(&UNPLACED.to_string()) && boxed.contains(&"role=builder".into()));
+        assert_eq!(filter_keys(&fleet, &h, Some("empty"), None), [UNPLACED]);
+        assert_eq!(
+            filter_keys(&fleet, &h, Some("bg"), Some("hidden")),
+            [BACKGROUND]
+        );
+        assert_eq!(filter_keys(&fleet, &h, None, Some("gone")), [UNPLACED]);
     }
 
     #[test]
@@ -2696,25 +2101,11 @@ mod tests {
     }
 
     #[test]
-    fn ordering_is_stable_user_then_urgency_then_name() {
+    fn ordering_is_stable_user_then_urgency_then_name_outside_tiers() {
         let mut dir = Directory::default();
-        put_workspace(&mut dir, workspace("w-a", "pa", "alpha", &["alpha"]));
-        put_workspace(&mut dir, workspace("w-b", "pb", "beta", &["beta"]));
-        put_workspace(&mut dir, workspace("w-u", "pu", "urgent", &["urgent"]));
-        dir.labels = vec![
-            LabelDef {
-                name: "alpha".into(),
-                color: "blue".into(),
-            },
-            LabelDef {
-                name: "beta".into(),
-                color: "red".into(),
-            },
-            LabelDef {
-                name: "urgent".into(),
-                color: "amber".into(),
-            },
-        ];
+        put_workspace(&mut dir, workspace("w-a", "pa", "alpha", &[]));
+        put_workspace(&mut dir, workspace("w-b", "pb", "beta", &[]));
+        put_workspace(&mut dir, workspace("w-u", "pu", "urgent", &[]));
         put_agent(
             &mut dir,
             agent("a", "w-a", "idle", "2026-10-02T00:00:00Z", None),
@@ -2731,8 +2122,8 @@ mod tests {
             labels: None,
             hosts: vec![host("h", dir)],
         };
-        let once = LaneView::build(&fleet, LaneGrouping::Label, &LaneState::default());
-        let twice = LaneView::build(&fleet, LaneGrouping::Label, &LaneState::default());
+        let once = LaneView::build(&fleet, LaneGrouping::Project, &LaneState::default());
+        let twice = LaneView::build(&fleet, LaneGrouping::Project, &LaneState::default());
         let names = |lanes: &[Lane]| {
             lanes
                 .iter()
@@ -2744,32 +2135,38 @@ mod tests {
         assert_eq!(names(&once), ["urgent", "alpha", "beta"]);
 
         let state = LaneState {
-            order: vec![label_key("beta")],
+            order: vec!["h\u{0}pb".into()],
             ..Default::default()
         };
-        let ordered = LaneView::build(&fleet, LaneGrouping::Label, &state);
+        let ordered = LaneView::build(&fleet, LaneGrouping::Project, &state);
         assert_eq!(names(&ordered), ["beta", "urgent", "alpha"]);
     }
 
     #[test]
     fn collapsed_and_reordered_state_round_trips() {
         let mut dir = Directory::default();
-        put_workspace(&mut dir, workspace("w-a", "pa", "alpha", &["alpha"]));
-        put_workspace(&mut dir, workspace("w-b", "pb", "beta", &["beta"]));
+        put_workspace(&mut dir, workspace("w-a", "pa", "alpha", &[]));
+        put_workspace(&mut dir, workspace("w-b", "pb", "beta", &[]));
         put_agent(
             &mut dir,
-            agent("a", "w-a", "idle", "2026-10-01T00:00:00Z", None),
+            tiered(
+                agent("a", "w-a", "idle", "2026-10-01T00:00:00Z", None),
+                &["alpha"],
+            ),
         );
         put_agent(
             &mut dir,
-            agent("b", "w-b", "idle", "2026-10-01T00:00:00Z", None),
+            tiered(
+                agent("b", "w-b", "idle", "2026-10-01T00:00:00Z", None),
+                &["beta"],
+            ),
         );
         let fleet = Fleet {
             labels: None,
             hosts: vec![host("h", dir)],
         };
-        let beta = label_key("beta");
-        let alpha = label_key("alpha");
+        let beta = crate::tiers::lane_key(&[Some("beta".into())]);
+        let alpha = crate::tiers::lane_key(&[Some("alpha".into())]);
         let state = LaneState {
             order: vec![beta.clone(), alpha.clone()],
             collapsed: BTreeSet::from([beta.clone()]),
@@ -2819,12 +2216,11 @@ mod arrangement_tests {
             kind: LaneKind::Other,
             title: "l".into(),
             color: None,
-            label_keys: Vec::new(),
+            path: Path::new(),
             hosts: vec![HostId::new("h")],
             cards,
             workspaces: Vec::new(),
             collapsed: false,
-            band: None,
         }
     }
 
@@ -3010,25 +2406,15 @@ mod arrangement_tests {
     }
 
     #[test]
-    fn an_agent_made_from_a_label_lane_takes_that_lanes_labels() {
-        let fleet = Fleet {
-            labels: Some(Catalog::default()),
-            ..Fleet::default()
-        };
+    fn an_agent_made_from_a_tier_lane_takes_that_lanes_tiers() {
         let mut lane = lane_of(Vec::new());
-        assert_eq!(lane_label_ids(&lane, &fleet), None, "an Other lane");
-        lane.kind = LaneKind::Unlabelled;
-        assert_eq!(lane_label_ids(&lane, &fleet), Some(Vec::new()));
+        assert_eq!(lane_path(&lane), None, "an Other lane");
+        lane.kind = LaneKind::Background;
+        assert_eq!(lane_path(&lane), None);
+        lane.kind = LaneKind::Unplaced;
+        assert_eq!(lane_path(&lane), Some(Path::new()));
         lane.kind = LaneKind::Label;
-        lane.label_keys = keys(&["lbl_a"]);
-        assert_eq!(
-            lane_label_ids(&lane, &fleet),
-            Some(vec![LabelId::new("lbl_a")])
-        );
-        assert_eq!(
-            lane_label_ids(&lane, &Fleet::default()),
-            None,
-            "outside reef mode labels belong to workspaces"
-        );
+        lane.path = vec![Some("home".into()), Some("search".into())];
+        assert_eq!(lane_path(&lane), Some(lane.path.clone()));
     }
 }

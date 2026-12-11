@@ -9,6 +9,8 @@
 //!   `model`);
 //! - `{"stop":"interrupt"|"close"}`: the adapter must ask the CLI to stop;
 //! - `{"exit":{"status":1,"stderr":"..."}}`: the CLI exits;
+//! - `{"pause":true}`: the adapter gets a moment to take a command that
+//!   causes nothing to be written, before the CLI says more;
 //! - `{"launch":{"conversation":...,"model":...}}`: the adapter must start
 //!   the CLI again, with these arguments.
 //!
@@ -108,7 +110,10 @@ fn command(spec: &Value) -> Command {
                 })
                 .collect(),
         },
-        "interrupt" => Command::Interrupt,
+        // A string names the turn the interrupt is for.
+        "interrupt" => Command::Interrupt {
+            expected: args.as_str().map(str::to_string),
+        },
         "model" => Command::SetModel(args.as_str().map(str::to_string)),
         "mode" => Command::SetMode(args.as_str().unwrap().into()),
         other => panic!("unknown command {other}"),
@@ -168,6 +173,7 @@ async fn play(fixture: &str, options: Options) -> Played {
         let (kind, body) = step.as_object().unwrap().iter().next().unwrap();
         match kind.as_str() {
             "cmd" => commands.send(command(body)).unwrap(),
+            "pause" => tokio::time::sleep(Duration::from_millis(30)).await,
             "out" => current.cli.send(Output::Message(body.clone())).unwrap(),
             "exit" => current
                 .cli
@@ -280,7 +286,7 @@ async fn a_text_turn_streams_deltas_and_reports_usage() {
             if *session_id == persistence_id(CONVERSATION)
     ));
     assert!(
-        matches!(&e[1], ProviderEvent::TurnStarted { turn: Some(t) } if t == "foreground-turn-1")
+        matches!(&e[1], ProviderEvent::TurnStarted { turn: Some(t), .. } if t == "foreground-turn-1")
     );
     assert_eq!(text(e, "foreground-turn-1"), "Hello there.\n");
     assert_eq!(text(e, "foreground-turn-2"), "Again.\n");
@@ -367,6 +373,42 @@ async fn tools_map_to_paseo_details_and_denials_are_reported_once() {
         .filter(|x| matches!(x, ProviderEvent::TurnCompleted { .. }))
         .count();
     assert_eq!(completed, 2);
+}
+
+/// An interrupt meant for a turn that has ended leaves the turn running
+/// now alone: the CLI is not stopped, and the turn completes.
+#[tokio::test]
+async fn an_interrupt_for_a_turn_that_has_ended_does_nothing() {
+    let second = r#"{"in":{"event":"user","message":{"content":"Again."}}}"#;
+    let recorded = include_str!("fixtures/text_turn.jsonl");
+    assert!(recorded.contains(second));
+    let late = format!(
+        "{second}\n{}\n{}",
+        r#"{"cmd":{"interrupt":"foreground-turn-1"}}"#, r#"{"pause":true}"#
+    );
+    let played = play(
+        &recorded.replace(second, &late),
+        Options {
+            system_prompt: Some("Be brief.".into()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let e = &played.events;
+    assert!(
+        !e.iter()
+            .any(|x| matches!(x, ProviderEvent::TurnCanceled { .. })),
+        "{e:?}"
+    );
+    assert!(
+        e.iter().any(|x| matches!(
+            x,
+            ProviderEvent::TurnCompleted { turn: Some(t), .. } if t == "foreground-turn-2"
+        )),
+        "{e:?}"
+    );
+    assert_eq!(text(e, "foreground-turn-2"), "Again.\n");
+    assert_eq!(played.launches.len(), 1, "the CLI was not stopped");
 }
 
 #[tokio::test]

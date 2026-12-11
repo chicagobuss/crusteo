@@ -186,7 +186,7 @@ pub fn rows(fleet: &Fleet, bucket: Option<Bucket>, hide_background: bool) -> Vec
                 place,
                 provider: agent.provider_id().to_string(),
                 model: agent.model_label().map(str::to_string),
-                changed_at: agent.updated_at.clone(),
+                changed_at: agent.activity_at().map(str::to_string),
                 background: directory.in_background(agent),
                 detail: match state {
                     Bucket::NeedsInput => Some(ask(agent)),

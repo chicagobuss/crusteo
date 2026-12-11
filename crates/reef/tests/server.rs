@@ -148,3 +148,120 @@ async fn stopping_closes_the_listener() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(TcpStream::connect(addr).await.is_err(), "nothing listens");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_steady_reader_still_gets_the_whole_page() {
+    let handle = reef(&[]).await;
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut stream = sock.connect(handle.addr).await.unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        handle.addr.port()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    // Read 8 KiB every 750 ms (~10.7 KB/s, below the ~24 KB/s that a 10 s total
+    // deadline would cut off) for 12 s total, then drain the rest.
+    let mut received = Vec::new();
+    let mut buf = [0u8; 8 * 1024];
+    for _ in 0..16 {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("read did not stall")
+            .unwrap();
+        assert!(n > 0, "server closed connection before 12s");
+        received.extend_from_slice(&buf[..n]);
+    }
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut received))
+        .await
+        .expect("remainder arrived")
+        .unwrap();
+
+    let split = received
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP headers present");
+    let head = std::str::from_utf8(&received[..split]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let content_length: usize = head
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .expect("Content-Length header present");
+    let body = &received[split + 4..];
+    assert!(
+        content_length >= 200_000,
+        "unexpectedly small page: {content_length}"
+    );
+    assert_eq!(body.len(), content_length);
+    let body_text = std::str::from_utf8(body).unwrap();
+    assert!(body_text.trim_end().ends_with("</html>"));
+}
+
+async fn try_healthz(addr: SocketAddr, host: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(addr).await else {
+        return false;
+    };
+    let request = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut response = vec![0u8; 256];
+    let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut response)).await
+    else {
+        return false;
+    };
+    n > 0 && String::from_utf8_lossy(&response[..n]).contains("200")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_reads_nothing_is_dropped_and_frees_its_stranger_slot() {
+    let mut config = ReefConfig::new(
+        Vec::new(),
+        "cid_reef_test",
+        vec![Device {
+            name: "test phone".into(),
+            token: TOKEN.into(),
+        }],
+    );
+    config.bind = "127.0.0.1:0".parse().unwrap();
+    // Keep the 15 idle sockets held past the 12s deadline so /healthz only
+    // succeeds once the silent GET / client frees its own slot.
+    config.limits.hello_timeout = Duration::from_secs(60);
+    let handle = reef::start(config).await.unwrap();
+
+    let mut idle = Vec::new();
+    for _ in 0..15 {
+        idle.push(TcpStream::connect(handle.addr).await.unwrap());
+    }
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_recv_buffer_size(4096).unwrap();
+    let mut silent = sock.connect(handle.addr).await.unwrap();
+    let local = format!("127.0.0.1:{}", handle.addr.port());
+    let request = format!("GET / HTTP/1.1\r\nHost: {local}\r\n\r\n");
+    silent.write_all(request.as_bytes()).await.unwrap();
+    let started = tokio::time::Instant::now();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The 15 idle sockets stay held for 60s, so /healthz answering within 12s
+    // proves the silent GET / client freed its stranger slot whether the
+    // kernel send buffer absorbed the page or respond timed out after 10s.
+    let deadline = started + Duration::from_secs(12);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("silent GET / client still held stranger slot after 12s");
+        }
+        if try_healthz(handle.addr, &local).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(idle);
+    drop(silent);
+}

@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use burrow_provider::{Command, Image, ProviderEvent};
+use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer, TurnToken};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -108,14 +108,43 @@ enum Request {
     ThreadResume,
     ThreadUnarchive,
     TurnStart,
-    TurnSteer { input: Vec<Value> },
-    TurnInterrupt,
+    /// `turn/steer` for the message `message_id`. The answer is the
+    /// response: success joined the turn, an error refused it.
+    TurnSteer {
+        message_id: String,
+    },
+    /// For the turn the daemon knows by this token.
+    TurnInterrupt {
+        turn: TurnToken,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Turn {
+    /// A prompt's turn, by the daemon's id for it.
     Foreground(String),
-    Autonomous,
+    /// A turn the daemon did not start (Codex woke by itself), by the name
+    /// it is given here (`self-N`).
+    Autonomous(String),
+}
+
+impl Turn {
+    /// What the daemon knows the turn by: on every event of the turn, and
+    /// on an interrupt meant for it.
+    fn token(&self) -> &str {
+        match self {
+            Turn::Foreground(token) | Turn::Autonomous(token) => token,
+        }
+    }
+}
+
+/// A steer held until Codex names the turn it is for.
+struct HeldSteer {
+    message_id: String,
+    /// The turn the daemon named. None is whichever is running (until
+    /// design-031 commit 31).
+    expected: Option<TurnToken>,
+    input: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,16 +211,28 @@ pub struct Session<L: Launcher> {
     collaboration_mode: Option<(String, String)>,
     sandbox: Option<Value>,
     turn: Option<Turn>,
+    /// Turns the daemon did not start so far, for naming the next.
+    own_runs: u64,
     /// Codex's id for the running turn, from `turn/started`.
     native_turn: Option<String>,
     /// `turn/start` was sent and `turn/started` has not come yet.
     turn_requested: bool,
-    interrupt_pending: bool,
+    /// The daemon was told the foreground turn started ([`Self::accepted`]).
+    started_told: bool,
+    /// Setup has completed once (the thread is ready): a failure before
+    /// then, with no turn waiting, ends the session ([`Self::fail_open`]).
+    opened: bool,
+    /// Why the session could not open, once it could not: it ends.
+    open_failed: Option<String>,
+    /// An interrupt asked for before Codex named the turn, to send once it
+    /// does: the token of the turn it was asked for, so it stops that turn
+    /// and no other.
+    interrupt_pending: Option<TurnToken>,
     /// Turn input waiting for the thread to be ready.
     held: Option<Vec<Value>>,
-    /// Steers waiting for the turn's id, or for the turn to end.
-    held_steers: Vec<Vec<Value>>,
-    follow_ups: Vec<Vec<Value>>,
+    /// Steers waiting for Codex to name the turn, each with the turn it was
+    /// for. Sent once `turn/started` does, or dropped with the turn.
+    held_steers: Vec<HeldSteer>,
     permissions: HashMap<String, Permission>,
     tracking: Tracking,
     latest_usage: Option<Value>,
@@ -229,12 +270,15 @@ impl<L: Launcher> Session<L> {
             collaboration_mode: None,
             sandbox: None,
             turn: None,
+            own_runs: 0,
             native_turn: None,
             turn_requested: false,
-            interrupt_pending: false,
+            started_told: false,
+            opened: false,
+            open_failed: None,
+            interrupt_pending: None,
             held: None,
             held_steers: Vec::new(),
-            follow_ups: Vec::new(),
             permissions: HashMap::new(),
             tracking: Tracking::default(),
             latest_usage: None,
@@ -247,11 +291,58 @@ impl<L: Launcher> Session<L> {
         let _ = self.events.send(event);
     }
 
+    /// The running turn's token, a self-started turn's included.
     fn turn_id(&self) -> Option<String> {
-        match &self.turn {
-            Some(Turn::Foreground(id)) => Some(id.clone()),
-            _ => None,
+        self.turn.as_ref().map(|turn| turn.token().to_string())
+    }
+
+    /// Whether `expected` names the running turn. None means whichever is
+    /// running, while a steer may still omit it (design-031 commit 31 makes
+    /// it required).
+    fn named(&self, expected: Option<&TurnToken>) -> bool {
+        match expected {
+            Some(expected) => self.turn_id().as_deref() == Some(expected.as_str()),
+            None => self.turn.is_some(),
         }
+    }
+
+    /// The steer is not in the turn it named.
+    fn steer_changed(&self, message_id: String) {
+        self.emit(ProviderEvent::Steered {
+            message_id,
+            answer: SteerAnswer::TurnChanged,
+        });
+    }
+
+    /// Makes a turn the daemon did not start the running one, under the
+    /// next name of its own, and says so.
+    fn start_own_turn(&mut self) {
+        self.own_runs += 1;
+        let token = format!("self-{}", self.own_runs);
+        self.turn = Some(Turn::Autonomous(token.clone()));
+        self.emit(ProviderEvent::TurnStarted {
+            turn: Some(token),
+            origin: Origin::SelfStarted,
+        });
+    }
+
+    /// app-server took the daemon's turn: its `turn/start` was answered, or
+    /// `turn/started` named it. Told once, as `TurnStarted` (Paseo's
+    /// `startTurn` resolves once `turn/start` is answered,
+    /// `codex-app-server-agent.ts:4924-4988` at v0.19.1). A turn refused
+    /// before then is never said to have started.
+    fn accepted(&mut self) {
+        let Some(Turn::Foreground(turn)) = &self.turn else {
+            return;
+        };
+        if std::mem::replace(&mut self.started_told, true) {
+            return;
+        }
+        let turn = Some(turn.clone());
+        self.emit(ProviderEvent::TurnStarted {
+            turn,
+            origin: Origin::Prompt,
+        });
     }
 
     fn item(&self, item: Value) {
@@ -340,6 +431,14 @@ impl<L: Launcher> Session<L> {
                     }
                 }
             }
+            // A session that could not open ends at once, with Codex's own
+            // error: whoever waits for it to open hears why (Codex's M7b
+            // review 21, Gemini's 2).
+            if let Some(error) = self.open_failed.take() {
+                self.close().await;
+                self.emit(ProviderEvent::Exited { error: Some(error) });
+                return;
+            }
         }
         self.close().await;
         self.emit(ProviderEvent::Exited { error: None });
@@ -367,6 +466,13 @@ impl<L: Launcher> Session<L> {
         self.ready = false;
         self.restart_needed = true;
         self.requests.clear();
+        if self.turn.is_none() && !self.opened {
+            self.open_failed = Some(match detail.is_empty() {
+                true => "Codex app-server exited before its session opened".into(),
+                false => format!("Codex app-server exited: {detail}"),
+            });
+            return;
+        }
         let ids: Vec<String> = self.permissions.drain().map(|(id, _)| id).collect();
         for id in ids {
             self.emit(ProviderEvent::PermissionCanceled { id });
@@ -393,7 +499,7 @@ impl<L: Launcher> Session<L> {
         self.turn = None;
         self.native_turn = None;
         self.turn_requested = false;
-        self.interrupt_pending = false;
+        self.interrupt_pending = None;
         self.held = None;
         self.held_steers.clear();
         self.tracking = Tracking::default();
@@ -409,12 +515,10 @@ impl<L: Launcher> Session<L> {
                 images,
                 ..
             } => {
+                // Refused, the turn never started: no `TurnStarted`.
                 if (self.transport.is_none() || self.restart_needed)
                     && let Err(err) = self.start_process()
                 {
-                    self.emit(ProviderEvent::TurnStarted {
-                        turn: Some(turn_id.clone()),
-                    });
                     self.emit(ProviderEvent::TurnFailed {
                         turn: Some(turn_id),
                         error: format!("could not start codex: {err}"),
@@ -423,22 +527,39 @@ impl<L: Launcher> Session<L> {
                     });
                     return;
                 }
-                self.turn = Some(Turn::Foreground(turn_id.clone()));
-                self.emit(ProviderEvent::TurnStarted {
-                    turn: Some(turn_id),
-                });
+                // Started once app-server takes it ([`Self::accepted`]).
+                self.turn = Some(Turn::Foreground(turn_id));
+                self.started_told = false;
                 let input = user_input(&text, &images);
                 self.begin_turn(input);
             }
-            Command::Steer { text, images, .. } => {
+            Command::Steer {
+                expected,
+                message_id,
+                text,
+                images,
+            } => {
+                // Checked when the command is taken, against the turn Codex
+                // is in now: one meant for a turn that has ended is not
+                // written into the next, and it does not start one.
+                if !self.named(expected.as_ref()) {
+                    self.steer_changed(message_id);
+                    return;
+                }
                 let input = user_input(&text, &images);
-                match (&self.native_turn, &self.turn) {
-                    (Some(_), Some(_)) => self.steer(input),
-                    (None, Some(_)) => self.held_steers.push(input),
-                    (_, None) => self.start_follow_up(input),
+                if self.native_turn.is_some() {
+                    self.steer(message_id, input);
+                } else {
+                    // `turn/start` is out and `turn/started` has not named
+                    // it. The steer waits, and is sent for this same turn.
+                    self.held_steers.push(HeldSteer {
+                        message_id,
+                        expected,
+                        input,
+                    });
                 }
             }
-            Command::Interrupt => self.interrupt(),
+            Command::Interrupt { expected } => self.interrupt(expected),
             Command::SetMode(mode) => {
                 if !catalog::known_mode(&mode) {
                     warn!(mode, "not a Codex mode; turns run as auto");
@@ -479,21 +600,6 @@ impl<L: Launcher> Session<L> {
         } else {
             self.held = Some(input);
         }
-    }
-
-    /// A message the turn it was meant for could not take: it starts a turn
-    /// of its own.
-    fn start_follow_up(&mut self, input: Vec<Value>) {
-        if self.turn.is_some() {
-            self.follow_ups.push(input);
-            return;
-        }
-        if self.transport.is_none() || self.restart_needed {
-            let _ = self.start_process();
-        }
-        self.turn = Some(Turn::Autonomous);
-        self.emit(ProviderEvent::TurnStarted { turn: None });
-        self.begin_turn(input);
     }
 
     fn mode(&self) -> &str {
@@ -555,26 +661,34 @@ impl<L: Launcher> Session<L> {
         Some(json!({"mode": mode, "settings": settings}))
     }
 
-    fn steer(&mut self, input: Vec<Value>) {
+    /// `turn/steer` for `message_id`. The response says whether it joined.
+    fn steer(&mut self, message_id: String, input: Vec<Value>) {
         let params = json!({
             "threadId": self.thread,
             "expectedTurnId": self.native_turn,
             "input": input,
         });
-        self.request("turn/steer", params, Request::TurnSteer { input });
+        self.request("turn/steer", params, Request::TurnSteer { message_id });
     }
 
-    fn interrupt(&mut self) {
-        if self.turn.is_none() {
+    /// Stops the running turn; with `expected`, only if it is that turn.
+    /// One meant for a turn that has ended since stops nothing.
+    fn interrupt(&mut self, expected: Option<TurnToken>) {
+        let Some(running) = self.turn_id() else {
+            return;
+        };
+        if expected.is_some_and(|expected| expected != running) {
+            debug!(running, "an interrupt for another turn; ignored");
             return;
         }
         if let Some(native) = self.native_turn.clone() {
             let params = json!({"threadId": self.thread, "turnId": native});
-            self.request("turn/interrupt", params, Request::TurnInterrupt);
+            let request = Request::TurnInterrupt { turn: running };
+            self.request("turn/interrupt", params, request);
         } else if self.turn_requested {
             // turn/start was accepted before Codex named the turn: stop it
-            // as soon as `turn/started` does.
-            self.interrupt_pending = true;
+            // as soon as `turn/started` does, if it is still this turn.
+            self.interrupt_pending = Some(running);
         } else {
             // Never sent: nothing to stop in Codex.
             let turn = self.turn_id();
@@ -873,9 +987,12 @@ impl<L: Launcher> Session<L> {
             }
             Request::ThreadResume => self.thread_ready(result),
             Request::ThreadUnarchive => self.resume_thread(),
-            Request::TurnStart => {}
-            Request::TurnSteer { .. } => {}
-            Request::TurnInterrupt => {}
+            Request::TurnStart => self.accepted(),
+            Request::TurnInterrupt { .. } => {}
+            Request::TurnSteer { message_id } => self.emit(ProviderEvent::Steered {
+                message_id,
+                answer: SteerAnswer::Joined,
+            }),
         }
     }
 
@@ -941,23 +1058,27 @@ impl<L: Launcher> Session<L> {
                         code: None,
                         diagnostic: None,
                     });
-                    self.after_turn();
                 }
             }
-            Request::TurnSteer { input } => {
-                // The turn ended under the steer: it becomes a turn of its own.
+            // The turn is still the one the steer named, and Codex will not
+            // take the message into it. Not a turn of Codex's own: the
+            // daemon replaces exactly this one.
+            Request::TurnSteer { message_id } => {
                 debug!(%message, "codex refused a steer");
-                self.start_follow_up(input);
+                self.emit(ProviderEvent::Steered {
+                    message_id,
+                    answer: SteerAnswer::Refused(message),
+                });
             }
-            Request::TurnInterrupt => {
-                if message == "no active turn to interrupt" && self.turn.is_some() {
+            Request::TurnInterrupt { turn: asked } => {
+                // Only the turn the interrupt was for: by now another may run.
+                if message == "no active turn to interrupt" && self.turn_id() == Some(asked) {
                     let turn = self.turn_id();
                     self.end_turn();
                     self.emit(ProviderEvent::TurnCanceled {
                         turn,
                         reason: "interrupted".into(),
                     });
-                    self.after_turn();
                 } else {
                     warn!(%message, "codex refused an interrupt");
                 }
@@ -1030,7 +1151,10 @@ impl<L: Launcher> Session<L> {
     fn resume_thread(&mut self) {
         // Burrow keeps its own timeline, so the thread's turns are not
         // needed (and returning them all is deprecated for long threads).
-        let mut params = json!({"threadId": self.thread, "excludeTurns": true});
+        // The agent's directory, as Paseo sends it since 0.17: a resumed
+        // thread otherwise keeps the one it was started in.
+        let mut params = json!({"threadId": self.thread, "cwd": self.cwd(),
+                                "excludeTurns": true});
         if let Some(prompt) = &self.settings.system_prompt {
             params["developerInstructions"] = prompt.clone().into();
         }
@@ -1043,6 +1167,7 @@ impl<L: Launcher> Session<L> {
     fn thread_ready(&mut self, result: &Value) {
         self.sandbox = result.get("sandbox").filter(|s| s.is_object()).cloned();
         self.ready = true;
+        self.opened = true;
         self.runtime_info();
         if let Some(input) = self.held.take() {
             self.send_turn_start(input);
@@ -1053,6 +1178,12 @@ impl<L: Launcher> Session<L> {
     /// prompt tries again.
     fn setup_failed(&mut self, error: String) {
         warn!(%error, "codex session setup failed");
+        if self.turn.is_none() && !self.opened {
+            // Nothing waits to be told: the session could not open, and
+            // says so with Codex's own words.
+            self.open_failed = Some(error);
+            return;
+        }
         if self.turn.is_some() {
             let turn = self.turn_id();
             self.end_turn();
@@ -1164,16 +1295,25 @@ impl<L: Launcher> Session<L> {
         self.tracking = Tracking::default();
         if self.turn.is_none() {
             // Codex woke by itself.
-            self.turn = Some(Turn::Autonomous);
-            self.emit(ProviderEvent::TurnStarted { turn: None });
+            self.start_own_turn();
         }
-        if self.interrupt_pending {
-            self.interrupt_pending = false;
-            self.interrupt();
-            return;
+        self.accepted();
+        if let Some(asked) = self.interrupt_pending.take() {
+            // Still the turn it was asked for (`interrupt` checks), or else
+            // nothing is stopped and what waited goes on.
+            let stops = self.turn_id().as_ref() == Some(&asked);
+            self.interrupt(Some(asked));
+            if stops {
+                return;
+            }
         }
-        for input in std::mem::take(&mut self.held_steers) {
-            self.steer(input);
+        for held in std::mem::take(&mut self.held_steers) {
+            // The turn Codex named may not be the one the steer was for.
+            if self.named(held.expected.as_ref()) {
+                self.steer(held.message_id, held.input);
+            } else {
+                self.steer_changed(held.message_id);
+            }
         }
     }
 
@@ -1207,18 +1347,6 @@ impl<L: Launcher> Session<L> {
                 turn,
                 usage: self.latest_usage.clone(),
             }),
-        }
-        self.after_turn();
-    }
-
-    /// Starts what had to wait for the turn to end.
-    fn after_turn(&mut self) {
-        if !self.follow_ups.is_empty() {
-            let input: Vec<Value> = std::mem::take(&mut self.follow_ups)
-                .into_iter()
-                .flatten()
-                .collect();
-            self.start_follow_up(input);
         }
     }
 

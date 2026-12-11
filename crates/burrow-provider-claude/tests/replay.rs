@@ -6,7 +6,9 @@
 //! - `{"dir":"in","frame":{...}}`: the adapter must write a frame that
 //!   contains this one (`"$ANY"` matches any value);
 //! - `{"cmd":{...}}`: the daemon sends a command (`prompt`, `steer`,
-//!   `interrupt`, `respond`, `mode`, `thinking`).
+//!   `interrupt`, `respond`, `mode`, `thinking`);
+//! - `{"exit":"<stderr>"}`: the CLI exits;
+//! - `{"quiet":true}`: nothing must be written in that moment.
 //!
 //! `"$REQ"` in an `out` frame stands for the `request_id` of the last
 //! control request the adapter wrote. Real transcripts recorded with
@@ -15,8 +17,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use burrow_provider::{Command, ProviderEvent};
-use burrow_provider_claude::process::Output;
+use burrow_provider::{Command, ProviderEvent, SteerAnswer};
+use burrow_provider_claude::process::{Output, Submitted, WriteOutcome};
 use burrow_provider_claude::session::{Launcher, Session, Settings, Transport};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -31,8 +33,15 @@ struct FakeLauncher {
 }
 
 struct Launch {
-    written: mpsc::UnboundedReceiver<Value>,
+    written: mpsc::UnboundedReceiver<Submitted>,
     cli: mpsc::UnboundedSender<Output>,
+}
+
+/// The frame, and a successful write: the test took it, as stdin would.
+fn accepted(submitted: Submitted) -> Value {
+    let Submitted { frame, done } = submitted;
+    let _ = done.send(WriteOutcome::Written);
+    frame
 }
 
 impl Launcher for FakeLauncher {
@@ -86,12 +95,36 @@ fn command(spec: &Value) -> Command {
             text: args["text"].as_str().unwrap().into(),
             images: Vec::new(),
         },
-        "steer" => Command::Steer {
-            message_id: "11111111-2222-3333-4444-555555555555".into(),
-            text: args.as_str().unwrap().into(),
-            images: Vec::new(),
+        // A string is a steer into whatever is running. An object may name
+        // the turn (`expected`) and the message (`id`).
+        "steer" => {
+            let (text, expected, message_id) = if let Some(text) = args.as_str() {
+                (
+                    text.to_string(),
+                    None,
+                    "11111111-2222-3333-4444-555555555555".into(),
+                )
+            } else {
+                (
+                    args["text"].as_str().unwrap().into(),
+                    args["expected"].as_str().map(str::to_string),
+                    args["id"]
+                        .as_str()
+                        .unwrap_or("11111111-2222-3333-4444-555555555555")
+                        .into(),
+                )
+            };
+            Command::Steer {
+                expected,
+                message_id,
+                text,
+                images: Vec::new(),
+            }
+        }
+        // A string names the turn the interrupt is for.
+        "interrupt" => Command::Interrupt {
+            expected: args.as_str().map(str::to_string),
         },
-        "interrupt" => Command::Interrupt,
         "mode" => Command::SetMode(args.as_str().unwrap().into()),
         "thinking" => Command::SetThinking(args.as_str().map(str::to_string)),
         "respond" => Command::RespondPermission {
@@ -135,6 +168,19 @@ async fn play(fixture: &str, resume: Option<&str>, mode: Option<&str>) -> Played
             commands.send(command(spec)).unwrap();
             continue;
         }
+        if step.get("quiet").is_some() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            while let Ok(next) = launches.try_recv() {
+                launch = Some(next);
+            }
+            if let Some(current) = launch.as_mut()
+                && let Ok(submitted) = current.written.try_recv()
+            {
+                let frame = accepted(submitted);
+                panic!("line {number}: wrote {frame} while nothing should be written");
+            }
+            continue;
+        }
         // A command may relaunch the CLI; take the newest launch.
         while let Ok(next) = launches.try_recv() {
             launch = Some(next);
@@ -143,6 +189,15 @@ async fn play(fixture: &str, resume: Option<&str>, mode: Option<&str>) -> Played
             launch = Some(timeout(WAIT, launches.recv()).await.unwrap().unwrap());
         }
         let current = launch.as_mut().unwrap();
+        if let Some(stderr) = step.get("exit") {
+            let exited = Output::Exited {
+                code: Some(1),
+                signal: None,
+                stderr: stderr.as_str().unwrap_or_default().into(),
+            };
+            current.cli.send(exited).unwrap();
+            continue;
+        }
         match step["dir"].as_str() {
             Some("out") => {
                 let frame = substitute(&step["frame"], &last_request);
@@ -162,7 +217,7 @@ async fn play(fixture: &str, resume: Option<&str>, mode: Option<&str>) -> Played
                         )
                         .await
                         {
-                            Ok(Some(frame)) => return frame,
+                            Ok(Some(submitted)) => return accepted(submitted),
                             // The adapter relaunched the CLI: follow it.
                             Ok(None) => *current = launches.recv().await.expect("a relaunch"),
                             Err(_) => continue,
@@ -217,7 +272,7 @@ async fn a_text_turn_streams_once() {
     let played = play(include_str!("fixtures/text_turn.jsonl"), None, None).await;
     let e = &played.events;
     assert!(
-        matches!(&e[0], ProviderEvent::TurnStarted { turn: Some(t) } if t == "foreground-turn-1")
+        matches!(&e[0], ProviderEvent::TurnStarted { turn: Some(t), origin: burrow_provider::Origin::Prompt } if t == "foreground-turn-1")
     );
     assert!(e.iter().any(
         |x| matches!(x, ProviderEvent::SessionStarted { session_id, .. } if session_id == "sess-1")
@@ -379,8 +434,13 @@ async fn a_prompt_queued_behind_a_notification_ends_with_its_own_result() {
         "the prompt's turn ends: {e:?}"
     );
     assert!(
-        !e.iter()
-            .any(|x| matches!(x, ProviderEvent::TurnStarted { turn: None })),
+        !e.iter().any(|x| matches!(
+            x,
+            ProviderEvent::TurnStarted {
+                origin: burrow_provider::Origin::SelfStarted,
+                ..
+            }
+        )),
         "the prompt's own query is not an autonomous turn"
     );
     // It ends after the reply to the prompt, not the notification's.
@@ -400,15 +460,152 @@ async fn the_cli_can_start_a_turn_by_itself() {
     )
     .await;
     let e = &played.events;
-    assert!(matches!(e[0], ProviderEvent::TurnStarted { turn: None }));
+    // The run has a name of the adapter's, on its start, its rows and its end.
+    assert_eq!(
+        e[0],
+        ProviderEvent::TurnStarted {
+            turn: Some("self-1".into()),
+            origin: burrow_provider::Origin::SelfStarted
+        }
+    );
     assert_eq!(text(e), "The background build finished.");
+    assert!(
+        e.iter().all(|x| match x {
+            ProviderEvent::Item { turn, .. } => turn.as_deref() == Some("self-1"),
+            _ => true,
+        }),
+        "{e:?}"
+    );
     assert!(matches!(
         e.iter()
             .rev()
             .find(|x| !matches!(x, ProviderEvent::Exited { .. })),
-        Some(ProviderEvent::TurnCompleted { turn: None, .. })
+        Some(ProviderEvent::TurnCompleted { turn: Some(t), .. }) if t == "self-1"
     ));
     assert_eq!(played.resumes, [Some("sess-1".to_string())]);
+}
+
+/// The handshake, and the CLI waking itself: `init` with no prompt.
+const WOKEN: &str = r#"
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"dir":"out","frame":{"type":"system","subtype":"init","session_id":"sess-1","permissionMode":"default"}}
+{"dir":"out","frame":{"type":"assistant","message":{"id":"msg_6","content":[{"type":"tool_use","id":"toolu_w","name":"Bash","input":{"command":"make check"}}]},"parent_tool_use_id":null}}
+"#;
+
+fn turn_events(events: &[ProviderEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TurnStarted { turn, .. } => Some(format!("started {turn:?}")),
+            ProviderEvent::TurnCompleted { turn, .. } => Some(format!("completed {turn:?}")),
+            ProviderEvent::TurnCanceled { turn, .. } => Some(format!("canceled {turn:?}")),
+            ProviderEvent::TurnFailed { turn, .. } => Some(format!("failed {turn:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stop_ends_a_run_the_cli_started_by_its_name() {
+    let fixture = format!(
+        "{WOKEN}{}",
+        r#"
+{"cmd":{"interrupt":"foreground-turn-9"}}
+{"cmd":{"mode":"plan"}}
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"set_permission_mode"}}}
+{"cmd":{"interrupt":"self-1"}}
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"interrupt","cancel_queued":true}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"dir":"out","frame":{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted."],"usage":{}}}
+"#
+    );
+    let played = play(&fixture, Some("sess-1"), None).await;
+    let e = &played.events;
+    // The interrupt for another turn did nothing (the next thing written
+    // was the mode change, not an interrupt); the one that named the run
+    // ended it, once.
+    assert_eq!(
+        turn_events(e),
+        [r#"started Some("self-1")"#, r#"canceled Some("self-1")"#],
+        "{e:?}"
+    );
+    let tool = items(e)
+        .into_iter()
+        .rfind(|i| i["type"] == "tool_call")
+        .unwrap();
+    assert_eq!(tool["status"], "canceled");
+}
+
+#[tokio::test]
+async fn an_interrupt_for_a_turn_that_has_ended_does_nothing() {
+    // The first turn ends; an interrupt meant for it arrives while the
+    // second runs, and must leave the second alone.
+    let fixture = r#"
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"one"}}}
+{"dir":"in","frame":{"type":"user"}}
+{"dir":"out","frame":{"type":"system","subtype":"init","session_id":"sess-1","permissionMode":"default"}}
+{"dir":"out","frame":{"type":"result","subtype":"success","is_error":false,"usage":{}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-2","text":"two","messageId":"9c81baa4-28ba-48dc-9b9d-84a5bf4aa31b"}}}
+{"dir":"in","frame":{"type":"user"}}
+{"cmd":{"interrupt":"foreground-turn-1"}}
+{"cmd":{"mode":"plan"}}
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"set_permission_mode"}}}
+{"dir":"out","frame":{"type":"system","subtype":"init","session_id":"sess-1","permissionMode":"default"}}
+{"dir":"out","frame":{"type":"assistant","message":{"id":"msg_2","content":[{"type":"text","text":"Two."}]},"parent_tool_use_id":null}}
+{"dir":"out","frame":{"type":"result","subtype":"success","is_error":false,"usage":{}}}
+"#;
+    let played = play(fixture, None, None).await;
+    let e = &played.events;
+    assert_eq!(
+        turn_events(e),
+        [
+            r#"started Some("foreground-turn-1")"#,
+            r#"completed Some("foreground-turn-1")"#,
+            r#"started Some("foreground-turn-2")"#,
+            r#"completed Some("foreground-turn-2")"#
+        ],
+        "{e:?}"
+    );
+    assert_eq!(text(e), "Two.");
+}
+
+#[tokio::test]
+async fn a_run_the_cli_started_ends_with_the_cli_under_its_name() {
+    let fixture = format!("{WOKEN}{}", "{\"exit\":\"killed\"}\n");
+    let played = play(&fixture, Some("sess-1"), None).await;
+    let e = &played.events;
+    assert_eq!(
+        turn_events(e),
+        [r#"started Some("self-1")"#, r#"failed Some("self-1")"#],
+        "{e:?}"
+    );
+}
+
+#[tokio::test]
+async fn each_run_the_cli_starts_has_a_name_of_its_own() {
+    let fixture = format!(
+        "{WOKEN}{}",
+        r#"
+{"dir":"out","frame":{"type":"system","subtype":"session_state_changed","state":"idle"}}
+{"dir":"out","frame":{"type":"system","subtype":"init","session_id":"sess-1","permissionMode":"default"}}
+{"dir":"out","frame":{"type":"result","subtype":"success","is_error":false,"usage":{}}}
+"#
+    );
+    let played = play(&fixture, Some("sess-1"), None).await;
+    assert_eq!(
+        turn_events(&played.events),
+        [
+            r#"started Some("self-1")"#,
+            r#"completed Some("self-1")"#,
+            r#"started Some("self-2")"#,
+            r#"completed Some("self-2")"#
+        ],
+        "{:?}",
+        played.events
+    );
 }
 
 #[tokio::test]
@@ -514,7 +711,9 @@ async fn play_recorded(trace: &str) -> Vec<ProviderEvent> {
                     .unwrap();
             }
             (Some("control_request"), Some("interrupt")) => {
-                commands.send(Command::Interrupt).unwrap();
+                commands
+                    .send(Command::Interrupt { expected: None })
+                    .unwrap();
             }
             (Some("control_response"), _) => {
                 let body = &frame["response"]["response"];
@@ -535,6 +734,7 @@ async fn play_recorded(trace: &str) -> Vec<ProviderEvent> {
         let written = timeout(WAIT, launch.written.recv())
             .await
             .unwrap_or_else(|_| panic!("the adapter did not write {frame}"))
+            .map(accepted)
             .unwrap();
         assert_eq!(
             written["type"], frame["type"],
@@ -612,5 +812,267 @@ async fn steer_plan_approval_and_mode_names() {
         e.iter().any(
             |x| matches!(x, ProviderEvent::ModeChanged { mode_id } if mode_id == "acceptEdits")
         )
+    );
+    assert_eq!(
+        steer_answers(e),
+        vec![(
+            "11111111-2222-3333-4444-555555555555".into(),
+            SteerAnswer::Joined
+        )]
+    );
+}
+
+/// The steer's frame is queued and then cannot be written: the transport
+/// is gone (its stdin would be closed). The steer is not reported as
+/// joined.
+#[tokio::test]
+async fn a_steer_is_not_joined_when_its_frame_is_not_written() {
+    let (launches_tx, mut launches) = mpsc::unbounded_channel();
+    let launcher = FakeLauncher {
+        launches: launches_tx,
+        resumes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let session = Session::new(launcher, Settings::default(), None, events_tx);
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(session.run(command_rx));
+
+    let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
+    let init = timeout(WAIT, launch.written.recv())
+        .await
+        .unwrap()
+        .map(accepted)
+        .unwrap();
+    assert_eq!(init["type"], "control_request");
+    let request_id = init["request_id"].as_str().unwrap();
+    launch
+        .cli
+        .send(Output::Message(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": {}}
+        })))
+        .unwrap();
+
+    commands
+        .send(Command::Prompt {
+            turn_id: "foreground-turn-1".into(),
+            message_id: "8c81baa4-28ba-48dc-9b9d-84a5bf4aa31a".into(),
+            text: "Plan".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let prompt = timeout(WAIT, launch.written.recv())
+        .await
+        .unwrap()
+        .map(accepted)
+        .unwrap();
+    assert_eq!(prompt["type"], "user");
+
+    // The frame can be queued no further: whatever was not already taken
+    // is dropped, as a closed stdin drops it.
+    drop(launch.written);
+    commands
+        .send(Command::Steer {
+            expected: Some("foreground-turn-1".into()),
+            message_id: "m-steer".into(),
+            text: "Keep it small".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+
+    let answer = timeout(WAIT, async {
+        loop {
+            match events_rx.recv().await {
+                Some(ProviderEvent::Steered { answer, .. }) => return answer,
+                Some(_) => {}
+                None => panic!("the session ended before it answered the steer"),
+            }
+        }
+    })
+    .await
+    .expect("no answer to the steer");
+    assert!(
+        matches!(answer, SteerAnswer::Failed(_)),
+        "the steer was not reported as unwritten: {answer:?}"
+    );
+
+    commands.send(Command::Shutdown).unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+/// Codex's M7b review 1, Gemini's 1: a turn starts once its prompt is in
+/// the CLI's input. One whose frame cannot be written fails, never
+/// started.
+#[tokio::test]
+async fn a_prompt_starts_its_turn_only_once_written() {
+    let (launches_tx, mut launches) = mpsc::unbounded_channel();
+    let launcher = FakeLauncher {
+        launches: launches_tx,
+        resumes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let session = Session::new(launcher, Settings::default(), None, events_tx);
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(session.run(command_rx));
+    let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
+    let init = timeout(WAIT, launch.written.recv()).await.unwrap();
+    let init = init.map(accepted).unwrap();
+    let request_id = init["request_id"].as_str().unwrap();
+    let initialized = json!({"type": "control_response",
+        "response": {"subtype": "success", "request_id": request_id, "response": {}}});
+    launch.cli.send(Output::Message(initialized)).unwrap();
+    let prompt = |turn: &str| Command::Prompt {
+        turn_id: turn.into(),
+        message_id: "8c81baa4-28ba-48dc-9b9d-84a5bf4aa31a".into(),
+        text: "Plan".into(),
+        images: Vec::new(),
+    };
+    commands.send(prompt("foreground-turn-1")).unwrap();
+    let submitted = timeout(WAIT, launch.written.recv()).await.unwrap().unwrap();
+    // Not written: stdin closed under it.
+    let _ = submitted.done.send(WriteOutcome::Lost);
+    let turn = |e: &ProviderEvent| match e {
+        ProviderEvent::TurnStarted { turn, .. } => Some(format!("started {turn:?}")),
+        ProviderEvent::TurnFailed { turn, .. } => Some(format!("failed {turn:?}")),
+        _ => None,
+    };
+    let first = timeout(WAIT, async {
+        loop {
+            let event = events_rx.recv().await.expect("an event");
+            if let Some(turn) = turn(&event) {
+                return turn;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(first, r#"failed Some("foreground-turn-1")"#);
+
+    commands.send(prompt("foreground-turn-2")).unwrap();
+    let submitted = timeout(WAIT, launch.written.recv()).await.unwrap().unwrap();
+    accepted(submitted);
+    let next = timeout(WAIT, async {
+        loop {
+            let event = events_rx.recv().await.expect("an event");
+            if let Some(turn) = turn(&event) {
+                return turn;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(next, r#"started Some("foreground-turn-2")"#);
+    commands.send(Command::Shutdown).unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+/// A prompt sent before initialize completes is held. A Stop cancels that
+/// turn. The initialize response must not then write the canceled prompt.
+#[tokio::test]
+async fn a_canceled_prompt_is_not_flushed_when_initialize_completes() {
+    let (launches_tx, mut launches) = mpsc::unbounded_channel();
+    let launcher = FakeLauncher {
+        launches: launches_tx,
+        resumes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let session = Session::new(launcher, Settings::default(), None, events_tx);
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(session.run(command_rx));
+
+    let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
+    let init = timeout(WAIT, launch.written.recv())
+        .await
+        .unwrap()
+        .map(accepted)
+        .unwrap();
+    assert_eq!(init["type"], "control_request");
+    let request_id = init["request_id"].as_str().unwrap().to_string();
+
+    commands
+        .send(Command::Prompt {
+            turn_id: "foreground-turn-1".into(),
+            message_id: "8c81baa4-28ba-48dc-9b9d-84a5bf4aa31a".into(),
+            text: "do not send this".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    commands
+        .send(Command::Interrupt {
+            expected: Some("foreground-turn-1".into()),
+        })
+        .unwrap();
+
+    timeout(WAIT, async {
+        loop {
+            match events_rx.recv().await {
+                Some(ProviderEvent::TurnCanceled { .. }) => return,
+                Some(_) => {}
+                None => panic!("the session ended before it canceled the turn"),
+            }
+        }
+    })
+    .await
+    .expect("the stop was not answered");
+
+    launch
+        .cli
+        .send(Output::Message(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": {}}
+        })))
+        .unwrap();
+
+    let until = tokio::time::Instant::now() + Duration::from_millis(300);
+    loop {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match timeout(left, launch.written.recv()).await {
+            Ok(Some(submitted)) => {
+                let frame = accepted(submitted);
+                assert_ne!(
+                    frame["type"], "user",
+                    "a canceled prompt was written after initialize: {frame}"
+                );
+            }
+            _ => break,
+        }
+    }
+
+    commands.send(Command::Shutdown).unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap();
+}
+
+fn steer_answers(events: &[ProviderEvent]) -> Vec<(String, SteerAnswer)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::Steered { message_id, answer } => {
+                Some((message_id.clone(), answer.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_steer_meant_for_another_turn_is_not_written() {
+    let played = play(
+        r#"{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Plan"}}}
+{"dir":"in","frame":{"type":"user"}}
+{"cmd":{"steer":{"text":"nope","expected":"other-turn","id":"m-x"}}}
+{"quiet":true}
+"#,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        steer_answers(&played.events),
+        vec![("m-x".into(), SteerAnswer::TurnChanged)]
     );
 }

@@ -1,9 +1,20 @@
 //! The socket loop: dial, hello, route frames, heartbeat, reconnect.
+//!
+//! The same loop keeps a [`LinkHealth`] snapshot. Round trip is the
+//! app-level heartbeat this loop already sends, `{"type":"ping"}`, until
+//! Burrow's bare `{"type":"pong"}`. Nothing else is sent. While other
+//! frames are flowing the link is already known to be up, so a ping that
+//! is still unanswered is left in flight rather than followed by another;
+//! if it outlives the heartbeat limit it is dropped as a sample and the
+//! next tick sends a fresh one. A miss is only a heartbeat that timed the
+//! connection out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, timeout};
@@ -50,6 +61,284 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const WRITE_TIMEOUT: Duration = HEARTBEAT_TIMEOUT;
 const BACKOFF_BASE_MS: u64 = 1500;
 const BACKOFF_MAX_MS: u64 = 30_000;
+
+/// Heartbeat and reconnect pauses. [`crate::Config::new`] uses [`Default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// How often a heartbeat ping is sent while none is in flight.
+    pub heartbeat_every: Duration,
+    /// How long a ping, or a quiet link, may go unanswered.
+    pub heartbeat_timeout: Duration,
+    /// The first wait after a connection is lost. Each further try doubles
+    /// it, up to [`Self::backoff_max`].
+    pub backoff_base: Duration,
+    /// The longest wait between tries.
+    pub backoff_max: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            heartbeat_every: HEARTBEAT_EVERY,
+            heartbeat_timeout: HEARTBEAT_TIMEOUT,
+            backoff_base: Duration::from_millis(BACKOFF_BASE_MS),
+            backoff_max: Duration::from_millis(BACKOFF_MAX_MS),
+        }
+    }
+}
+
+/// Whether the link is up, being dialled, or down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkState {
+    Connected,
+    Connecting,
+    Lost,
+}
+
+/// One host's link, as the connection loop last measured it.
+///
+/// Drops and misses are counts over a window. The timestamps sit in a
+/// fixed ring ([`DROP_RING`], [`MISS_RING`]), so a link that falls over
+/// faster than that is counted at the cap rather than stored without bound.
+/// Round trip is the last heartbeat and the median of the last [`RTT_RING`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkHealth {
+    pub state: LinkState,
+    #[serde(default)]
+    pub connected_since: Option<i64>,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub rtt_median_ms: Option<u32>,
+    #[serde(default)]
+    pub drops_last_hour: u32,
+    #[serde(default)]
+    pub drops_24h: u32,
+    #[serde(default)]
+    pub misses_last_hour: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_error_at: Option<i64>,
+}
+
+impl LinkHealth {
+    /// One line for a hosts list, `link up 3h · 12 ms · 0 drops/h`, and
+    /// whether it should be drawn in the warning colour: the link is lost,
+    /// a drop landed in the last hour, or the median round trip is over 200 ms.
+    /// `now_ms` is unix milliseconds, the same clock as [`Self::connected_since`].
+    pub fn summary(&self, now_ms: i64) -> (String, bool) {
+        let mut parts = Vec::new();
+        match self.state {
+            LinkState::Connected => {
+                let mut up = String::from("up");
+                if let Some(age) = self.connected_since.and_then(|since| age_of(since, now_ms)) {
+                    up.push(' ');
+                    up.push_str(&age);
+                }
+                parts.push(up);
+                if let Some(ms) = self.rtt_median_ms.or(self.rtt_ms) {
+                    parts.push(format!("{ms} ms"));
+                }
+            }
+            LinkState::Connecting => parts.push("connecting".into()),
+            LinkState::Lost => parts.push("lost".into()),
+        }
+        parts.push(format!("{} drops/h", self.drops_last_hour));
+        let warn = self.state == LinkState::Lost
+            || self.drops_last_hour > 0
+            || self.rtt_median_ms.is_some_and(|ms| ms > RTT_WARN_MS);
+        (format!("link {}", parts.join(" \u{b7} ")), warn)
+    }
+}
+
+/// Median round trip at or above this, in milliseconds, is a slow link.
+const RTT_WARN_MS: u32 = 200;
+const HOUR_MS: i64 = 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+/// Connections lost, kept long enough to cover a day of a link that drops
+/// every few minutes. Older than the ring is forgotten.
+const DROP_RING: usize = 128;
+const MISS_RING: usize = 64;
+const RTT_RING: usize = 20;
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn age_of(since: i64, now: i64) -> Option<String> {
+    let secs = now.saturating_sub(since) / 1000;
+    if since > now {
+        return None;
+    }
+    Some(match secs {
+        s if s < 45 => "now".into(),
+        s if s < 3600 => format!("{}m", (s / 60).max(1)),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    })
+}
+
+fn push_capped(ring: &mut VecDeque<i64>, cap: usize, at: i64) {
+    if ring.len() == cap {
+        ring.pop_front();
+    }
+    ring.push_back(at);
+}
+
+fn count_since(ring: &VecDeque<i64>, earliest: i64) -> u32 {
+    let n = ring.iter().filter(|at| **at >= earliest).count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn median(samples: &VecDeque<u32>) -> Option<u32> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<u32> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        Some(sorted[mid])
+    } else {
+        let sum = u64::from(sorted[mid - 1]) + u64::from(sorted[mid]);
+        u32::try_from(sum / 2).ok()
+    }
+}
+
+struct Tracker {
+    state: LinkState,
+    connected_since: Option<i64>,
+    last_error: Option<String>,
+    last_error_at: Option<i64>,
+    drops: VecDeque<i64>,
+    misses: VecDeque<i64>,
+    rtt_last: Option<u32>,
+    rtt_samples: VecDeque<u32>,
+}
+
+impl Tracker {
+    fn snapshot_at(&self, now: i64) -> LinkHealth {
+        LinkHealth {
+            state: self.state,
+            connected_since: self.connected_since,
+            rtt_ms: self.rtt_last,
+            rtt_median_ms: median(&self.rtt_samples),
+            drops_last_hour: count_since(&self.drops, now.saturating_sub(HOUR_MS)),
+            drops_24h: count_since(&self.drops, now.saturating_sub(DAY_MS)),
+            misses_last_hour: count_since(&self.misses, now.saturating_sub(HOUR_MS)),
+            last_error: self.last_error.clone(),
+            last_error_at: self.last_error_at,
+        }
+    }
+
+    fn clear_rtt(&mut self) {
+        self.rtt_last = None;
+        self.rtt_samples.clear();
+    }
+
+    fn note_connecting(&mut self) {
+        self.state = LinkState::Connecting;
+        self.connected_since = None;
+        self.clear_rtt();
+    }
+
+    fn note_connected(&mut self, at: i64) {
+        self.state = LinkState::Connected;
+        self.connected_since = Some(at);
+    }
+
+    /// A session ended. One that had reached connected counts as a drop.
+    fn note_lost(&mut self, reason: String, at: i64) {
+        if self.state == LinkState::Connected {
+            push_capped(&mut self.drops, DROP_RING, at);
+        }
+        self.state = LinkState::Lost;
+        self.connected_since = None;
+        self.clear_rtt();
+        self.last_error = Some(reason);
+        self.last_error_at = Some(at);
+    }
+
+    fn note_miss(&mut self, at: i64) {
+        push_capped(&mut self.misses, MISS_RING, at);
+    }
+
+    fn note_rtt(&mut self, elapsed: Duration) {
+        let ms = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
+        self.rtt_last = Some(ms);
+        if self.rtt_samples.len() == RTT_RING {
+            self.rtt_samples.pop_front();
+        }
+        self.rtt_samples.push_back(ms);
+    }
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Self {
+            state: LinkState::Connecting,
+            connected_since: None,
+            last_error: None,
+            last_error_at: None,
+            drops: VecDeque::new(),
+            misses: VecDeque::new(),
+            rtt_last: None,
+            rtt_samples: VecDeque::new(),
+        }
+    }
+}
+
+/// Shared with the [`crate::Client`] handle. The loop writes it; readers
+/// take a snapshot and let go, so it is never held across an await.
+pub(crate) struct Health {
+    inner: Mutex<Tracker>,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Tracker::default()),
+        }
+    }
+}
+
+impl Health {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Tracker> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    pub(crate) fn snapshot(&self) -> LinkHealth {
+        self.lock().snapshot_at(unix_ms())
+    }
+
+    fn note_connecting(&self) {
+        self.lock().note_connecting();
+    }
+
+    fn note_connected(&self) {
+        self.lock().note_connected(unix_ms());
+    }
+
+    fn note_lost(&self, reason: String) {
+        self.lock().note_lost(reason, unix_ms());
+    }
+
+    fn note_miss(&self) {
+        self.lock().note_miss(unix_ms());
+    }
+
+    fn note_rtt(&self, elapsed: Duration) {
+        self.lock().note_rtt(elapsed);
+    }
+}
 
 /// How long one address gets before the next is tried alongside it.
 const DIAL_STAGGER: Duration = Duration::from_millis(250);
@@ -144,9 +433,11 @@ pub(crate) async fn run(
     config: Config,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: crate::events::EventSender,
+    health: Arc<Health>,
 ) {
     let mut attempt: u32 = 0;
     loop {
+        health.note_connecting();
         if events
             .send(Event::State(ConnState::Connecting { attempt }))
             .await
@@ -154,15 +445,21 @@ pub(crate) async fn run(
         {
             return;
         }
-        let ended = session(&config, &mut commands, &events, &mut attempt).await;
+        let ended = session(&config, &mut commands, &events, &mut attempt, &health).await;
         let (reason, auth) = match ended {
             Ended::Closed => return,
             Ended::Redial => {
                 attempt = 0;
                 continue;
             }
-            Ended::Lost(reason) => (reason, false),
-            Ended::Refused(reason) => (reason, true),
+            Ended::Lost(reason) => {
+                health.note_lost(reason.clone());
+                (reason, false)
+            }
+            Ended::Refused(reason) => {
+                health.note_lost(reason.clone());
+                (reason, true)
+            }
         };
         if events
             .send(Event::State(ConnState::Disconnected { reason, auth }))
@@ -174,9 +471,9 @@ pub(crate) async fn run(
         let delay = if auth {
             None
         } else {
-            let ms = BACKOFF_BASE_MS
-                .saturating_mul(1u64 << attempt.min(16))
-                .min(BACKOFF_MAX_MS);
+            let base = millis(config.timing.backoff_base);
+            let max = millis(config.timing.backoff_max);
+            let ms = base.saturating_mul(1u64 << attempt.min(16)).min(max);
             Some(Duration::from_millis(ms))
         };
         attempt = attempt.saturating_add(1);
@@ -184,6 +481,10 @@ pub(crate) async fn run(
             return;
         }
     }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Waits out the backoff while refusing requests. Returns false on close.
@@ -288,6 +589,30 @@ async fn connect(config: &Config, ssh: &mut Option<crate::ssh::Watch>) -> Result
     }
 }
 
+/// The `hello.rejected` reason a close for the daemon password stands for
+/// (Paseo's `authFailureFromLegacyClose`), so it is told as one: 4401
+/// with "Password required" or "Incorrect password".
+fn auth_refusal(
+    frame: &tokio_tungstenite::tungstenite::protocol::CloseFrame,
+) -> Option<&'static str> {
+    if u16::from(frame.code) != 4401 {
+        return None;
+    }
+    match frame.reason.as_str() {
+        "Password required" => Some("password_required"),
+        _ => Some("incorrect_password"),
+    }
+}
+
+/// What a refused hello's reason says to the reader.
+fn refusal(reason: &str) -> String {
+    match reason {
+        "password_required" => "The daemon wants a password; this host has none saved".into(),
+        "incorrect_password" => "The daemon refused this host's password".into(),
+        other => other.to_string(),
+    }
+}
+
 /// How a handshake failed. A 401 is refused: the token is wrong, and asking
 /// again will not change that. Anything else is tried again, a 404 too: the
 /// far end may know the host soon, as a Reef given it, or one restarting,
@@ -332,9 +657,10 @@ async fn session(
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &crate::events::EventSender,
     attempt: &mut u32,
+    health: &Health,
 ) -> Ended {
     let mut ssh = None;
-    let ended = session_over(config, commands, events, attempt, &mut ssh).await;
+    let ended = session_over(config, commands, events, attempt, &mut ssh, health).await;
     // A connection through ssh that failed or dropped: what ssh said is
     // the reason worth showing ("Permission denied", "Could not resolve
     // hostname", the daemon's port refused on the far side).
@@ -350,6 +676,7 @@ async fn session_over(
     events: &crate::events::EventSender,
     attempt: &mut u32,
     ssh: &mut Option<crate::ssh::Watch>,
+    health: &Health,
 ) -> Ended {
     let socket = match connect(config, ssh).await {
         Ok(socket) => socket,
@@ -385,6 +712,12 @@ async fn session_over(
         };
         let text = match frame {
             Message::Text(text) => text,
+            // Refused for its password with no `hello.rejected` before it,
+            // as a daemon does a hello that does not read one, or a wrong
+            // bearer token.
+            Message::Close(Some(frame)) if auth_refusal(&frame).is_some() => {
+                return Ended::Refused(refusal(auth_refusal(&frame).unwrap_or_default()));
+            }
             // Closed with a reason: a Reef passing the daemon through says
             // why it could not reach it.
             Message::Close(Some(frame)) if !frame.reason.is_empty() => {
@@ -396,8 +729,7 @@ async fn session_over(
             continue;
         };
         if value["type"] == "hello.rejected" {
-            let reason = value["reason"].as_str().unwrap_or("rejected").to_string();
-            return Ended::Refused(reason);
+            return Ended::Refused(refusal(value["reason"].as_str().unwrap_or("rejected")));
         }
         let message = envelope::unwrap_session(&value);
         if let Some(info) = ServerInfo::from_status(message) {
@@ -406,6 +738,7 @@ async fn session_over(
     };
 
     *attempt = 0;
+    health.note_connected();
     if events
         .send(Event::State(ConnState::Connected(info)))
         .await
@@ -416,10 +749,16 @@ async fn session_over(
     }
 
     let mut pending: Pending = HashMap::new();
-    let mut heartbeat = tokio::time::interval(HEARTBEAT_EVERY);
+    let heartbeat_every = config.timing.heartbeat_every;
+    let heartbeat_timeout = config.timing.heartbeat_timeout;
+    let mut heartbeat = tokio::time::interval(heartbeat_every);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
+    // Any inbound frame clears this: traffic means the link is up.
     let mut awaiting_pong: Option<Instant> = None;
+    // Set when our heartbeat ping goes out, cleared only by its pong, so
+    // the round trip is that pair and not whatever frame arrived first.
+    let mut ping_sent: Option<Instant> = None;
 
     let ended = loop {
         tokio::select! {
@@ -445,6 +784,12 @@ async fn session_over(
                                 }
                                 Ok(())
                             }
+                            Some("pong") => {
+                                if let Some(sent) = ping_sent.take() {
+                                    health.note_rtt(sent.elapsed());
+                                }
+                                Ok(())
+                            }
                             Some("session") => route(value, &mut pending, events).await,
                             _ => Ok(()),
                         };
@@ -463,6 +808,9 @@ async fn session_over(
                         }
                     }
                     Message::Close(frame) => {
+                        if let Some(reason) = frame.as_ref().and_then(auth_refusal) {
+                            break Ended::Refused(refusal(reason));
+                        }
                         let reason = frame
                             .map(|f| format!("closed ({}) {}", u16::from(f.code), f.reason))
                             .unwrap_or_else(|| "closed".into());
@@ -508,14 +856,27 @@ async fn session_over(
             }
             _ = heartbeat.tick() => {
                 if let Some(since) = awaiting_pong {
-                    if since.elapsed() > HEARTBEAT_TIMEOUT {
+                    if since.elapsed() > heartbeat_timeout {
+                        health.note_miss();
                         break Ended::Lost("heartbeat timed out".into());
                     }
                 } else {
-                    awaiting_pong = Some(Instant::now());
-                    let ping = Message::text(r#"{"type":"ping"}"#);
-                    if let Err(err) = send_within(&mut sink, ping, write_timeout).await {
-                        break Ended::Lost(describe(&err));
+                    // One ping in flight. A stale one, still unanswered
+                    // while other frames kept the link up, is replaced.
+                    let stale = ping_sent.is_some_and(|at| at.elapsed() > heartbeat_timeout);
+                    if ping_sent.is_none() || stale {
+                        let now = Instant::now();
+                        ping_sent = Some(now);
+                        awaiting_pong = Some(now);
+                        let ping = Message::text(r#"{"type":"ping"}"#);
+                        if let Err(err) = send_within(&mut sink, ping, write_timeout).await {
+                            break Ended::Lost(describe(&err));
+                        }
+                    } else {
+                        // The ping in flight still asks for an answer:
+                        // watch for silence from now, as a fresh ping would,
+                        // so a link that dies here is noticed no later.
+                        awaiting_pong = Some(Instant::now());
                     }
                 }
             }
@@ -678,6 +1039,25 @@ mod tests {
         let error = json!({"type": "rpc_error", "payload": {"requestId": "r3", "error": "nope"}});
         assert!(settle(&mut pending, error).is_none());
         assert!(rx.try_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_close_for_the_password_is_a_refusal() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        let close = |code: u16, reason: &str| CloseFrame {
+            code: code.into(),
+            reason: reason.to_string().into(),
+        };
+        assert_eq!(
+            auth_refusal(&close(4401, "Password required")),
+            Some("password_required")
+        );
+        assert_eq!(
+            auth_refusal(&close(4401, "Incorrect password")),
+            Some("incorrect_password")
+        );
+        assert_eq!(auth_refusal(&close(4002, "Invalid hello")), None);
+        assert_eq!(auth_refusal(&close(1001, "Server shutting down")), None);
     }
 
     #[test]
@@ -857,6 +1237,268 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn the_line_names_the_link_and_warns_when_it_is_unhealthy() {
+        let since = 1_000_000;
+        let now = since + 3 * 3_600_000;
+        let up = LinkHealth {
+            state: LinkState::Connected,
+            connected_since: Some(since),
+            rtt_ms: Some(12),
+            rtt_median_ms: Some(12),
+            drops_last_hour: 0,
+            drops_24h: 0,
+            misses_last_hour: 0,
+            last_error: None,
+            last_error_at: None,
+        };
+        assert_eq!(
+            up.summary(now),
+            ("link up 3h \u{b7} 12 ms \u{b7} 0 drops/h".into(), false)
+        );
+        let mut slow = up.clone();
+        slow.rtt_ms = Some(201);
+        slow.rtt_median_ms = Some(201);
+        let (text, warn) = slow.summary(now);
+        assert!(warn, "{text}");
+        assert!(text.contains("201 ms"), "{text}");
+        let mut dropped = up.clone();
+        dropped.drops_last_hour = 1;
+        assert!(dropped.summary(now).1);
+        let lost = LinkHealth {
+            state: LinkState::Lost,
+            connected_since: None,
+            rtt_ms: None,
+            rtt_median_ms: None,
+            drops_last_hour: 2,
+            ..up
+        };
+        assert_eq!(
+            lost.summary(now),
+            ("link lost \u{b7} 2 drops/h".into(), true)
+        );
+    }
+
+    #[test]
+    fn the_median_is_the_middle_of_the_last_samples() {
+        let mut samples = VecDeque::new();
+        for ms in [30, 10, 20] {
+            samples.push_back(ms);
+        }
+        assert_eq!(median(&samples), Some(20));
+        samples.push_back(40);
+        assert_eq!(median(&samples), Some(25));
+    }
+
+    #[test]
+    fn old_drops_leave_the_window_and_the_ring_does_not_grow() {
+        let mut tracker = Tracker::default();
+        let now = 10 * DAY_MS;
+        push_capped(&mut tracker.drops, DROP_RING, now - DAY_MS - 1);
+        push_capped(&mut tracker.drops, DROP_RING, now - HOUR_MS - 1);
+        push_capped(&mut tracker.drops, DROP_RING, now - 1_000);
+        let health = tracker.snapshot_at(now);
+        assert_eq!(health.drops_24h, 2);
+        assert_eq!(health.drops_last_hour, 1);
+        tracker.drops.clear();
+        for _ in 0..DROP_RING + 10 {
+            push_capped(&mut tracker.drops, DROP_RING, now);
+        }
+        assert_eq!(tracker.drops.len(), DROP_RING);
+        assert_eq!(
+            tracker.snapshot_at(now).drops_last_hour,
+            u32::try_from(DROP_RING).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_loss_before_connect_is_not_a_drop_and_one_after_is() {
+        let health = Health::default();
+        health.note_connecting();
+        health.note_lost("connect timed out".into());
+        assert_eq!(health.snapshot().drops_last_hour, 0);
+        assert_eq!(health.snapshot().state, LinkState::Lost);
+        health.note_connected();
+        health.note_miss();
+        health.note_lost("heartbeat timed out".into());
+        let lost = health.snapshot();
+        assert_eq!(lost.drops_last_hour, 1);
+        assert_eq!(lost.drops_24h, 1);
+        assert_eq!(lost.misses_last_hour, 1);
+        assert!(lost.connected_since.is_none());
+        assert_eq!(lost.last_error.as_deref(), Some("heartbeat timed out"));
+        health.note_connecting();
+        health.note_connected();
+        let again = health.snapshot();
+        assert_eq!(again.state, LinkState::Connected);
+        assert!(again.connected_since.is_some());
+        assert_ne!(again.connected_since, lost.connected_since);
+        assert_eq!(again.drops_last_hour, 1);
+        assert!(
+            again.rtt_ms.is_none(),
+            "a new connection has no round trip yet"
+        );
+    }
+
+    fn fast() -> Timing {
+        Timing {
+            heartbeat_every: Duration::from_millis(20),
+            heartbeat_timeout: Duration::from_millis(50),
+            backoff_base: Duration::from_millis(40),
+            backoff_max: Duration::from_millis(80),
+        }
+    }
+
+    async fn until_link(
+        client: &crate::Client,
+        what: &str,
+        pred: impl Fn(&LinkHealth) -> bool,
+    ) -> LinkHealth {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let link = client.link();
+            if pred(&link) {
+                return link;
+            }
+            assert!(Instant::now() < deadline, "no {what}: {link:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// One request to drop the socket currently being served. A later
+    /// connection is left up: the permit wakes a single waiter.
+    struct DropOnce {
+        notify: tokio::sync::Notify,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    /// Answers hellos, and pings when `answer_pings` is set. Drops the
+    /// socket in hand once [`DropOnce`] is armed, then keeps accepting.
+    async fn serve_links(
+        listener: tokio::net::TcpListener,
+        close: Arc<DropOnce>,
+        answer_pings: bool,
+    ) {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
+                continue;
+            };
+            let mut greeted = false;
+            loop {
+                tokio::select! {
+                    _ = close.notify.notified() => {
+                        if close.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    frame = socket.next() => {
+                        let Some(Ok(frame)) = frame else { break };
+                        let Message::Text(text) = frame else { continue };
+                        let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        if value["type"] == "hello" && !greeted {
+                            greeted = true;
+                            let info = json!({
+                                "type": "status",
+                                "payload": {
+                                    "status": "server_info",
+                                    "serverId": "srv_link",
+                                    "hostname": "loopback",
+                                    "version": "test"
+                                }
+                            });
+                            if socket.send(Message::text(info.to_string())).await.is_err() {
+                                break;
+                            }
+                        } else if value["type"] == "ping" && answer_pings
+                            && socket.send(Message::text(r#"{"type":"pong"}"#)).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_counts_and_the_next_one_starts_its_clock_again() {
+        crate::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let close = Arc::new(DropOnce {
+                notify: tokio::sync::Notify::new(),
+                armed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let server = tokio::spawn(serve_links(listener, Arc::clone(&close), true));
+            let mut config = Config::new(format!("127.0.0.1:{port}"), "cid_link");
+            config.timing = fast();
+            let client = crate::Client::connect(config);
+            let up = until_link(&client, "connected", |link| {
+                link.state == LinkState::Connected
+            })
+            .await;
+            let since = up.connected_since.expect("connected_since");
+            let measured = until_link(&client, "a pong", |link| link.rtt_ms.is_some()).await;
+            assert!(measured.rtt_ms.unwrap() < 1_000, "{measured:?}");
+            assert!(measured.rtt_median_ms.is_some(), "{measured:?}");
+            assert_eq!(measured.drops_last_hour, 0);
+            assert_eq!(measured.misses_last_hour, 0);
+
+            close.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+            close.notify.notify_one();
+            let dropped = until_link(&client, "a drop", |link| link.drops_last_hour >= 1).await;
+            assert_eq!(dropped.drops_24h, dropped.drops_last_hour);
+            let again = until_link(&client, "the reconnect", |link| {
+                link.state == LinkState::Connected
+                    && link.connected_since.is_some_and(|at| at > since)
+            })
+            .await;
+            assert!(again.drops_last_hour >= 1, "{again:?}");
+            assert!(again.connected_since.unwrap() > since);
+
+            drop(client);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn a_heartbeat_that_goes_unanswered_counts_as_a_miss() {
+        crate::block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let close = Arc::new(DropOnce {
+                notify: tokio::sync::Notify::new(),
+                armed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let server = tokio::spawn(serve_links(listener, close, false));
+            let mut config = Config::new(format!("127.0.0.1:{port}"), "cid_miss");
+            config.timing = Timing {
+                backoff_base: Duration::from_millis(200),
+                ..fast()
+            };
+            let client = crate::Client::connect(config);
+            // The miss and the drop it causes are counted one after the
+            // other: wait for both.
+            let missed = until_link(&client, "a miss and its drop", |link| {
+                link.misses_last_hour >= 1 && link.drops_last_hour >= 1
+            })
+            .await;
+            assert_eq!(
+                missed.last_error.as_deref(),
+                Some("heartbeat timed out"),
+                "{missed:?}"
+            );
+            assert!(missed.last_error_at.is_some());
+            drop(client);
+            server.abort();
         });
     }
 }

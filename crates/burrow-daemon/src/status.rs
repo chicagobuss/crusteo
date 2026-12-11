@@ -15,6 +15,9 @@ pub struct Report {
     pub endpoint: String,
     pub server_id: String,
     pub hostname: Option<String>,
+    /// `Burrow`, or `Paseo` for a daemon without Burrow's own features:
+    /// the CLI talks to either.
+    pub daemon: &'static str,
     pub version: String,
     pub pid: Option<u64>,
     pub started_at: Option<String>,
@@ -51,8 +54,8 @@ impl Report {
             format!("ws://{}/ws", self.endpoint)
         };
         out.push_str(&format!(
-            "Burrow {} on {host}, answering at {at}\n",
-            self.version
+            "{} {} on {host}, answering at {at}\n",
+            self.daemon, self.version
         ));
         let mut ids = vec![format!("server {}", self.server_id)];
         if let Some(pid) = self.pid {
@@ -101,7 +104,15 @@ impl Report {
 /// Connects to `endpoint` (`host:port`), says hello as a CLI does, and asks
 /// for the daemon's status and its agents.
 pub async fn fetch(endpoint: &str) -> Result<Report, String> {
-    let mut client = Client::connect(endpoint).await?;
+    fetch_with(endpoint, None).await
+}
+
+/// [`fetch`], with the hello giving `credential`.
+pub async fn fetch_with(
+    endpoint: &str,
+    credential: Option<&crate::client::Credential>,
+) -> Result<Report, String> {
+    let mut client = Client::connect_with(endpoint, credential).await?;
     let url = client.url().to_string();
     let refused = |err: String| format!("{url} refused a request: {err}");
     let status = client
@@ -166,6 +177,11 @@ pub fn report(endpoint: &str, info: &Value, status: &Value, agents: &Value) -> R
             .or_else(|| text(&status["serverId"]))
             .unwrap_or_default(),
         hostname: text(&info["hostname"]),
+        daemon: if info["features"][burrow_protocol::server_info::feature::FLEET_ROUTING] == true {
+            "Burrow"
+        } else {
+            "Paseo"
+        },
         version: text(&status["version"])
             .or_else(|| text(&info["version"]))
             .unwrap_or_default(),
@@ -208,7 +224,7 @@ mod tests {
     #[test]
     fn the_report_counts_agents_and_names_missing_providers() {
         let info = json!({"status": "server_info", "serverId": "srv_a", "hostname": "box",
-                          "version": "0.13.0"});
+                          "version": "0.13.0", "features": {"burrowFleetRouting": true}});
         let status = json!({"serverId": "srv_a", "version": "0.1.0-burrow", "pid": null,
             "startedAt": "2026-11-08T00:00:00Z",
             "providers": [{"provider": "claude", "available": true, "error": null},
@@ -257,6 +273,18 @@ mod tests {
         assert!(
             here.render()
                 .contains("  no desktop session bus: CLIs that keep their login")
+        );
+    }
+
+    #[test]
+    fn a_daemon_without_burrows_features_is_named_paseo() {
+        let info = json!({"status": "server_info", "serverId": "srv_p", "hostname": "box",
+                          "features": {"agentActiveTurnBehaviors": true}});
+        let status = json!({"version": "0.20.3"});
+        let text = report("ssh://box", &info, &status, &json!({"entries": []})).render();
+        assert!(
+            text.starts_with("Paseo 0.20.3 on box, answering at ssh://box\n"),
+            "{text}"
         );
     }
 }

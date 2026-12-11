@@ -16,17 +16,17 @@
 
 use std::collections::HashMap;
 
-use burrow_provider::{Command, Image, ProviderEvent};
+use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 
-use crate::process::Output;
+use crate::process::{Output, Submitted, WriteOutcome};
 use crate::tools;
 
 /// The two ends of a CLI process (or a test double).
 pub struct Transport {
-    pub input: mpsc::UnboundedSender<Value>,
+    pub input: mpsc::UnboundedSender<Submitted>,
     pub output: mpsc::UnboundedReceiver<Output>,
 }
 
@@ -109,8 +109,21 @@ pub struct Settings {
 }
 
 enum Turn {
+    /// A prompt's turn, by the daemon's id for it.
     Foreground(String),
-    Autonomous,
+    /// A run the CLI started by itself, by the name it is given here
+    /// (`self-N`): the CLI has none for it.
+    Autonomous(String),
+}
+
+impl Turn {
+    /// What the daemon knows the turn by: on every event of the turn, and
+    /// on an interrupt meant for it.
+    fn token(&self) -> &str {
+        match self {
+            Turn::Foreground(token) | Turn::Autonomous(token) => token,
+        }
+    }
 }
 
 struct Tool {
@@ -136,9 +149,14 @@ pub struct Session<L: Launcher> {
     events: mpsc::UnboundedSender<ProviderEvent>,
     session_id: Option<String>,
     turn: Option<Turn>,
+    /// Runs the CLI started by itself so far, for naming the next.
+    own_runs: u64,
     restart_needed: bool,
     /// Messages to send once `initialize` is answered.
     held: Vec<Value>,
+    /// The foreground turn whose prompt is among them: it starts once they
+    /// are sent.
+    started_on_init: Option<String>,
     initialized: bool,
     next_request: u64,
     /// Our control requests waiting for an answer: id to what they were.
@@ -199,8 +217,10 @@ impl<L: Launcher> Session<L> {
             events,
             session_id: resume,
             turn: None,
+            own_runs: 0,
             restart_needed: false,
             held: Vec::new(),
+            started_on_init: None,
             initialized: false,
             next_request: 0,
             controls: HashMap::new(),
@@ -234,32 +254,64 @@ impl<L: Launcher> Session<L> {
         });
     }
 
-    fn turn_id(&self) -> Option<String> {
-        match &self.turn {
-            Some(Turn::Foreground(id)) => Some(id.clone()),
-            _ => None,
+    /// The CLI has the prompt of the foreground turn `turn`: it started,
+    /// if it is still the running turn.
+    fn prompt_taken(&self, turn: &str) {
+        if self.turn_id().as_deref() == Some(turn) {
+            self.emit(ProviderEvent::TurnStarted {
+                turn: Some(turn.to_string()),
+                origin: Origin::Prompt,
+            });
         }
     }
 
-    fn write(&mut self, message: Value) {
+    /// The running turn's token, a self-started run's included.
+    fn turn_id(&self) -> Option<String> {
+        self.turn.as_ref().map(|turn| turn.token().to_string())
+    }
+
+    /// Queues `message`. A user message sent before initialize has completed
+    /// is held and not yet a write. Otherwise the transport reports whether
+    /// the frame reached stdin.
+    async fn write(&mut self, message: Value) -> Option<WriteOutcome> {
         if !self.initialized && message["type"] == "user" {
             self.held.push(message);
+            return None;
+        }
+        let Some(transport) = &self.transport else {
+            return Some(WriteOutcome::Lost);
+        };
+        let (done, result) = oneshot::channel();
+        if transport
+            .input
+            .send(Submitted {
+                frame: message,
+                done,
+            })
+            .is_err()
+        {
+            return Some(WriteOutcome::Lost);
+        }
+        Some(result.await.unwrap_or(WriteOutcome::Lost))
+    }
+
+    /// Queues `frame` without waiting for the write. The transport still
+    /// writes it and reports the result, which nobody is waiting on.
+    fn send_frame(&self, frame: Value) {
+        let Some(transport) = &self.transport else {
             return;
-        }
-        if let Some(transport) = &self.transport {
-            let _ = transport.input.send(message);
-        }
+        };
+        let (done, _result) = oneshot::channel();
+        let _ = transport.input.send(Submitted { frame, done });
     }
 
     fn control(&mut self, request: Value) {
         self.next_request += 1;
         let id = format!("burrow-{}", self.next_request);
         self.controls.insert(id.clone(), request.clone());
-        if let Some(transport) = &self.transport {
-            let _ = transport.input.send(json!({
-                "type": "control_request", "request_id": id, "request": request,
-            }));
-        }
+        self.send_frame(json!({
+            "type": "control_request", "request_id": id, "request": request,
+        }));
     }
 
     fn start_process(&mut self) -> std::io::Result<()> {
@@ -268,6 +320,7 @@ impl<L: Launcher> Session<L> {
             .launch(self.session_id.as_deref(), &self.settings)?;
         self.transport = Some(transport);
         self.initialized = false;
+        self.started_on_init = None;
         self.restart_needed = false;
         self.aborting = false;
         self.prompt = None;
@@ -312,7 +365,7 @@ impl<L: Launcher> Session<L> {
                 },
                 command = commands.recv() => match command {
                     None | Some(Command::Shutdown) => break,
-                    Some(command) => self.on_command(command),
+                    Some(command) => self.on_command(command).await,
                 },
             }
         }
@@ -389,7 +442,7 @@ impl<L: Launcher> Session<L> {
         message
     }
 
-    fn on_command(&mut self, command: Command) {
+    async fn on_command(&mut self, command: Command) {
         match command {
             Command::Prompt {
                 turn_id,
@@ -401,9 +454,6 @@ impl<L: Launcher> Session<L> {
                     return;
                 }
                 self.turn = Some(Turn::Foreground(turn_id.clone()));
-                self.emit(ProviderEvent::TurnStarted {
-                    turn: Some(turn_id),
-                });
                 let uuid = uuid_for(&message_id);
                 let message = self.user_message(&text, &images, &uuid, false);
                 self.prompt = Some(Prompt {
@@ -411,18 +461,79 @@ impl<L: Launcher> Session<L> {
                     queued: false,
                     started: false,
                 });
-                self.write(message);
+                // Started once the prompt is in the CLI's input (Paseo's
+                // `startTurn` returns once it hands the message over,
+                // `claude/agent.ts:2863-2960` at v0.19.1); held until the
+                // CLI is initialized, once it is written then. One that
+                // never reached the CLI fails, never started.
+                match self.write(message).await {
+                    Some(WriteOutcome::Written | WriteOutcome::Ambiguous) => {
+                        self.prompt_taken(&turn_id)
+                    }
+                    None => self.started_on_init = Some(turn_id),
+                    Some(WriteOutcome::Lost) => {
+                        if self.turn_id().as_deref() == Some(turn_id.as_str()) {
+                            self.turn = None;
+                            self.prompt = None;
+                            self.emit(ProviderEvent::TurnFailed {
+                                turn: Some(turn_id),
+                                error: "Claude's input closed before the prompt was written".into(),
+                                code: None,
+                                diagnostic: None,
+                            });
+                        }
+                    }
+                }
             }
             Command::Steer {
+                expected,
                 message_id,
                 text,
                 images,
             } => {
+                // Claude Code takes no expected turn on a user message, so
+                // the check is here, when the command is taken. One meant
+                // for a turn that has ended is not written into the next.
+                // None is whichever is running (until design-031 commit 31).
+                if expected
+                    .as_ref()
+                    .is_some_and(|expected| self.turn_id().as_deref() != Some(expected.as_str()))
+                {
+                    self.emit(ProviderEvent::Steered {
+                        message_id,
+                        answer: SteerAnswer::TurnChanged,
+                    });
+                    return;
+                }
                 let message = self.user_message(&text, &images, &uuid_for(&message_id), true);
-                self.write(message);
+                // Joined only once the frame is in stdin. A closed stdin
+                // lost it; a write that stopped part way may have delivered
+                // some of it, so it is not sent again.
+                let answer = match self.write(message).await {
+                    Some(WriteOutcome::Written) => SteerAnswer::Joined,
+                    Some(WriteOutcome::Ambiguous) => SteerAnswer::Failed(
+                        "the write to Claude was interrupted after some of the message was written"
+                            .into(),
+                    ),
+                    Some(WriteOutcome::Lost) => SteerAnswer::Failed(
+                        "Claude's input closed before the message was written".into(),
+                    ),
+                    // Held until initialize completes, and answered as
+                    // before: the flush writes it with the other messages
+                    // that waited.
+                    None => SteerAnswer::Joined,
+                };
+                self.emit(ProviderEvent::Steered { message_id, answer });
             }
-            Command::Interrupt => {
-                if self.turn.is_none() {
+            Command::Interrupt { expected } => {
+                let Some(running) = self.turn_id() else {
+                    return;
+                };
+                // The CLI's interrupt names no turn, so the check is made
+                // here: one meant for a turn that has ended since must not
+                // cancel the turn running now.
+                if expected.is_some_and(|expected| expected != running) {
+                    debug!(running, "an interrupt for another turn; ignored");
                     return;
                 }
                 self.cancel_tools("canceled");
@@ -430,6 +541,11 @@ impl<L: Launcher> Session<L> {
                 self.turn = None;
                 self.aborting = true;
                 self.prompt = None;
+                // A prompt held until initialize belongs to this turn. The
+                // initialize response must not write it after the turn is
+                // canceled.
+                self.held.clear();
+                self.started_on_init = None;
                 self.emit(ProviderEvent::TurnCanceled {
                     turn,
                     reason: "Interrupted".into(),
@@ -499,12 +615,9 @@ impl<L: Launcher> Session<L> {
                 "interrupt": response["interrupt"].as_bool().unwrap_or(false),
             })
         };
-        if let Some(transport) = &self.transport {
-            let _ = transport
-                .input
-                .send(json!({"type": "control_response", "response": {
-                "subtype": "success", "request_id": id, "response": body}}));
-        }
+        self.send_frame(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": id, "response": body
+        }}));
         // An approved plan leaves plan mode, as in Paseo.
         if permission.tool_name == "ExitPlanMode" && response["behavior"] == "allow" {
             let mode = if response["selectedActionId"] == "implement_resume" {
@@ -512,7 +625,9 @@ impl<L: Launcher> Session<L> {
             } else {
                 "acceptEdits"
             };
-            self.on_command(Command::SetMode(mode.into()));
+            self.mode = Some(mode.into());
+            self.settings.mode = Some(mode.into());
+            self.control(json!({"subtype": "set_permission_mode", "mode": mode}));
             self.emit(ProviderEvent::ModeChanged {
                 mode_id: mode.into(),
             });
@@ -569,19 +684,24 @@ impl<L: Launcher> Session<L> {
                 }
                 if self.turn.is_none() {
                     // The CLI woke itself (a background task finished).
-                    self.turn = Some(Turn::Autonomous);
-                    self.emit(ProviderEvent::TurnStarted { turn: None });
+                    self.own_runs += 1;
+                    let token = format!("self-{}", self.own_runs);
+                    self.turn = Some(Turn::Autonomous(token.clone()));
+                    self.emit(ProviderEvent::TurnStarted {
+                        turn: Some(token),
+                        origin: Origin::SelfStarted,
+                    });
                 }
                 self.note_mode(message["permissionMode"].as_str());
             }
             Some("status") => self.note_mode(message["permissionMode"].as_str()),
             Some("session_state_changed") => {
-                if message["state"] == "idle" && matches!(self.turn, Some(Turn::Autonomous)) {
+                if message["state"] == "idle"
+                    && let Some(Turn::Autonomous(token)) = &self.turn
+                {
+                    let turn = Some(token.clone());
                     self.turn = None;
-                    self.emit(ProviderEvent::TurnCompleted {
-                        turn: None,
-                        usage: None,
-                    });
+                    self.emit(ProviderEvent::TurnCompleted { turn, usage: None });
                 }
             }
             Some("compact_boundary") => {
@@ -944,8 +1064,8 @@ impl<L: Launcher> Session<L> {
             Some("hook_callback") => self.reply(&request_id, json!({})),
             other => {
                 debug!(?other, "unsupported request from claude");
-                if let Some(transport) = &self.transport {
-                    let _ = transport.input.send(json!({"type": "control_response", "response": {
+                if self.transport.is_some() {
+                    self.send_frame(json!({"type": "control_response", "response": {
                         "subtype": "error", "request_id": request_id,
                         "error": format!("not supported by this host: {}", other.unwrap_or("?"))}}));
                 }
@@ -954,12 +1074,9 @@ impl<L: Launcher> Session<L> {
     }
 
     fn reply(&self, request_id: &str, body: Value) {
-        if let Some(transport) = &self.transport {
-            let _ = transport
-                .input
-                .send(json!({"type": "control_response", "response": {
-                "subtype": "success", "request_id": request_id, "response": body}}));
-        }
+        self.send_frame(json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request_id, "response": body
+        }}));
     }
 
     fn on_control_response(&mut self, response: &Value) {
@@ -975,7 +1092,10 @@ impl<L: Launcher> Session<L> {
                 }
                 self.initialized = true;
                 for message in std::mem::take(&mut self.held) {
-                    self.write(message);
+                    self.send_frame(message);
+                }
+                if let Some(turn) = self.started_on_init.take() {
+                    self.prompt_taken(&turn);
                 }
             }
             // Newer CLIs call Paseo's "default" mode "manual".

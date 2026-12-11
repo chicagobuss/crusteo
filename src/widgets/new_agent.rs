@@ -1,15 +1,15 @@
 //! New agent: one centered dialog for every way to start an agent (a lane's
 //! or a workspace's +, the Paseo view's New agent, Cmd+T). In Skiff's order:
 //! where it works (a workspace, a new workspace, or a new project), the tool,
-//! model, mode and thinking, its own labels in reef mode, and the first
+//! model, mode and thinking, the lane it goes in (its tiers), and the first
 //! message. The choices made on a host start the next agent there.
 
 use std::rc::Rc;
 
 use fleet::HostId;
 use fleet::creation::AgentChoice;
-use fleet::labels::LabelId;
 use fleet::providers::Provider;
+use fleet::tiers::Path;
 use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -23,7 +23,7 @@ use gpui_kit::gpui::{
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::Core;
-use crate::app::store::{LabelChange, ProvidersState};
+use crate::app::store::ProvidersState;
 use crate::layouts::paseo::attachments::{self, AttachmentTray, HasAttachments};
 use crate::theme::{self, palette, size};
 use crate::ui;
@@ -54,9 +54,6 @@ pub enum Place {
     NewProject(Option<HostId>),
 }
 
-/// The labels a new workspace on a host takes.
-pub type WorkspaceLabels = Rc<dyn Fn(&HostId, &App) -> Vec<LabelChange>>;
-
 /// How the dialog starts.
 #[derive(Clone, Default)]
 pub struct Start {
@@ -64,12 +61,9 @@ pub struct Start {
     /// Workspaces listed first, and whose projects a new workspace offers
     /// first: a lane's.
     pub preferred: Vec<(HostId, String)>,
-    /// Reef mode: the labels it starts with, such as a lane's. None starts
-    /// from those the workspace's agents share.
-    pub labels: Option<Vec<LabelId>>,
-    /// Paseo-compatible mode: labels a new workspace takes, so it lands in
-    /// the lane it was started from.
-    pub workspace_labels: Option<WorkspaceLabels>,
+    /// The tiers it starts with, such as the lane's it was started from;
+    /// none starts it unplaced.
+    pub tiers: Path,
     /// A tool to start with, over the host's last one.
     pub provider: Option<String>,
 }
@@ -128,10 +122,9 @@ pub struct NewAgent {
     model: Option<String>,
     mode: Option<String>,
     thinking: Option<String>,
-    /// Reef mode: the labels picked, or the lane's; None follows the
-    /// workspace's.
-    labels: Option<Vec<LabelId>>,
-    workspace_labels: Option<WorkspaceLabels>,
+    /// The lane it goes in: the tiers picked, or the lane's it was started
+    /// from.
+    tiers: Path,
     input: Entity<TextareaState>,
     attachments: AttachmentTray,
     creating: bool,
@@ -195,8 +188,7 @@ impl NewAgent {
             model: None,
             mode: None,
             thinking: None,
-            labels: start.labels,
-            workspace_labels: start.workspace_labels,
+            tiers: start.tiers,
             input,
             attachments: AttachmentTray::default(),
             creating: false,
@@ -526,25 +518,6 @@ impl NewAgent {
         }
     }
 
-    /// Reef mode: the labels the agent starts with, as shown.
-    fn shown_labels(&self, cx: &App) -> Option<Vec<LabelId>> {
-        let fleet = &self.core.store.read(cx).fleet;
-        let catalog = fleet.labels.as_ref()?;
-        if let Some(labels) = &self.labels {
-            return Some(labels.clone());
-        }
-        // A new workspace has no agents to share labels from.
-        if self.step != Step::Workspace {
-            return Some(Vec::new());
-        }
-        let (host, workspace) = (self.host.as_ref()?, self.workspace.as_ref()?);
-        let directory = &fleet.host(host)?.directory;
-        let workspace = directory.workspaces.get(workspace)?;
-        let agents = (directory.agents.values())
-            .filter(|agent| agent.workspace_id.as_deref() == Some(workspace.id.as_str()));
-        Some(fleet::labels::workspace_default(agents, workspace, catalog))
-    }
-
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.creating || self.attachments.pending {
             return;
@@ -552,7 +525,7 @@ impl NewAgent {
         let text = self.input.read(cx).value().trim().to_string();
         let prompt = self.attachments.prompt(text.clone());
         let said = !text.is_empty() || !prompt.images.is_empty();
-        let labels = self.shown_labels(cx);
+        let tiers = self.tiers.clone();
         match self.step {
             Step::NewProject => self.fail("Add the project first, then make the agent in it", cx),
             Step::Workspace => {
@@ -575,7 +548,7 @@ impl NewAgent {
                 let config = resolved.config(&directory);
                 self.begin(cx);
                 let task = self.core.store.update(cx, |store, cx| {
-                    store.create_agent(&host, &workspace, config, Some(prompt), labels, cx)
+                    store.create_agent(&host, &workspace, config, Some(prompt), &tiers, cx)
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = task.await;
@@ -614,12 +587,9 @@ impl NewAgent {
                         return self.fail(error, cx);
                     }
                 };
-                let workspace_labels = (self.workspace_labels.as_ref())
-                    .map(|labels| labels(&host, cx))
-                    .unwrap_or_default();
                 self.begin(cx);
                 let task = self.core.store.update(cx, |store, cx| {
-                    store.create_workspace(&plan, agent, labels, cx)
+                    store.create_workspace(&plan, agent, &tiers, cx)
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let created = match task.await {
@@ -630,27 +600,6 @@ impl NewAgent {
                         }
                     };
                     let _ = this.update(cx, |_, cx| form.update(cx, |form, cx| form.remember(cx)));
-                    // Paseo-compatible mode: in a label lane the workspace
-                    // takes the lane's labels, or it lands under Unlabelled.
-                    if !workspace_labels.is_empty() {
-                        let batch = this.update(cx, |this, cx| {
-                            this.core.store.read(cx).set_workspace_labels(
-                                &host,
-                                &created.workspace,
-                                workspace_labels,
-                                cx,
-                            )
-                        });
-                        if let Ok(batch) = batch
-                            && let Some(error) = batch.await.error
-                        {
-                            let _ = this.update(cx, |this, cx| {
-                                this.core.store.update(cx, |store, cx| {
-                                    store.toast(format!("Labelling the new workspace: {error}"), cx)
-                                });
-                            });
-                        }
-                    }
                     let _ = this.update_in(cx, |this, window, cx| match created.agent {
                         Ok(agent) => {
                             let made = Made {
@@ -1085,128 +1034,93 @@ impl NewAgent {
             .into_any_element()
     }
 
-    /// Reef mode only: the agent's own labels, to take off or put on.
-    fn labels_section(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let shown = self.shown_labels(cx)?;
+    /// The lane the agent goes in: its tiers, to clear or to pick from the
+    /// lanes there are.
+    fn lane_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette();
         let this = cx.entity().downgrade();
-        let nav = self.core.nav.read(cx);
-        let store = self.core.store.read(cx);
-        let catalog = store.fleet.labels.as_ref()?;
-        let color = |id: &LabelId, named: &str| {
-            let index = crate::layouts::lanes::colors::index(
-                id.as_str(),
-                Some(named),
-                &nav.lane_color_choices,
-            );
-            rgb(theme::LANE_COLORS[index].1)
-        };
-        let chips: Vec<_> = shown
-            .iter()
-            .filter_map(|id| {
-                let label = catalog.get(id)?;
-                let hue = color(id, &label.color);
-                let this = this.clone();
-                let id = id.clone();
-                Some(
+        let fleet = &self.core.store.read(cx).fleet;
+        let chip = fleet::tiers::lane_color(fleet, &self.tiers).map(|color| {
+            let (fill, _) = theme::identity_named(&color).unwrap_or((0x8a8f98, 0));
+            let hue = rgb(fill);
+            let this = this.clone();
+            div()
+                .id("new-agent-lane")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(999.))
+                .bg(crate::theme::with_alpha(hue, 0.22))
+                .text_size(size::sm())
+                .text_color(p.foreground)
+                .child(div().size(px(7.)).rounded(px(4.)).bg(hue))
+                .child(fleet::tiers::title(&self.tiers))
+                .child(
                     div()
-                        .id(SharedString::from(format!("new-agent-label-{id}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(8.))
-                        .py(px(2.))
-                        .rounded(px(999.))
-                        .bg(crate::theme::with_alpha(hue, 0.22))
-                        .text_size(size::sm())
-                        .text_color(p.foreground)
-                        .child(div().size(px(7.)).rounded(px(4.)).bg(hue))
-                        .child(label.name.clone())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("new-agent-unlabel-{id}")))
-                                .cursor_pointer()
-                                .child(ui::icon("x", 11., p.muted))
-                                .on_click(move |_, _, cx| {
-                                    let id = id.clone();
-                                    let _ = this.update(cx, |this, cx| {
-                                        let mut labels = this.shown_labels(cx).unwrap_or_default();
-                                        labels.retain(|l| *l != id);
-                                        this.labels = Some(labels);
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
+                        .id("new-agent-unplace")
+                        .cursor_pointer()
+                        .child(ui::icon("x", 11., p.muted))
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.tiers = Path::new();
+                                cx.notify();
+                            });
+                        }),
                 )
-            })
+        });
+        let others: Vec<Path> = (fleet::tiers::known_paths(fleet).into_iter())
+            .filter(|path| *path != self.tiers)
             .collect();
-        let mut others: Vec<(LabelId, String)> = (catalog.labels.iter())
-            .filter(|label| !shown.contains(&label.id))
-            .map(|label| (label.id.clone(), label.name.clone()))
-            .collect();
-        others.sort_by_key(|(_, name)| name.to_lowercase());
         let add = (!others.is_empty()).then(|| {
-            Button::new("new-agent-add-label")
+            Button::new("new-agent-pick-lane")
                 .ghost()
                 .xsmall()
                 .child(ui::icon("plus", 12., p.muted))
-                .child("Add")
+                .child(if self.tiers.is_empty() {
+                    "Pick"
+                } else {
+                    "Change"
+                })
                 .dropdown_menu(move |mut menu, _, _| {
-                    for (id, name) in &others {
-                        let (this, id) = (this.clone(), id.clone());
-                        menu = menu.item(PopupMenuItem::new(name.clone()).on_click(
-                            move |_, _, cx| {
-                                let id = id.clone();
-                                let _ = this.update(cx, |this, cx| {
-                                    let mut labels = this.shown_labels(cx).unwrap_or_default();
-                                    if !labels.contains(&id) {
-                                        labels.push(id);
-                                    }
-                                    this.labels = Some(labels);
-                                    cx.notify();
-                                });
-                            },
-                        ));
+                    for path in &others {
+                        let (this, path) = (this.clone(), path.clone());
+                        let title = fleet::tiers::title(&path);
+                        menu = menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| {
+                            let path = path.clone();
+                            let _ = this.update(cx, |this, cx| {
+                                this.tiers = path;
+                                cx.notify();
+                            });
+                        }));
                     }
                     menu.scrollable(true).max_h(px(320.))
                 })
         });
-        let note = match (&self.labels, self.step) {
-            (Some(_), _) => "This agent's own",
-            (None, Step::Workspace) => "Those this workspace's agents share",
-            (None, _) => "This agent's own",
-        };
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(heading("Labels"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .children(chips)
-                        .when(shown.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_size(size::sm())
-                                    .text_color(p.extra_muted)
-                                    .child("No labels"),
-                            )
-                        })
-                        .children(add)
-                        .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(heading("Lane"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(chip)
+                    .when(self.tiers.is_empty(), |d| {
+                        d.child(
                             div()
                                 .text_size(size::sm())
                                 .text_color(p.extra_muted)
-                                .child(note),
-                        ),
-                )
-                .into_any_element(),
-        )
+                                .child("unplaced"),
+                        )
+                    })
+                    .children(add),
+            )
+            .into_any_element()
     }
 
     fn message_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1268,7 +1182,7 @@ impl Render for NewAgent {
             _ => "Create",
         };
         let tall = window.viewport_size().height * 0.72;
-        let labels = self.labels_section(cx);
+        let lane = self.lane_section(cx);
         div()
             .key_context("NewAgent")
             .on_action(cx.listener(|this, _: &CreateAgent, window, cx| this.create(window, cx)))
@@ -1286,7 +1200,7 @@ impl Render for NewAgent {
                     .pr(px(4.))
                     .child(self.where_section(cx))
                     .child(self.agent_section(cx))
-                    .children(labels)
+                    .child(lane)
                     .child(self.message_section(cx)),
             )
             .when_some(error, |d, error| {

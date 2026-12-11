@@ -3,11 +3,10 @@
 use fleet::HostId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use fleet::lanes::{BACKGROUND, LabelLaneMode, Lane, LaneGrouping, UNLABELLED};
-use gpui_kit::base::Selectable as _;
+use fleet::lanes::{BACKGROUND, Lane, LaneGrouping, UNPLACED};
 use gpui_kit::component::Icon;
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::gpui::{
     AnyElement, App, ClickEvent, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -26,7 +25,6 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LanesControl {
     Grouping,
-    LabelMode,
     Filters,
     CollapsedLanes,
 }
@@ -41,7 +39,6 @@ impl crate::toolbars::ToolbarItem for LanesItem {
     fn id(&self) -> &str {
         match self.kind {
             LanesControl::Grouping => "lanes.grouping",
-            LanesControl::LabelMode => "lanes.label-mode",
             LanesControl::Filters => "lanes.filters",
             LanesControl::CollapsedLanes => "lanes.collapsed",
         }
@@ -49,7 +46,6 @@ impl crate::toolbars::ToolbarItem for LanesItem {
     fn title(&self) -> SharedString {
         match self.kind {
             LanesControl::Grouping => "Lanes: group by",
-            LanesControl::LabelMode => "Lanes: label lanes",
             LanesControl::Filters => "Lanes: filters",
             LanesControl::CollapsedLanes => "Lanes: collapsed lanes",
         }
@@ -238,43 +234,6 @@ impl Lanes {
                     })
                     .into_any_element(),
             ),
-            LanesControl::LabelMode => {
-                if grouping != LaneGrouping::Label {
-                    return None;
-                }
-                let label_mode = nav.read(cx).lane_label_mode;
-                Some(
-                    ButtonGroup::new("lane-label-mode")
-                        .flex_shrink_0()
-                        .small()
-                        .compact()
-                        .children(LabelLaneMode::ALL.into_iter().map(|mode| {
-                            Button::new(mode.as_str())
-                                .label(mode.label())
-                                .selected(mode == label_mode)
-                                .accessibility_label(format!("Label lanes: {}", mode.label()))
-                                .tooltip(match mode {
-                                    LabelLaneMode::Labels => "One lane per label",
-                                    LabelLaneMode::Combinations => {
-                                        "One lane per exact set of labels"
-                                    }
-                                    LabelLaneMode::Both => {
-                                        "Individual labels and exact combinations"
-                                    }
-                                })
-                        }))
-                        .on_click(move |indices, _, cx| {
-                            if let Some(mode) = indices
-                                .first()
-                                .and_then(|index| LabelLaneMode::ALL.get(*index))
-                                .copied()
-                            {
-                                nav.update(cx, |nav, cx| nav.set_lane_label_mode(mode, cx));
-                            }
-                        })
-                        .into_any_element(),
-                )
-            }
             LanesControl::Filters => Some(self.filters_bar(cx)),
             LanesControl::CollapsedLanes => {
                 let lanes = self.current_lanes(cx);
@@ -332,29 +291,10 @@ impl Lanes {
                 .unwrap_or_else(|| id.to_string());
             tools.insert(id.to_string(), name);
         }
-        // By lane key: in reef mode Reef's labels by id, else each name once.
-        let mut labels: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(catalog) = &store.fleet.labels {
-            for label in &catalog.labels {
-                labels.insert(label.id.to_string(), label.name.clone());
-            }
-        }
-        for host in store
-            .fleet
-            .hosts
-            .iter()
-            .filter(|_| store.fleet.labels.is_none())
-        {
-            for def in &host.directory.labels {
-                labels
-                    .entry(fleet::directory::label_key(&def.name))
-                    .or_insert_with(|| def.name.clone());
-            }
-        }
-        let mut labels: Vec<(String, String)> = labels.into_iter().collect();
-        labels.sort_by_key(|(_, name)| name.to_lowercase());
-        // After the labels, as their lanes are.
-        labels.push((UNLABELLED.into(), "Unlabelled".into()));
+        // Agents' own labels, tiers among them, then workspaces'; Unplaced
+        // and Background after them, as their lanes are.
+        let mut labels = fleet::lanes::filter_choices(&store.fleet);
+        labels.push((UNPLACED.into(), "unplaced".into()));
         if nav.read(cx).show_background() {
             labels.push((BACKGROUND.into(), "Background".into()));
         }
@@ -380,11 +320,26 @@ impl Lanes {
                 "Find on the board (Ctrl+F)"
             })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_find(window, cx)));
+        // Ask, only where something answers questions.
+        let ask = crate::app::find::asker(&self.core, cx).map(|asker| {
+            let key = if cfg!(target_os = "macos") {
+                "Cmd+Shift+F"
+            } else {
+                "Ctrl+Shift+F"
+            };
+            Button::new("lane-ask")
+                .icon(Icon::empty().path("icons/sparkles.svg"))
+                .ghost()
+                .xsmall()
+                .tooltip(format!("Ask {} a question ({key})", asker.name()))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_ask(window, cx)))
+        });
         div()
             .flex()
             .items_center()
             .gap(px(2.))
             .child(find)
+            .children(ask)
             .child(
                 // As bright and as large as "Group by", its neighbour.
                 div()

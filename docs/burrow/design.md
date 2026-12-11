@@ -135,11 +135,15 @@ and tool updates in a 60 ms window, terminal output in a 5 ms window.
   4. reserved `plugin:` clientId: close 4002 `Invalid plugin clientId`.
 - Then exactly one `server_info`. A second hello gets 4002 `Unexpected hello`.
 
-**Auth** (P0 remainder).
+**Auth** (done in 0.3.0, `auth.rs`).
 - With no password configured, every client is the owner.
-- With a password, `hello.auth` carries `{kind:"password"}` (checked against a bcrypt hash) or
-  `{kind:"localCredential"}` (a per-run token file).
-- Legacy forms: an `Authorization: Bearer` header, or a `paseo.bearer.<password>` subprotocol.
+- With a password (`PASEO_PASSWORD` or `--password-file`), `hello.auth` carries
+  `{kind:"password"}` (checked against the password's SHA-256 in constant time; Paseo keeps a
+  bcrypt hash, which Burrow cannot read) or `{kind:"localCredential"}` (a per-run token in
+  `local-credential`, beside each lock Burrow holds). A refusal is `hello.rejected` when the
+  client reads it, then close 4401.
+- Legacy forms: an `Authorization: Bearer` header, or a `paseo.bearer.<password>` subprotocol,
+  which is echoed. A wrong one is closed with 4401 before the hello.
 
 **Lease** (done, tested with shortened timers).
 - The first bare `{"type":"ping"}` claims a 45 s lease. Every later data frame renews it.
@@ -506,7 +510,8 @@ on it, so the dependency runs one way. The other Burrow crates depend only on ea
 
 Answered:
 - **Providers:** Claude, then Codex.
-- **Auth:** no password is needed on the locked-down networks Burrow runs on.
+- **Auth:** Paseo's daemon password, opt-in (0.3.0): a fleet on a locked-down network can run
+  without one, and moves over one host at a time.
 - **Migration:** Burrow runs next to Paseo with its own state. A host that switches over
   imports its agents once with `burrow import-paseo`, which only reads `~/.paseo`.
 - **Platforms:** Linux and Mac hosts for now.

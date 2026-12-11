@@ -184,6 +184,10 @@ async fn agents_see_paseos_own_catalogue_and_a_strange_token_sees_nothing() {
     ] {
         let served = reply["result"]["tools"].as_array().expect("tools");
         assert_eq!(served.len(), burrow_daemon::mcp::tools::NAMES.len());
+        assert!(!served.iter().any(|t| matches!(
+            t["name"].as_str(),
+            Some(burrow_daemon::find::SEARCH_TOOL | burrow_daemon::find::ASK_TOOL)
+        )));
         let paseo = paseo(catalogue);
         for tool in served {
             let theirs = (paseo.iter())
@@ -205,12 +209,25 @@ async fn agents_see_paseos_own_catalogue_and_a_strange_token_sees_nothing() {
     };
     assert_eq!(notify(&as_agent), true);
     assert_eq!(notify(&top_level), false);
-    // And they can queue behind a running turn.
-    let send = (as_agent["result"]["tools"].as_array().unwrap().iter())
-        .find(|t| t["name"] == "send_agent_prompt")
-        .unwrap();
-    let behaviors = &send["inputSchema"]["properties"]["activeTurnBehavior"]["enum"];
-    assert_eq!(*behaviors, json!(["auto", "interrupt", "queue", "steer"]));
+    // Paseo 0.19.1's `send_agent_prompt`: agents can queue behind a running
+    // turn, and are answered at once; other clients steer or interrupt.
+    let send = |reply: &Value| {
+        (reply["result"]["tools"].as_array().unwrap().iter())
+            .find(|t| t["name"] == "send_agent_prompt")
+            .cloned()
+            .unwrap()
+    };
+    let (agents, others) = (send(&as_agent), send(&top_level));
+    let behaviors = |tool: &Value| tool["inputSchema"]["properties"]["activeTurnBehavior"].clone();
+    assert_eq!(
+        behaviors(&agents)["enum"],
+        json!(["interrupt", "steer", "queue"])
+    );
+    assert_eq!(behaviors(&others)["enum"], json!(["interrupt", "steer"]));
+    let said = agents["description"].as_str().unwrap();
+    assert!(said.contains("The response returns at once."), "{said}");
+    let described = behaviors(&agents)["description"].clone();
+    assert!(described.as_str().unwrap().starts_with("Default \"steer\""));
     assert!(strange["error"].is_object(), "{strange}");
     h.stop().await;
 }
@@ -270,37 +287,6 @@ async fn a_client_that_is_not_an_agent_needs_the_token_burrow_keeps() {
             "{reply}"
         );
     }
-    h.stop().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn burrow_can_be_set_to_serve_a_client_with_no_token_as_it_once_did() {
-    let h = harness_with(Config {
-        mcp_tokenless: true,
-        ..Config::ephemeral()
-    })
-    .await;
-    let agent = h.agent().await;
-    let (url, own) = (h.url(), h.daemon.mcp.token(&agent));
-    let (none, wrong, agents) = tokio::task::spawn_blocking(move || {
-        (
-            rpc(&url, None, "tools/list", json!({})),
-            rpc(&url, Some("made-up"), "tools/list", json!({})),
-            rpc(&url, Some(&own), "tools/list", json!({})),
-        )
-    })
-    .await
-    .unwrap();
-    let count = |reply: &Value| reply["result"]["tools"].as_array().map(Vec::len);
-    // The top-level tools for a client with none; a wrong token is still refused.
-    assert_eq!(count(&none), Some(burrow_daemon::mcp::tools::NAMES.len()));
-    assert_eq!(refusal(&wrong), "this token was not issued by Burrow");
-    assert_eq!(count(&agents), count(&none));
-    let hosts = h.tool(None, "list_hosts", json!({})).await.unwrap();
-    assert_eq!(
-        hosts["self"]["serverId"],
-        h.daemon.config.server_id.as_str()
-    );
     h.stop().await;
 }
 
@@ -416,10 +402,7 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
     let notice = timeout(WAIT, async {
         loop {
             let items = h.timeline(&parent).await;
-            if let Some(item) = items
-                .iter()
-                .find(|i| i["agentMessage"]["event"] == "finished")
-            {
+            if let Some(item) = items.iter().find(|i| i["name"] == "agent_finished") {
                 return item.clone();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -427,8 +410,10 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
     })
     .await
     .expect("a finish notice");
-    assert_eq!(notice["agentMessage"]["sender"]["id"], child.as_str());
-    let text = notice["agentMessage"]["text"].as_str().unwrap();
+    // Paseo 0.19.1's row: the child by its title on the label.
+    assert_eq!(notice["detail"]["label"], "Count the files", "{notice}");
+    assert!(notice.get("agentMessage").is_none(), "{notice}");
+    let text = notice["detail"]["text"].as_str().unwrap();
     assert!(
         text.starts_with(&format!("Agent {child} (Count the files) finished.")),
         "{text}"
@@ -437,15 +422,14 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
         text.contains(&format!("Server: {}", h.daemon.config.server_id)),
         "{text}"
     );
-    // The child's first prompt came from its parent, in Paseo's envelope,
+    // The child's first prompt came from its parent, with Paseo's marker,
     // which the echo provider echoes back whole.
+    assert!(text.contains("<agent-response>\necho: "), "{text}");
     assert!(
-        text.contains("<agent-response>\necho: <paseo-system"),
+        text.contains("\n\n<paseo-message kind=\"agent-message\" message-id="),
         "{text}"
     );
-    assert!(text.contains(&format!(
-        "kind=\"agent-message\" source-agent-id=\"{parent}\""
-    )));
+    assert!(text.contains(&format!("source-agent-id=\"{parent}\"")));
 
     // A prompt from the parent arrives from it.
     let sent = h
@@ -457,8 +441,17 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
         )
         .await
         .unwrap();
-    assert_eq!(sent["deliveryStatus"], "delivered", "{sent}");
-    assert_eq!(sent["disposition"], "started", "{sent}");
+    // Answered at admission with Paseo 0.19.1's receipt: a steer, which
+    // starts a turn on the idle child now.
+    assert_eq!(sent["deliveryStatus"], "queued", "{sent}");
+    // Gemini's M4 review, finding 5: no `disposition` on a queued receipt,
+    // which Paseo's output schema does not allow.
+    assert!(sent.get("disposition").is_none(), "{sent}");
+    assert_eq!(sent["activeTurnBehavior"], "steer", "{sent}");
+    assert_eq!(
+        sent["guidance"],
+        "The agent is idle, so your message starts a turn now."
+    );
     assert_eq!(sent["target"]["agentId"], child.as_str(), "{sent}");
     assert_eq!(sent["target"]["title"], "Count the files", "{sent}");
     timeout(WAIT, async {
@@ -467,6 +460,7 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
             if items.iter().any(|i| {
                 i["agentMessage"]["event"] == "message"
                     && i["agentMessage"]["sender"]["id"] == parent.as_str()
+                    && i["agentMessage"]["text"] == "again"
             }) {
                 return;
             }
@@ -475,6 +469,27 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
     })
     .await
     .expect("the message from the parent");
+    // The turn it started ends: an agent's activity is read as it is, and
+    // two reads in the middle of a turn need not agree.
+    timeout(WAIT, async {
+        loop {
+            let replies: String = (h.timeline(&child).await.iter())
+                .filter(|i| i["type"] == "assistant_message")
+                .filter_map(|i| i["text"].as_str().map(str::to_string))
+                .collect();
+            let replied = replies.contains("echo: again");
+            let agent = h
+                .request(json!({"type": "fetch_agent_request", "agentId": child}))
+                .await;
+            let idle = agent["agent"]["status"] == "idle" && agent["agent"]["activeTurn"].is_null();
+            if replied && idle {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the child's turn ends");
 
     // The list is compact, so the agents are its shortIds: each addresses
     // the agent with every tool that takes an id.
@@ -532,7 +547,8 @@ async fn an_agent_makes_a_child_in_its_workspace_and_hears_when_it_finishes() {
         content.contains("count them") && content.contains("again"),
         "{content}"
     );
-    assert!(content.contains("echo: <paseo-system"), "{content}");
+    let marker = "<paseo-message kind=\"agent-message\"";
+    assert!(content.contains(marker), "{content}");
     // By a prefix of its id, the same activity, under its whole id.
     let by_prefix = h
         .tool(
@@ -620,24 +636,33 @@ async fn a_prompt_for_a_busy_unsteerable_agent_waits_and_its_notice_is_its_own()
         .await
         .unwrap();
     assert_eq!(sent["deliveryStatus"], "queued", "{sent}");
-    assert_eq!(sent["disposition"], "queued", "{sent}");
-    assert_eq!(sent["queuePosition"], 1, "{sent}");
+    assert!(sent.get("disposition").is_none(), "{sent}");
+    assert_eq!(sent["activeTurnBehavior"], "queue", "{sent}");
+    assert!(sent.get("queuePosition").is_none(), "{sent}");
     assert_eq!(sent["target"]["agentId"], busy.as_str(), "{sent}");
+    // Paseo 0.19.1's guidance for a provider that cannot steer, then the
+    // line about the notice.
     let guidance = sent["guidance"].as_str().unwrap();
     assert!(
-        guidance.contains("waits behind it (next in line)"),
+        guidance.starts_with(
+            "Queued, not delivered yet. The agent is working and reads your message when its current turn ends. \
+             If the message cannot wait, send a short follow-up with activeTurnBehavior \"interrupt\""
+        ),
         "{guidance}"
     );
-    assert!(guidance.contains("You will get notified"), "{guidance}");
+    assert!(
+        guidance.ends_with(
+            "You will get notified when the prompted agent finishes, errors, or needs permission. \
+             Do not poll for status; continue with other work until the notification arrives."
+        ),
+        "{guidance}"
+    );
 
     // The notice is of the turn the message started, not the one before.
     let notice = timeout(WAIT, async {
         loop {
             let items = h.timeline(&sender).await;
-            if let Some(item) = items
-                .iter()
-                .find(|i| i["agentMessage"]["event"] == "finished")
-            {
+            if let Some(item) = items.iter().find(|i| i["name"] == "agent_finished") {
                 return item.clone();
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -645,8 +670,8 @@ async fn a_prompt_for_a_busy_unsteerable_agent_waits_and_its_notice_is_its_own()
     })
     .await
     .expect("a finish notice");
-    let text = notice["agentMessage"]["text"].as_str().unwrap();
-    assert!(text.contains("second\n</paseo-system>"), "{text}");
+    let text = notice["detail"]["text"].as_str().unwrap();
+    assert!(text.contains("echo: second\n\n<paseo-message "), "{text}");
     assert!(!text.contains("echo: first"), "{text}");
     h.stop().await;
 }
@@ -698,7 +723,7 @@ impl burrow_provider::Provider for Deaf {
         let inner = std::mem::replace(&mut session.commands, tx);
         tokio::spawn(async move {
             while let Some(command) = rx.recv().await {
-                if !matches!(command, burrow_provider::Command::Interrupt) {
+                if !matches!(command, burrow_provider::Command::Interrupt { .. }) {
                     let _ = inner.send(command);
                 }
             }
@@ -707,63 +732,56 @@ impl burrow_provider::Provider for Deaf {
     }
 }
 
+/// Paseo 0.19.1 holds a dispatch that fails instead of dropping it
+/// (`delivery.ts:752-758`; `delivery.test.ts:207`): an interrupt whose turn
+/// will not be cut off is given up on after its grace (15 s) and held, not
+/// reported undelivered. Neither sender hears of it, whether it asked to be
+/// notified or not; the turn runs on, and a wait on the message stays open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sender_is_told_when_a_turn_it_said_it_would_replace_cannot_be() {
+async fn an_interrupt_whose_turn_cannot_be_cut_off_is_held_not_reported_undelivered() {
     let h = harness().await;
     h.daemon.agents.register(Arc::new(Deaf(EchoProvider {
         chunk_delay: Duration::from_millis(2),
         slow_delay: Duration::from_secs(120),
     })));
-    let sender = h.agent().await;
-    let token = Some(h.daemon.mcp.token(&sender));
-    let busy = h
-        .request(json!({"type": "agent.create.request", "labels": {},
-            "config": {"provider": "deaf", "cwd": h.cwd.to_string_lossy()}}))
-        .await["agent"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let started = h
-        .request(
-            json!({"type": "send_agent_message_request", "agentId": busy,
-            "text": "slow first", "messageId": "m-first"}),
-        )
-        .await;
-    assert_eq!(started["disposition"], "started", "{started}");
+    let (quiet, told) = (h.agent().await, h.agent().await);
+    let (busy_quiet, busy_told) = (busy_deaf_agent(&h).await, busy_deaf_agent(&h).await);
+    let replace = |agent: &str, notify: bool| {
+        json!({"agentId": agent, "prompt": "second", "activeTurnBehavior": "interrupt",
+               "notifyOnFinish": notify})
+    };
+    let mut sent = Vec::new();
+    for (sender, busy, notify) in [(&quiet, &busy_quiet, false), (&told, &busy_told, true)] {
+        let token = Some(h.daemon.mcp.token(sender));
+        let reply = (h
+            .tool(token, "send_agent_prompt", replace(busy, notify))
+            .await)
+            .unwrap();
+        // Answered at admission, before the turn is cut off.
+        assert_eq!(reply["deliveryStatus"], "queued", "{reply}");
+        assert_eq!(reply["activeTurnBehavior"], "interrupt", "{reply}");
+        let guidance = reply["guidance"].as_str().unwrap();
+        let interrupting = "Interrupting the running turn. A new turn starts with your message.";
+        assert!(guidance.starts_with(interrupting), "{guidance}");
+        sent.push((sender, busy, reply["messageId"].clone()));
+    }
 
-    let sent = h
-        .tool(
-            token.clone(),
-            "send_agent_prompt",
-            json!({"agentId": busy, "prompt": "second", "activeTurnBehavior": "interrupt"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sent["disposition"], "interrupting", "{sent}");
-    assert_eq!(sent["deliveryStatus"], "pending", "{sent}");
-
-    // The interrupt is given up on after its grace: the sender hears so.
-    let notice = timeout(Duration::from_secs(45), async {
-        loop {
-            let items = h.timeline(&sender).await;
-            if let Some(item) = items
-                .iter()
-                .find(|i| i["agentMessage"]["event"] == "errored")
-            {
-                return item.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("an errored notice");
-    assert_eq!(notice["agentMessage"]["sender"]["id"], busy.as_str());
-    let text = notice["agentMessage"]["text"].as_str().unwrap();
-    assert!(text.starts_with(&format!("Agent {busy} (")), "{text}");
-    assert!(
-        text.contains("Your prompt was not delivered: Cannot replace agent"),
-        "{text}"
-    );
+    // Past the grace, with a margin.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    for (sender, busy, message_id) in sent {
+        let items = h.timeline(sender).await;
+        let notice = |i: &Value| i["name"].as_str().is_some_and(|n| n.starts_with("agent_"));
+        assert!(!items.iter().any(notice), "{items:?}");
+        let waited = h
+            .request(json!({"type": "wait_for_finish_request", "agentId": busy,
+                            "messageId": message_id, "timeoutMs": 300}))
+            .await;
+        assert_eq!(waited["status"], "timeout", "held, not ended: {waited}");
+        let agent = h
+            .request(json!({"type": "fetch_agent_request", "agentId": busy}))
+            .await;
+        assert_eq!(agent["agent"]["status"], "running", "{agent}");
+    }
     h.stop().await;
 }
 
@@ -956,68 +974,6 @@ async fn busy_deaf_agent(h: &Harness) -> String {
         .await;
     assert_eq!(started["disposition"], "started", "{started}");
     busy
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sender_that_wanted_no_notice_is_not_told_of_a_turn_that_could_not_be_replaced() {
-    let h = harness().await;
-    h.daemon.agents.register(Arc::new(Deaf(EchoProvider {
-        chunk_delay: Duration::from_millis(2),
-        slow_delay: Duration::from_secs(120),
-    })));
-    let (quiet, told) = (h.agent().await, h.agent().await);
-    let (busy_quiet, busy_told) = (busy_deaf_agent(&h).await, busy_deaf_agent(&h).await);
-    let replace = |agent: &str, notify: bool| {
-        json!({"agentId": agent, "prompt": "second", "activeTurnBehavior": "interrupt",
-               "notifyOnFinish": notify})
-    };
-
-    // Both are given up on after the same grace: the one that asked is told.
-    let sent = h
-        .tool(
-            Some(h.daemon.mcp.token(&quiet)),
-            "send_agent_prompt",
-            replace(&busy_quiet, false),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sent["deliveryStatus"], "pending", "{sent}");
-    assert!(
-        !sent["guidance"]
-            .as_str()
-            .unwrap()
-            .contains("You will get notified"),
-        "{sent}"
-    );
-    h.tool(
-        Some(h.daemon.mcp.token(&told)),
-        "send_agent_prompt",
-        replace(&busy_told, true),
-    )
-    .await
-    .unwrap();
-    timeout(Duration::from_secs(45), async {
-        loop {
-            let items = h.timeline(&told).await;
-            if items
-                .iter()
-                .any(|i| i["agentMessage"]["event"] == "errored")
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("an errored notice for the sender that asked");
-    // The other's was given up on at the same time, a moment earlier.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let items = h.timeline(&quiet).await;
-    assert!(
-        !items.iter().any(|i| i["agentMessage"]["event"].is_string()),
-        "{items:?}"
-    );
-    h.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

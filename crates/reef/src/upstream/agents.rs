@@ -62,6 +62,9 @@ pub struct NewAgent {
     /// Its labels, by name; None takes its workspace's default. Without a
     /// catalog they are added to its workspace once it exists.
     pub labels: Option<Vec<String>>,
+    /// Its tiers ([`fleet::tiers`]), t1 first, which place it in a lane.
+    /// When given, the agent carries these and not `labels`.
+    pub tiers: Option<fleet::tiers::Path>,
     pub prompt: Prompt,
     pub message_id: String,
 }
@@ -179,9 +182,9 @@ pub fn workspaces_json(host: &fleet::Host, catalog: Option<&fleet::labels::Catal
     let directory = &host.directory;
     let mut newest: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for agent in directory.agents.values() {
-        if let (Some(workspace), Some(at)) = (&agent.workspace_id, &agent.updated_at) {
+        if let (Some(workspace), Some(at)) = (&agent.workspace_id, agent.activity_at()) {
             let slot = newest.entry(workspace.as_str()).or_default();
-            if *slot < at.as_str() {
+            if *slot < at {
                 *slot = at;
             }
         }
@@ -316,6 +319,10 @@ impl Upstream {
                     "providers": providers_json(&providers),
                     "workspaces": workspaces_json(host, up.fleet.labels.as_ref()),
                     "labels": host.has("workspaceLabels"),
+                    // Paseo 0.19: a chat moves to another provider here; a
+                    // running one waits for its turn only with the host queue.
+                    "switching": host.has("providerSwitching"),
+                    "switch_queues": host.has("agentMessageQueue"),
                 });
                 up.answer(&reply, Ok(options));
             }
@@ -340,6 +347,9 @@ impl Upstream {
     }
 
     fn create_now(&mut self, host: &str, new: NewAgent, config: Value, reply: Reply) {
+        if let Some(tiers) = &new.tiers {
+            return self.create_placed(host, tiers.clone(), new, config, reply);
+        }
         // With a catalog the agent carries its labels from the start; the
         // workspace is left alone.
         let reef_mode = self.fleet.labels.is_some();
@@ -359,27 +369,10 @@ impl Upstream {
         }
         let name = host.to_string();
         self.write(host, message, WRITE_TIMEOUT, move |up, result| {
-            let created = result.and_then(|payload| {
-                let agent = payload["agent"].clone();
-                match agent["id"].as_str() {
-                    Some(_) => Ok(agent),
-                    None => Err("The host did not return an agent".to_string()),
-                }
-            });
-            let agent = match created {
-                Ok(agent) => agent,
+            let (agent, answer) = match up.created(&name, result) {
+                Ok(made) => made,
                 Err(error) => return up.answer(&reply, Err(error)),
             };
-            let id = agent["id"].as_str().unwrap_or_default().to_string();
-            // The directory push may come after this answer; the phone
-            // opens the conversation at once, so the agent must be there.
-            if up.fleet.agent(&host_id(&name), &id).is_none() {
-                let push =
-                    json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent}});
-                up.on_push(&name, push);
-            }
-            let answer =
-                json!({ "host": name, "agent": id, "key": crate::views::agent_key(&name, &id) });
             let workspace = agent["workspaceId"].as_str().map(str::to_string);
             let current = (workspace.as_deref())
                 .and_then(|w| up.fleet.workspace(&host_id(&name), w))
@@ -409,6 +402,94 @@ impl Upstream {
                     });
                 }
             }
+        });
+    }
+
+    /// Creates an agent at `tiers`: it carries them from the start, so it
+    /// lands in that lane at once; its workspace is left alone.
+    fn create_placed(
+        &mut self,
+        host: &str,
+        tiers: fleet::tiers::Path,
+        new: NewAgent,
+        config: Value,
+        reply: Reply,
+    ) {
+        let prompt = Some(new.prompt).filter(|p| !p.is_empty());
+        let mut message =
+            requests::create_agent(new.workspace.as_deref(), config, prompt, &new.message_id);
+        let set = fleet::tiers::set_request("", &tiers, &serde_json::Map::new());
+        if set["labels"]
+            .as_object()
+            .is_some_and(|labels| !labels.is_empty())
+        {
+            message["labels"] = set["labels"].clone();
+        }
+        let name = host.to_string();
+        self.write(host, message, WRITE_TIMEOUT, move |up, result| {
+            let answer = up.created(&name, result).map(|(_, answer)| answer);
+            up.answer(&reply, answer);
+        });
+    }
+
+    /// A create's answer: the agent made, and what the phone is told. The
+    /// directory push may come after the answer, and the phone opens the
+    /// conversation at once, so the agent is put in the directory now.
+    fn created(
+        &mut self,
+        host: &str,
+        result: Result<Value, String>,
+    ) -> Result<(Value, Value), String> {
+        let agent = result.and_then(|payload| {
+            let agent = payload["agent"].clone();
+            match agent["id"].as_str() {
+                Some(_) => Ok(agent),
+                None => Err("The host did not return an agent".to_string()),
+            }
+        })?;
+        let id = agent["id"].as_str().unwrap_or_default().to_string();
+        if self.fleet.agent(&host_id(host), &id).is_none() {
+            let push =
+                json!({"type": "agent_update", "payload": {"kind": "upsert", "agent": agent}});
+            self.on_push(host, push);
+        }
+        let answer =
+            json!({ "host": host, "agent": id, "key": crate::views::agent_key(host, &id) });
+        Ok((agent, answer))
+    }
+
+    /// Moves an agent to `tiers` ([`fleet::tiers::set_request`]): each tier
+    /// set, the others it has cleared, and no other label touched, the one
+    /// tier write the guard lets through.
+    pub fn set_tiers(&mut self, host: &str, agent: &str, tiers: fleet::tiers::Path, reply: Reply) {
+        let Some(current) = (self.fleet.agent(&host_id(host), agent)).map(|a| a.labels.clone())
+        else {
+            return self.refuse(&reply, code::NOT_FOUND, "no such agent");
+        };
+        let message = fleet::tiers::set_request(agent, &tiers, &current);
+        // Matched as tiers are: the same place in other words is no move.
+        let matched: fleet::tiers::Path = (tiers.iter())
+            .map(|value| value.as_deref().map(label_key))
+            .collect();
+        if fleet::tiers::path(&current) == matched
+            || message["labels"]
+                .as_object()
+                .is_none_or(|labels| labels.is_empty())
+        {
+            return self.answer(&reply, Ok(json!({})));
+        }
+        let (name, id) = (host.to_string(), agent.to_string());
+        let written = message["labels"].as_object().cloned().unwrap_or_default();
+        self.write(host, message, WRITE_TIMEOUT, move |up, result| {
+            if result.is_ok()
+                && let Some(found) = (up.fleet.host_mut(&host_id(&name)))
+                    .and_then(|h| h.directory.agents.get_mut(&id))
+            {
+                // Shown at once; the daemon's push agrees later.
+                found.labels.extend(written);
+                up.dirty_fleet = true;
+            }
+            up.answer(&reply, result.map(|_| json!({})));
         });
     }
 
@@ -663,6 +744,7 @@ mod tests {
             workspace: None,
             cwd: "/home/dev/code/shop".into(),
             labels: None,
+            tiers: None,
             prompt: Prompt::default(),
             message_id: "m".into(),
         }

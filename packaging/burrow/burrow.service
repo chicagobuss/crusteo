@@ -10,8 +10,7 @@
 #   journalctl --user -u burrow -f
 #
 # The binary is ~/burrow/burrow (%h is your home). Its state is the default,
-# ~/.burrow; with no --home, a ~/.carapace from before the rename moves there
-# on first start. Port 6797 runs it next to Paseo's daemon, which has 6767; to
+# ~/.burrow. Port 6797 runs it next to Paseo's daemon, which has 6767; to
 # replace Paseo on a host, use 6767 instead.
 
 [Unit]
@@ -24,12 +23,17 @@ Type=simple
 # pi, for one, then lists only the models it needs no key for. The shell may
 # log that it has no job control; that is harmless.
 #
-# Burrow has no password support yet: 0.0.0.0 lets anyone who can reach the
-# port run agents as you, so use it only on a locked-down network or tailnet,
-# or use 127.0.0.1.
+# Without a password, 0.0.0.0 lets anyone who can reach the port run agents
+# as you: give one with --password-file (a file only you can read), use it
+# only on a locked-down network or tailnet, or use 127.0.0.1.
 ExecStart=/bin/bash -lic 'exec %h/burrow/burrow --listen 0.0.0.0:6797'
 Restart=always
 RestartSec=5
+# Agents' CLIs, and everything they run, are in this unit. When the kernel
+# runs out of memory and kills one of them (a test or a build an agent
+# started, say), keep Burrow and every other agent running. systemd's
+# default, stop, would take the whole unit down with it.
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target

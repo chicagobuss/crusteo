@@ -13,7 +13,7 @@ pub mod event;
 pub mod redact;
 pub mod sink;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -120,6 +120,8 @@ struct Checks {
     failures: HashMap<Key, u32>,
     /// Agents found archived, and when.
     archived: HashMap<Key, Instant>,
+    /// Found deleted, and being kept so for Find before sinks are told.
+    saving: HashSet<Key>,
 }
 
 struct Sink {
@@ -198,6 +200,29 @@ pub struct Recorder {
     next_generation: u64,
     apply: mpsc::UnboundedSender<crate::upstream::Apply>,
     checks: Checks,
+    /// The sink feeding Find's built-in index: one more sink, always on,
+    /// whatever `record.json` says.
+    builtin: Option<SinkConfig>,
+    /// Told of each agent found deleted, so Find never shows it again.
+    gone: Option<std::sync::Arc<crate::search::Gone>>,
+    gone_retry_at: Option<Instant>,
+    gone_flushing: bool,
+    /// Reads agents' history into Find's index, slowly, behind live
+    /// recording; the reads are made in `upstream/recording.rs`.
+    pub backfill: Option<crate::search::backfill::Backfill>,
+    /// `record.json` is there and does not read, or its redaction does not
+    /// build: Find's index is not fed until it is fixed, so nothing goes in
+    /// scrubbed less than the file asks.
+    broken: bool,
+    /// Every agent Reef has seen across connects, persisted so deletions
+    /// made while Reef was disconnected are noticed even with no recording
+    /// sink or built-in index.
+    seen_agents: BTreeSet<Key>,
+    seen_save_due: bool,
+    seen_saving: bool,
+    seen_retry_at: Option<Instant>,
+    /// Connection epoch last reconciled with `seen_agents` per host.
+    synced_epoch: HashMap<String, u64>,
 }
 
 impl Recorder {
@@ -207,6 +232,11 @@ impl Recorder {
         data_dir: Option<&Path>,
         apply: mpsc::UnboundedSender<crate::upstream::Apply>,
     ) -> Self {
+        let seen_agents = data_dir
+            .map(|dir| dir.join("record").join("seen.json"))
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<BTreeSet<Key>>(&bytes).ok())
+            .unwrap_or_default();
         Self {
             path: data_dir.map(|dir| dir.join(config::FILE)),
             data_dir: data_dir.map(Path::to_path_buf).unwrap_or_default(),
@@ -220,12 +250,115 @@ impl Recorder {
             next_generation: 0,
             apply,
             checks: Checks::default(),
+            builtin: None,
+            gone: None,
+            gone_retry_at: None,
+            gone_flushing: false,
+            backfill: None,
+            broken: false,
+            seen_agents,
+            seen_save_due: false,
+            seen_saving: false,
+            seen_retry_at: None,
+            synced_epoch: HashMap::new(),
         }
     }
 
-    /// Whether Reef follows every agent: recording is on and has a sink.
+    /// Feeds Find: `index` is the sink for its built-in index, if Reef keeps
+    /// one, `backfill` reads agents' history into it, and `gone` is told of
+    /// each agent found deleted. With an index, Reef follows every agent
+    /// whatever `record.json` says, and the sinks there still hear only when
+    /// it says `follow_all`.
+    pub fn feed_search(
+        &mut self,
+        index: Option<SinkConfig>,
+        mut backfill: Option<crate::search::backfill::Backfill>,
+        gone: std::sync::Arc<crate::search::Gone>,
+    ) {
+        if let Some(b) = &mut backfill {
+            b.require_live();
+        }
+        self.builtin = index;
+        self.backfill = backfill;
+        self.gone = Some(gone);
+        self.check_index_cursors();
+        // `record.json` first, so the index starts with its redaction.
+        if !self.reload() {
+            self.set(self.config.clone());
+        }
+    }
+
+    /// The scrubbing the sink called `sink` does, while it runs.
+    pub fn chain_of(&self, sink: &str) -> Option<Chain> {
+        (self.sinks.iter())
+            .find(|s| s.config.name == sink)
+            .map(|s| s.chain.clone())
+    }
+
+    /// Where the index's cursors say which database they were saved for.
+    fn index_marker(&self) -> PathBuf {
+        let name = format!("{}.db.json", crate::search::SINK);
+        self.data_dir.join("record").join(name)
+    }
+
+    /// The index the recorder feeds, if it does.
+    fn index(&self) -> Option<&std::sync::Arc<crate::search::Index>> {
+        match &self.builtin.as_ref()?.kind {
+            config::SinkKind::Index(sink) => Some(&sink.0),
+            _ => None,
+        }
+    }
+
+    /// Throws away the index's saved cursors when they are not this
+    /// database's: it was made anew, or restored from a copy older than
+    /// they are. It is then filled again, rather than missing what they
+    /// say it has.
+    fn check_index_cursors(&mut self) {
+        let Some(index) = self.index().cloned() else {
+            return;
+        };
+        if self.path.is_none() {
+            return;
+        }
+        let cursors = self.cursor_file(crate::search::SINK);
+        let marker_path = self.index_marker();
+        if !cursors.exists() {
+            if index.has_backfill() {
+                let _ = std::fs::remove_file(&marker_path);
+                let _ = index.reopen_backfill();
+                if let Some(backfill) = &mut self.backfill {
+                    backfill.reopen_all();
+                }
+            }
+            return;
+        }
+        let marker: Option<Value> = std::fs::read(&marker_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let same = marker.as_ref().is_some_and(|marker| {
+            marker["instance"] == index.instance()
+                && marker["batches"]
+                    .as_u64()
+                    .is_some_and(|n| n <= index.batches())
+        });
+        if !same {
+            eprintln!(
+                "reef: Find's index is not the one its recording cursors were for; \
+                 filling it again"
+            );
+            let _ = std::fs::remove_file(&cursors);
+            let _ = std::fs::remove_file(&marker_path);
+            let _ = index.reopen_backfill();
+            if let Some(backfill) = &mut self.backfill {
+                backfill.reopen_all();
+            }
+        }
+    }
+
+    /// Whether Reef follows every agent: recording is on and has a sink, or
+    /// Find's built-in index is fed.
     pub fn following(&self) -> bool {
-        self.config.follow_all && !self.sinks.is_empty()
+        (self.config.follow_all || self.builtin.is_some()) && !self.sinks.is_empty()
     }
 
     /// Reads `record.json` again if it changed; true when it applied new
@@ -245,12 +378,32 @@ impl Recorder {
         }
         self.seen = stamp;
         match Config::load(&path) {
-            Ok(config) => self.set(config.unwrap_or_default()),
+            Ok(config) => {
+                self.broken = false;
+                self.set(config.unwrap_or_default())
+            }
             Err(err) => {
                 eprintln!("reef: {err}; keeping the recording settings Reef had");
+                self.stop_index_feed();
                 false
             }
         }
+    }
+
+    /// `record.json` does not read: Find's index is not fed, and its history
+    /// not read, until it does.
+    fn stop_index_feed(&mut self) {
+        self.broken = true;
+        if self.builtin.is_some() {
+            eprintln!("reef: Find's index waits until record.json reads, for its redaction");
+        }
+        self.sinks
+            .retain(|sink| sink.config.name != crate::search::SINK);
+    }
+
+    /// Whether Find's index is being fed now.
+    pub fn feeds_index(&self) -> bool {
+        (self.sinks.iter()).any(|sink| sink.config.name == crate::search::SINK)
     }
 
     /// Applies a config: sinks whose settings are unchanged keep running,
@@ -261,6 +414,7 @@ impl Recorder {
             Ok(chain) => chain,
             Err(err) => {
                 eprintln!("reef: record.json: {err}; keeping the recording settings Reef had");
+                self.stop_index_feed();
                 return false;
             }
         };
@@ -268,7 +422,12 @@ impl Recorder {
             .map(|sink| (sink.config.name.clone(), sink))
             .collect();
         let mut restarted = false;
-        for wanted in &config.sinks {
+        // Sinks of its own hear nothing without `follow_all`; Find's index
+        // is followed for in any case, so they are not started then.
+        let own = config.follow_all || self.builtin.is_none();
+        let builtin = self.builtin.clone().filter(|_| !self.broken);
+        let wanted_sinks = (config.sinks.iter().filter(|_| own)).chain(builtin.iter());
+        for wanted in wanted_sinks {
             let sink_chain = match chain.then(&wanted.redact) {
                 Ok(chain) => chain,
                 Err(err) => {
@@ -323,6 +482,13 @@ impl Recorder {
             }
         });
         let cursors = self.load_cursors(&name);
+        if name == crate::search::SINK
+            && let Some(backfill) = &mut self.backfill
+        {
+            for (key, (cursor, _)) in &cursors {
+                backfill.note_existing_live(key, cursor.clone());
+            }
+        }
         Sink {
             config,
             chain,
@@ -385,6 +551,25 @@ impl Recorder {
             if let Err(err) = written {
                 eprintln!("reef: saving {}: {err}", path.display());
             }
+            // Which database the index's cursors are for, and how far along
+            // it was: a cursor is saved only for a batch it took.
+            if sink.config.name == crate::search::SINK
+                && let Some(index) = self.index()
+            {
+                let marker = json!({ "instance": index.instance(), "batches": index.batches() });
+                let path = self.index_marker();
+                let written = (|| -> std::io::Result<()> {
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    let tmp = path.with_extension("json.tmp");
+                    std::fs::write(&tmp, marker.to_string())?;
+                    std::fs::rename(&tmp, &path)
+                })();
+                if let Err(err) = written {
+                    eprintln!("reef: saving {}: {err}", path.display());
+                }
+            }
         }
     }
 
@@ -400,6 +585,16 @@ impl Recorder {
     /// Something happened to an agent: read it soon, or now when `urgent`
     /// (its turn ended).
     pub fn touch(&mut self, key: Key, urgent: bool) {
+        if self.tracks_deletions()
+            && !key.1.is_empty()
+            && !self
+                .gone
+                .as_ref()
+                .is_some_and(|g| g.contains(&key.0, &key.1))
+            && self.seen_agents.insert(key.clone())
+        {
+            self.seen_save_due = true;
+        }
         if !self.following() {
             return;
         }
@@ -559,11 +754,20 @@ impl Recorder {
                 } else {
                     &tail
                 };
+                let mut started_live = None;
                 for sink in &mut self.sinks {
                     if !sink.cursors.contains_key(key) {
+                        if sink.config.name == crate::search::SINK {
+                            started_live = Some(now.clone());
+                        }
                         sink.queue
                             .push_back(Item::Mark(key.clone(), now.clone(), updated.clone()));
                     }
+                }
+                if let Some(cursor) = started_live
+                    && let Some(backfill) = &mut self.backfill
+                {
+                    backfill.live_started(key, cursor);
                 }
                 return restart.then_some(begin);
             }
@@ -624,9 +828,13 @@ impl Recorder {
         if !more {
             follow.backfill.clear();
         }
+        let mut started_live = None;
         for sink in &mut self.sinks {
             let Some((cursor, _)) = sink.cursors.get(key).cloned() else {
                 // A sink new since the last read starts at the end too.
+                if sink.config.name == crate::search::SINK {
+                    started_live = Some(tail.clone());
+                }
                 sink.queue
                     .push_back(Item::Mark(key.clone(), tail.clone(), caught_up.clone()));
                 continue;
@@ -660,6 +868,11 @@ impl Recorder {
             }
             sink.queue
                 .push_back(Item::Mark(key.clone(), end.clone(), caught_up.clone()));
+        }
+        if let Some(cursor) = started_live
+            && let Some(backfill) = &mut self.backfill
+        {
+            backfill.live_started(key, cursor);
         }
         self.trim();
         if more && self.sinks.iter().any(|sink| sink.records >= HIGH_WATER) {
@@ -827,6 +1040,81 @@ impl Recorder {
         checks.retry_at.retain(|key, _| key.0 != host);
         checks.failures.retain(|key, _| key.0 != host);
         checks.archived.retain(|key, _| key.0 != host);
+        self.synced_epoch.remove(host);
+        let before = self.seen_agents.len();
+        self.seen_agents.retain(|key| key.0 != host);
+        if self.seen_agents.len() != before {
+            self.seen_save_due = true;
+        }
+    }
+
+    pub fn tracks_deletions(&self) -> bool {
+        self.following() || self.gone.is_some()
+    }
+
+    pub fn note_seen<'a>(&mut self, host: &str, agents: impl IntoIterator<Item = &'a str>) {
+        for agent in agents {
+            if self.gone.as_ref().is_some_and(|g| g.contains(host, agent)) {
+                continue;
+            }
+            if self
+                .seen_agents
+                .insert((host.to_string(), agent.to_string()))
+            {
+                self.seen_save_due = true;
+            }
+        }
+    }
+
+    pub fn known_agents(&self, host: &str) -> HashSet<Key> {
+        let mut known = self.followed(host);
+        known.extend(self.seen_agents.iter().filter(|key| key.0 == host).cloned());
+        if let Some(backfill) = &self.backfill {
+            known.extend(backfill.keys_for_host(host));
+        }
+        known.retain(|key| {
+            !self
+                .gone
+                .as_ref()
+                .is_some_and(|g| g.contains(&key.0, &key.1))
+        });
+        known
+    }
+
+    pub fn is_epoch_synced(&self, host: &str, epoch: u64) -> bool {
+        self.synced_epoch.get(host) == Some(&epoch)
+    }
+
+    pub fn mark_epoch_synced(&mut self, host: &str, epoch: u64) {
+        self.synced_epoch.insert(host.to_string(), epoch);
+    }
+
+    pub fn save_seen_due(&mut self) -> Option<(PathBuf, BTreeSet<Key>)> {
+        if !self.seen_save_due || self.seen_saving || self.path.is_none() {
+            return None;
+        }
+        if self.seen_retry_at.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        self.seen_save_due = false;
+        self.seen_saving = true;
+        Some((
+            self.data_dir.join("record").join("seen.json"),
+            self.seen_agents.clone(),
+        ))
+    }
+
+    pub fn seen_saved(&mut self, result: Result<(), String>) {
+        self.seen_saving = false;
+        match result {
+            Ok(()) => self.seen_retry_at = None,
+            Err(err) => {
+                let path = self.data_dir.join("record").join("seen.json");
+                eprintln!("reef: saving {}: {err}", path.display());
+                self.seen_save_due = true;
+                self.seen_retry_at = Some(Instant::now() + CHECK_AGAIN);
+            }
+        }
     }
 
     // ---- deleted agents -------------------------------------------------
@@ -834,10 +1122,7 @@ impl Recorder {
     /// Whether a sink has anything for the agent: a cursor, or a read of it
     /// waiting to become one. Only then is there anything to forget.
     fn follows(&self, key: &Key) -> bool {
-        self.sinks.iter().any(|sink| {
-            sink.cursors.contains_key(key)
-                || (sink.queue.iter()).any(|item| matches!(item, Item::Mark(k, ..) if k == key))
-        })
+        self.sinks.iter().any(|sink| sink_knows(sink, key))
     }
 
     /// The agents of `host` any sink has a cursor for.
@@ -853,10 +1138,23 @@ impl Recorder {
     /// listing it when Reef came to look: an agent found archived is then
     /// asked about again, and otherwise not for a while.
     pub fn suspect(&mut self, key: Key, removed: bool) {
-        if !self.following() || !self.follows(&key) {
+        // Find wants to know of every deletion, so a backend that keeps an
+        // agent is not believed, whether or not any sink follows it.
+        let wanted = (self.following() && self.follows(&key)) || self.gone.is_some();
+        if !wanted {
+            return;
+        }
+        if self
+            .gone
+            .as_ref()
+            .is_some_and(|g| g.contains(&key.0, &key.1))
+        {
             return;
         }
         let checks = &mut self.checks;
+        if checks.saving.contains(&key) {
+            return;
+        }
         if removed {
             checks.archived.remove(&key);
         } else if (checks.archived.get(&key)).is_some_and(|at| at.elapsed() < ARCHIVED_FOR) {
@@ -882,6 +1180,18 @@ impl Recorder {
         let now = Instant::now();
         let room = CHECKS.saturating_sub(self.checks.asking.len());
         let checks = &mut self.checks;
+        // A daemon says nothing when an archived agent is deleted: those
+        // found archived a while ago are asked about again.
+        let stale: Vec<Key> = (checks.archived.iter())
+            .filter(|(_, at)| at.elapsed() >= ARCHIVED_FOR)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stale {
+            checks.archived.remove(&key);
+            if !checks.asking.contains(&key) && checks.queued.insert(key.clone()) {
+                checks.waiting.push_back(key);
+            }
+        }
         let mut due = Vec::new();
         for _ in 0..checks.waiting.len() {
             if due.len() >= room {
@@ -948,16 +1258,50 @@ impl Recorder {
         }
     }
 
-    /// An agent the daemon says is gone for good: each sink that has a
-    /// cursor for it is told to forget it, and drops the cursor once it has
-    /// taken the record. Agents on hosts a sink does not take only lose the
-    /// cursor.
+    /// An agent the daemon says is gone for good. Find keeps it as deleted
+    /// first, on disk and off this task; once that is done the sinks are
+    /// told ([`Self::forgotten`]). Kept it could not be, it is asked about
+    /// again later, and nothing is forgotten yet.
     fn deleted(&mut self, key: &Key) {
+        let Some(gone) = self.gone.clone() else {
+            return self.forgotten(key, Ok(()));
+        };
+        if !self.checks.saving.insert(key.clone()) {
+            return;
+        }
+        let apply = self.apply.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let saving = key.clone();
+            let saved = tokio::task::spawn_blocking(move || gone.insert(&saving.0, &saving.1))
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()));
+            let _ = apply.send(Box::new(move |up: &mut crate::upstream::Upstream| {
+                up.record.forgotten(&key, saved)
+            }));
+        });
+    }
+
+    /// An agent found deleted, once Find has kept it so in memory: each
+    /// sink that has anything for it is told to forget it immediately, and any
+    /// failed tombstone write is retried on disk.
+    pub fn forgotten(&mut self, key: &Key, saved: Result<(), String>) {
+        self.checks.saving.remove(key);
+        let saved_ok = saved.is_ok();
+        if let Err(err) = saved {
+            eprintln!(
+                "reef: keeping {}/{} as deleted for Find: {err}; will retry saving",
+                key.0, key.1
+            );
+            if self.gone.as_ref().is_some_and(|g| g.unreadable().is_none()) {
+                self.gone_retry_at = Some(Instant::now() + CHECK_AGAIN);
+            }
+        }
         let (host, agent) = key;
         for sink in &mut self.sinks {
-            let known = sink.cursors.contains_key(key)
-                || (sink.queue.iter()).any(|item| matches!(item, Item::Mark(k, ..) if k == key));
-            if !known {
+            // A cursor, a read waiting to become one, or one in flight: the
+            // `forget` goes after it.
+            if !sink_knows(sink, key) {
                 continue;
             }
             let taken = sink.config.hosts.is_empty() || sink.config.hosts.contains(host);
@@ -975,7 +1319,85 @@ impl Recorder {
         self.checks.archived.remove(key);
         self.checks.failures.remove(key);
         self.agents.remove(key);
+        // Keep the agent in `seen` until its tombstone is on disk so a crash
+        // or restart after a failed write does not lose the deletion.
+        if saved_ok {
+            if self.seen_agents.remove(key) {
+                self.seen_save_due = true;
+            }
+            self.prune_persisted_seen();
+        }
+        if let Some(backfill) = &mut self.backfill {
+            backfill.forget(key);
+        }
     }
+
+    fn prune_persisted_seen(&mut self) {
+        let Some(gone) = self.gone.as_ref().filter(|g| !g.dirty()) else {
+            return;
+        };
+        let before = self.seen_agents.len();
+        self.seen_agents.retain(|k| !gone.contains(&k.0, &k.1));
+        if self.seen_agents.len() != before {
+            self.seen_save_due = true;
+        }
+    }
+
+    pub fn flush_gone_due(&mut self) -> Option<std::sync::Arc<crate::search::Gone>> {
+        let gone = self.gone.as_ref()?;
+        if self.gone_flushing || !gone.dirty() || gone.unreadable().is_some() {
+            return None;
+        }
+        if self.gone_retry_at.is_some_and(|at| Instant::now() < at) {
+            return None;
+        }
+        self.gone_flushing = true;
+        Some(gone.clone())
+    }
+
+    pub fn gone_flushed(&mut self, result: Result<(), String>) {
+        self.gone_flushing = false;
+        match result {
+            Ok(()) => {
+                self.gone_retry_at = None;
+                self.prune_persisted_seen();
+            }
+            Err(err) => {
+                eprintln!("reef: saving Find's deleted-agents list: {err}; will retry");
+                self.gone_retry_at = Some(Instant::now() + CHECK_AGAIN);
+            }
+        }
+    }
+}
+
+pub fn write_seen(path: &Path, agents: &BTreeSet<Key>) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    }
+    let bytes = serde_json::to_vec_pretty(agents).map_err(|err| err.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    })();
+    written.map_err(|err| format!("{}: {err}", temporary.display()))?;
+    std::fs::rename(&temporary, path).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// Whether a sink has anything for an agent: a cursor, or a read of it
+/// queued or in flight, which would become one.
+fn sink_knows(sink: &Sink, key: &Key) -> bool {
+    let mark = |item: &Item| matches!(item, Item::Mark(k, ..) if k == key);
+    sink.cursors.contains_key(key)
+        || sink.queue.iter().any(mark)
+        || (sink.inflight.as_ref()).is_some_and(|(_, items)| items.iter().any(mark))
 }
 
 /// Takes a sink to `cursor` on an agent. Within an epoch a cursor only goes
@@ -1418,6 +1840,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_archived_agent_is_asked_about_again_in_time() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        assert_eq!(ask(&mut rec), Read::Tail);
+        assert_eq!(feed(&mut rec, page(2..=2, 1, 2, false)), None);
+        take(&mut rec, "log");
+        rec.suspect(key(), true);
+        assert_eq!(rec.checks_due(), [key()]);
+        rec.checked(&key(), Ok(false));
+        assert!(rec.checks_due().is_empty());
+        // An hour on, with no word from the daemon, it is asked again: a
+        // daemon says nothing when an archived agent is deleted.
+        let long_ago = Instant::now() - ARCHIVED_FOR;
+        rec.checks.archived.insert(key(), long_ago);
+        assert_eq!(rec.checks_due(), [key()]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_deleted_while_its_first_read_is_in_flight_is_forgotten() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        assert_eq!(ask(&mut rec), Read::Tail);
+        assert_eq!(feed(&mut rec, page(2..=2, 1, 2, false)), None);
+        // The read's mark is out to the sink, not yet a cursor.
+        let sink = &mut rec.sinks[0];
+        let items: Vec<Item> = sink.queue.drain(..).collect();
+        sink.inflight = Some((1, items));
+        assert!(cursor_of(&rec, "log").is_none());
+        rec.suspect(key(), true);
+        assert_eq!(rec.checks_due(), [key()], "it is followed");
+        rec.checked(&key(), Ok(true));
+        let sink = &rec.sinks[0];
+        assert!(
+            sink.queue
+                .iter()
+                .any(|item| matches!(item, Item::Forget(..))),
+            "told after the mark lands"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_is_not_fed_while_record_json_does_not_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "reef-record-broken-{}",
+            crate::config::new_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(config::FILE);
+        std::fs::write(
+            &file,
+            r#"{ "redact": { "patterns": [ { "name": "x", "regex": "(" } ] } }"#,
+        )
+        .unwrap();
+        let (apply, _) = mpsc::unbounded_channel();
+        let mut rec = Recorder::new(Some(&dir), apply);
+        let gone = std::sync::Arc::new(crate::search::Gone::default());
+        let index = crate::search::Index::open(None, Default::default(), gone.clone()).unwrap();
+        let sink = SinkConfig {
+            name: crate::search::SINK.into(),
+            kind: config::SinkKind::Index(crate::search::IndexSink(std::sync::Arc::new(index))),
+            ..sink("x", Begin::Now)
+        };
+        rec.feed_search(Some(sink), None, gone);
+        assert!(
+            !rec.feeds_index(),
+            "not with weaker scrubbing than the file asks"
+        );
+        // Fixed: fed, with the file's own rules.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            &file,
+            r#"{ "redact": { "patterns": [ { "name": "x", "regex": "CUS-[0-9]+" } ] } }"#,
+        )
+        .unwrap();
+        assert!(rec.reload());
+        assert!(rec.feeds_index());
+        let mut record = json!({ "text": "for CUS-123456", "body": "for CUS-123456" });
+        assert!(
+            rec.chain_of(crate::search::SINK)
+                .unwrap()
+                .apply(&mut record)
+        );
+        assert!(
+            !record["body"].as_str().unwrap().contains("CUS-1"),
+            "{record}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_index_cursors_of_another_database_are_thrown_away() {
+        let dir = std::env::temp_dir().join(format!(
+            "reef-record-instance-{}",
+            crate::config::new_token().unwrap()
+        ));
+        std::fs::create_dir_all(dir.join("record")).unwrap();
+        let cursors = dir
+            .join("record")
+            .join(format!("{}.json", crate::search::SINK));
+        let saved = r#"[{"host":"box","agent":"a1","epoch":"e1","seq":9}]"#;
+        let feed = |marker: Option<Value>| {
+            std::fs::write(&cursors, saved).unwrap();
+            let path = dir
+                .join("record")
+                .join(format!("{}.db.json", crate::search::SINK));
+            match marker {
+                Some(marker) => std::fs::write(&path, marker.to_string()).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            let (apply, _) = mpsc::unbounded_channel();
+            let mut rec = Recorder::new(Some(&dir), apply);
+            let gone = std::sync::Arc::new(crate::search::Gone::default());
+            let index = crate::search::Index::open(None, Default::default(), gone.clone()).unwrap();
+            let instance = index.instance().to_string();
+            let sink = SinkConfig {
+                name: crate::search::SINK.into(),
+                kind: config::SinkKind::Index(crate::search::IndexSink(std::sync::Arc::new(index))),
+                ..sink("x", Begin::Now)
+            };
+            (rec.index_marker(), instance, {
+                rec.feed_search(Some(sink), None, gone);
+                cursors.exists()
+            })
+        };
+        // No marker, another database's, or one further along: thrown away.
+        assert!(!feed(None).2);
+        assert!(!feed(Some(json!({ "instance": "other", "batches": 0 }))).2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn checks_are_paced_retried_and_only_for_agents_a_sink_follows() {
         let mut rec = recorder(vec![sink("log", Begin::Now)]);
         let keys: Vec<Key> = (0..9)
@@ -1487,5 +2040,104 @@ mod tests {
         ] {
             assert!(is_gone(&unsure, "a1").is_err(), "{unsure}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_tombstone_write_keeps_the_agent_in_seen_until_saved() {
+        let dir = std::env::temp_dir().join(format!(
+            "reef-record-tombstone-{}",
+            crate::config::new_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone_path = dir.join("search").join(crate::search::gone::FILE);
+        let gone = std::sync::Arc::new(crate::search::Gone::load(Some(gone_path.clone())));
+        let (apply, _) = mpsc::unbounded_channel();
+        let mut rec = Recorder::new(Some(&dir), apply.clone());
+        rec.feed_search(None, None, gone.clone());
+        rec.note_seen("box", ["agt_1"]);
+        let (path, agents) = rec.save_seen_due().unwrap();
+        write_seen(&path, &agents).unwrap();
+        rec.seen_saved(Ok(()));
+
+        // Blocking the tombstone temp path simulates a failing tombstone write.
+        let tmp = gone_path.with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let saved = gone.insert("box", "agt_1");
+        assert!(saved.is_err());
+        let key = ("box".to_string(), "agt_1".to_string());
+        rec.forgotten(&key, saved);
+
+        assert!(rec.seen_agents.contains(&key));
+        assert!(gone.contains("box", "agt_1"));
+
+        // Across a restart before the retry succeeds, `seen.json` still knows it.
+        if let Some((path, agents)) = rec.save_seen_due() {
+            write_seen(&path, &agents).unwrap();
+            rec.seen_saved(Ok(()));
+        }
+        let restarted_gone =
+            std::sync::Arc::new(crate::search::Gone::load(Some(gone_path.clone())));
+        assert!(!restarted_gone.contains("box", "agt_1"));
+        let mut restarted = Recorder::new(Some(&dir), apply);
+        restarted.feed_search(None, None, restarted_gone);
+        assert!(restarted.known_agents("box").contains(&key));
+
+        // Once the tombstone flush succeeds, `seen` drops it and marks a save due.
+        std::fs::remove_dir_all(&tmp).unwrap();
+        let flushed = gone.flush();
+        assert!(flushed.is_ok(), "{flushed:?}");
+        rec.gone_flushed(flushed);
+        assert!(!rec.seen_agents.contains(&key));
+        assert!(rec.seen_save_due);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn seen_is_only_saved_when_changed_and_tracks_live_touches() {
+        let dir = std::env::temp_dir().join(format!(
+            "reef-record-seen-{}",
+            crate::config::new_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gone = std::sync::Arc::new(crate::search::Gone::default());
+        let (apply, _) = mpsc::unbounded_channel();
+        let mut rec = Recorder::new(Some(&dir), apply.clone());
+        rec.feed_search(None, None, gone);
+
+        // Nothing changed yet: no save due.
+        assert!(rec.save_seen_due().is_none());
+
+        // Live touch when recording is off still tracks new agents in `seen`.
+        rec.touch(("box".into(), "agt_1".into()), false);
+        let (path, agents) = rec.save_seen_due().expect("save due after new agent");
+        assert!(agents.contains(&("box".into(), "agt_1".into())));
+
+        // While a save is in flight, a second new agent queues another save after it finishes.
+        assert!(rec.save_seen_due().is_none());
+        rec.touch(("box".into(), "agt_2".into()), false);
+        write_seen(&path, &agents).unwrap();
+        rec.seen_saved(Ok(()));
+
+        let (path2, agents2) = rec.save_seen_due().expect("follow-up save due");
+        assert_eq!(agents2.len(), 2);
+        write_seen(&path2, &agents2).unwrap();
+        rec.seen_saved(Ok(()));
+        assert!(rec.save_seen_due().is_none());
+
+        // Touching an already-seen agent does not mark a save due.
+        rec.touch(("box".into(), "agt_1".into()), false);
+        assert!(rec.save_seen_due().is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path2).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let reloaded = Recorder::new(Some(&dir), apply);
+        assert_eq!(reloaded.seen_agents.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

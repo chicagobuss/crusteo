@@ -29,6 +29,7 @@ fn summary(tl: &Timeline) -> Vec<String> {
             ItemKind::Todo { items, .. } => format!("todo:{}", items.len()),
             ItemKind::Notification { message, .. } => format!("note:{message}"),
             ItemKind::Compaction { .. } => "compaction".into(),
+            ItemKind::ProviderSwitch { from, to, .. } => format!("switch:{from}:{to}"),
         })
         .collect()
 }

@@ -3,14 +3,19 @@
 //! directory reads with subscriptions, timeline subscriptions and paged
 //! timeline reads, a providers snapshot, pushes the caller makes, and the
 //! writes Reef's actions send (permission answers, cancel, send,
-//! archive, create, delete, label assignments), which it records whole.
+//! archive, create, delete, label assignments, and model, effort and
+//! mode changes), which it records whole.
 //! Given usage reports, it says it has usage sources and
 //! answers `usage.list_reports.request` as a daemon does: one update per
 //! report, then the response. It answers any other request with
 //! `rpc_error` and records that too, so a test can prove exactly what the
 //! Reef sent. Told to, it has Paseo 0.12's background workspaces: it says
 //! so in `server_info`, and leaves them and their agents out of reads and
-//! pushes for a client that does not send `includeBackground`.
+//! pushes for a client that does not send `includeBackground`. Told to, it
+//! keeps Paseo 0.19's host queue: a send to a running agent with
+//! `activeTurnBehavior: "queue"` waits there, `agent.queue.sync`,
+//! `promote` and `withdraw` serve it with `agent.queue.update`s, and a
+//! turn's end sends the first waiting message.
 //! [`FakeFeed`] is a usage feed to go with it.
 
 use std::collections::{BTreeMap, HashMap};
@@ -37,8 +42,20 @@ struct Socket {
     workspaces_sub: Option<String>,
     events_sub: Option<String>,
     timeline_subs: Vec<(String, Vec<String>)>,
+    /// Queue subscriptions: id and whose queue.
+    queue_subs: Vec<(String, String)>,
     /// The directory subscriptions asked for background workspaces.
     include_background: bool,
+}
+
+/// An agent's queue as Paseo 0.19.1's host keeps it: its messages in
+/// order (each a `QueuedAgentMessagePayload`), and the sequence of its
+/// last change.
+#[derive(Default)]
+struct HostQueue {
+    items: Vec<Value>,
+    head: u64,
+    next_item: u64,
 }
 
 #[derive(Default)]
@@ -66,8 +83,13 @@ struct State {
     clients: Vec<String>,
     /// Sends to refuse next, as a busy daemon would.
     fail_sends: usize,
+    /// Model, effort and mode changes to refuse next.
+    fail_settings: usize,
     /// Hold replies to sends until released, as a slow daemon would.
     hold_sends: bool,
+    /// `fetch_agent_request` is recorded and not answered, so the caller
+    /// times out. A host whose link is up but does not answer one agent.
+    hold_agent_fetches: bool,
     held: Vec<(mpsc::UnboundedSender<String>, String)>,
     /// Usage reports, as `usage.list_reports.update` payloads carry them;
     /// None for a daemon without usage sources.
@@ -78,6 +100,32 @@ struct State {
     created: u64,
     /// Advertises `backgroundWorkspaces` and hides them unless asked.
     background_workspaces: bool,
+    /// Advertises Paseo 0.19's `providerSwitching` and serves the switch.
+    provider_switching: bool,
+    /// Advertises Paseo 0.19's `agentMessageQueue`: a send with
+    /// `activeTurnBehavior: "queue"` to a running agent waits in its queue,
+    /// served by `agent.queue.*`, and goes when the turn ends.
+    message_queue: bool,
+    /// By agent id.
+    queues: HashMap<String, HostQueue>,
+    /// Queue syncs to refuse next (`rpc_error`), as a busy host would.
+    fail_queue_syncs: usize,
+    /// The error the next queue sync answers with, as for an archived agent.
+    refuse_queue_sync: Option<String>,
+    /// The next queue sync is answered with changes up to a head older than
+    /// the cursor it was asked from, as an overtaken answer is.
+    stale_queue_sync: bool,
+    /// Updates on subscriptions nobody has, sent as the next queue sync is
+    /// answered, before it.
+    junk_during_sync: usize,
+    /// The next change to a queue skips a sequence number, as a missed
+    /// update leaves it.
+    gap_next_change: bool,
+    /// A message queued for an agent as the next sync of its queue is
+    /// answered, its update sent first: the order a client can see them in.
+    queue_during_sync: Option<(String, String, String)>,
+    /// New connections are dropped, and the ones already open are closed.
+    reject: bool,
     /// The directory reads received, whole.
     directory_reads: Vec<Value>,
     /// Image files on the host by path, mime type and base64, as
@@ -151,6 +199,16 @@ impl FakeDaemon {
         }
     }
 
+    /// Drops every connection and refuses new ones, so a host stays down
+    /// while its client redials.
+    pub fn disconnect(&self) {
+        let mut state = self.lock();
+        state.reject = true;
+        for socket in state.sockets.values_mut() {
+            socket.tx = None;
+        }
+    }
+
     /// Defines a label and its colour, as Paseo's label list has it.
     pub fn add_label(&self, name: &str, color: &str) {
         let mut state = self.lock();
@@ -170,6 +228,18 @@ impl FakeDaemon {
         let id = agent["id"].as_str().unwrap_or_default().to_string();
         state.agents.insert(id, agent.clone());
         push_agent(&state, &agent);
+    }
+
+    /// Keeps `agent` without telling sockets that watch the directory, as a
+    /// push the link has not delivered yet.
+    pub fn keep_agent(&self, agent: Value) {
+        let id = agent["id"].as_str().unwrap_or_default().to_string();
+        self.lock().agents.insert(id, agent);
+    }
+
+    /// When on, `fetch_agent_request` is recorded and not answered.
+    pub fn hold_agent_fetches(&self, on: bool) {
+        self.lock().hold_agent_fetches = on;
     }
 
     /// Changes some fields of an agent and pushes the result.
@@ -220,6 +290,66 @@ impl FakeDaemon {
         self.lock().background_workspaces = on;
     }
 
+    /// Makes it a Paseo 0.19 daemon that switches a chat's provider. Set
+    /// before Reef connects, as the feature is in the hello's answer.
+    pub fn set_provider_switching(&self, on: bool) {
+        self.lock().provider_switching = on;
+    }
+
+    /// Makes it a Paseo 0.19 daemon that keeps agents' queues. Set before
+    /// Reef connects, as the feature is in the hello's answer.
+    pub fn set_message_queue(&self, on: bool) {
+        self.lock().message_queue = on;
+    }
+
+    /// Puts a message in an agent's queue, as one sent from elsewhere
+    /// (another agent, `sender` being its `QueuedMessageSender`).
+    pub fn enqueue(&self, agent: &str, id: &str, text: &str, sender: Value) {
+        enqueue(&mut self.lock(), agent, id, text, sender);
+    }
+
+    /// Refuses the next `count` queue syncs.
+    pub fn fail_next_queue_syncs(&self, count: usize) {
+        self.lock().fail_queue_syncs = count;
+    }
+
+    /// Answers the next queue sync with `error`.
+    pub fn refuse_next_queue_sync(&self, error: &str) {
+        self.lock().refuse_queue_sync = Some(error.into());
+    }
+
+    /// Answers the next queue sync with stale changes.
+    pub fn stale_next_queue_sync(&self) {
+        self.lock().stale_queue_sync = true;
+    }
+
+    /// Sends `count` updates on unknown subscriptions as the next queue
+    /// sync is answered, before its answer.
+    pub fn junk_during_next_queue_sync(&self, count: usize) {
+        self.lock().junk_during_sync = count;
+    }
+
+    /// The next queue change skips a sequence number.
+    pub fn gap_next_queue_change(&self) {
+        self.lock().gap_next_change = true;
+    }
+
+    /// Queues a message (by `id`, with `text`) for `agent` as the next sync
+    /// of its queue is answered: the answer has the queue before it, and
+    /// its update goes out before the answer.
+    pub fn queue_during_next_sync(&self, agent: &str, id: &str, text: &str) {
+        self.lock().queue_during_sync = Some((agent.into(), id.into(), text.into()));
+    }
+
+    /// The texts waiting in an agent's queue, in order.
+    pub fn queued(&self, agent: &str) -> Vec<String> {
+        let state = self.lock();
+        let items = state.queues.get(agent).map(|q| q.items.clone());
+        (items.into_iter().flatten())
+            .map(|item| item["text"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
     /// The `fetch_workspaces_request`s and `fetch_agents_request`s received.
     pub fn directory_reads(&self) -> Vec<Value> {
         self.lock().directory_reads.clone()
@@ -267,6 +397,12 @@ impl FakeDaemon {
     /// Refuses the next `count` sends (`accepted: false`).
     pub fn fail_next_sends(&self, count: usize) {
         self.lock().fail_sends = count;
+    }
+
+    /// Refuses the next `count` model, effort or mode changes
+    /// (`accepted: false`).
+    pub fn fail_next_settings(&self, count: usize) {
+        self.lock().fail_settings = count;
     }
 
     /// While on, replies to sends wait until [`Self::release_sends`]; the
@@ -326,6 +462,13 @@ impl FakeDaemon {
             json!({"status": "idle", "activeTurn": null, "updatedAt": at,
                    "requiresAttention": true, "attentionReason": "finished", "attentionTimestamp": at}),
         );
+        // What waits in its queue goes next, the first message first.
+        let next = (state.queues.get(agent)).and_then(|q| q.items.first().cloned());
+        if let Some(next) = next {
+            let id = next["id"].as_str().unwrap_or_default().to_string();
+            dequeue(&mut state, agent, std::slice::from_ref(&id));
+            start_with(&mut state, agent, at, &next);
+        }
     }
 
     /// Adds a row to an agent's timeline without telling anyone, as
@@ -359,6 +502,9 @@ impl FakeDaemon {
     }
 
     async fn serve(self, stream: tokio::net::TcpStream) {
+        if self.lock().reject {
+            return;
+        }
         let Ok(socket) = tokio_tungstenite::accept_async(stream).await else {
             return;
         };
@@ -366,6 +512,9 @@ impl FakeDaemon {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let id = {
             let mut state = self.lock();
+            if state.reject {
+                return;
+            }
             state.next_socket += 1;
             let id = state.next_socket;
             state.sockets.insert(
@@ -411,7 +560,9 @@ impl FakeDaemon {
                                 "version": "0.11.2-fake",
                                 "features": {"ownedSubscriptions": true, "workspaceLabels": true,
                                              "usageSources": state.usage_reports.is_some(),
-                                             "backgroundWorkspaces": state.background_workspaces},
+                                             "backgroundWorkspaces": state.background_workspaces,
+                                             "providerSwitching": state.provider_switching,
+                                             "agentMessageQueue": state.message_queue},
                             }})),
                         ))
                     }
@@ -429,9 +580,10 @@ impl FakeDaemon {
                             }
                         }
                         let reply = session(handle(&mut state, id, &value["message"]));
-                        if state.hold_sends
-                            && value["message"]["type"] == "send_agent_message_request"
-                        {
+                        let kind = value["message"]["type"].as_str();
+                        if state.hold_agent_fetches && kind == Some("fetch_agent_request") {
+                            None
+                        } else if state.hold_sends && kind == Some("send_agent_message_request") {
                             state.held.push((tx, reply));
                             None
                         } else {
@@ -682,29 +834,68 @@ fn write(state: &mut State, message: &Value) -> Option<(&'static str, Value)> {
                 ));
             }
             let running = state.agents.get(&agent)?["status"] == "running";
-            if !running {
-                state.next_turn += 1;
-                let turn = format!("foreground-turn-{}", 100 + state.next_turn);
-                state.turns.insert(agent.clone(), turn.clone());
-                let event = json!({"type": "turn_started", "provider": "claude", "turnId": turn});
-                push_stream(state, &agent, event, &now, None);
-            }
-            let turn = state.turns.get(&agent).cloned().unwrap_or_default();
             let id = message["messageId"].clone();
-            let mut item = json!({"type": "user_message", "text": message["text"], "messageId": id, "clientMessageId": id});
-            if message["images"].is_array() {
-                item["images"] = message["images"].clone();
+            // Mid-turn, a queue host keeps it for after the turn, and answers
+            // with its receipt (`send_agent_message_response`, Paseo 0.19.1).
+            if running && state.message_queue && message["activeTurnBehavior"] == "queue" {
+                let sender = json!({"kind": "user"});
+                let text = message["text"].as_str().unwrap_or_default();
+                enqueue(state, &agent, id.as_str().unwrap_or_default(), text, sender);
+                return Some((
+                    "send_agent_message_response",
+                    json!({ "agentId": agent, "accepted": true, "error": null,
+                            "deliveryStatus": "queued", "messageId": id,
+                            "activeTurnBehavior": "queue",
+                            "guidance": "Queued until the running turn ends." }),
+                ));
             }
-            stream_row(state, &agent, &turn, &now, item);
-            patch_agent(
-                state,
-                &agent,
-                json!({ "status": "running", "updatedAt": now,
-                        "activeTurn": { "turnId": turn, "startedAt": now } }),
-            );
+            start_with(state, &agent, &now, message);
             Some((
                 "send_agent_message_response",
                 json!({ "agentId": agent, "accepted": true, "error": null }),
+            ))
+        }
+        // Sends a queued message into the running turn now, with what waits
+        // before it (Paseo 0.19.1's promote, as a steer).
+        "agent.queue.promote.request" => {
+            state.agents.get(&agent)?;
+            let id = message["messageId"].as_str().unwrap_or_default();
+            let queue = state.queues.get(&agent);
+            let found = queue.and_then(|q| q.items.iter().position(|item| item["id"] == id));
+            let Some(at) = found else {
+                return Some((
+                    "agent.queue.promote.response",
+                    json!({ "agentId": agent, "messageId": id, "promoted": false,
+                            "reason": "not_found", "error": null }),
+                ));
+            };
+            let taken: Vec<Value> = state.queues[&agent].items[..=at].to_vec();
+            let ids: Vec<String> = (taken.iter())
+                .filter_map(|item| item["id"].as_str().map(str::to_string))
+                .collect();
+            dequeue(state, &agent, &ids);
+            for item in taken {
+                start_with(state, &agent, &now, &item);
+            }
+            Some((
+                "agent.queue.promote.response",
+                json!({ "agentId": agent, "messageId": id, "promoted": true,
+                        "reason": null, "error": null }),
+            ))
+        }
+        "agent.queue.withdraw.request" => {
+            state.agents.get(&agent)?;
+            let id = message["messageId"].as_str().unwrap_or_default();
+            let queue = state.queues.get(&agent);
+            let item = queue.and_then(|q| q.items.iter().find(|item| item["id"] == id).cloned());
+            if item.is_some() {
+                dequeue(state, &agent, &[id.to_string()]);
+            }
+            Some((
+                "agent.queue.withdraw.response",
+                json!({ "agentId": agent, "messageId": id, "withdrawn": item.is_some(),
+                        "item": item, "error": null,
+                        "reason": if item.is_some() { Value::Null } else { json!("not_found") } }),
             ))
         }
         "archive_agent_request" => {
@@ -756,6 +947,49 @@ fn write(state: &mut State, message: &Value) -> Option<(&'static str, Value)> {
                 json!({ "agentId": agent, "accepted": true, "error": null }),
             ))
         }
+        "set_agent_model_request" | "set_agent_thinking_request" | "set_agent_mode_request" => {
+            state.agents.get(&agent)?;
+            let reply = match message["type"].as_str() {
+                Some("set_agent_model_request") => "set_agent_model_response",
+                Some("set_agent_thinking_request") => "set_agent_thinking_response",
+                _ => "set_agent_mode_response",
+            };
+            if state.fail_settings > 0 {
+                state.fail_settings -= 1;
+                return Some((
+                    reply,
+                    json!({ "agentId": agent, "accepted": false, "error": "declined" }),
+                ));
+            }
+            let mut fields = json!({ "updatedAt": now });
+            match message["type"].as_str() {
+                Some("set_agent_model_request") => fields["model"] = message["modelId"].clone(),
+                Some("set_agent_thinking_request") => {
+                    fields["thinkingOptionId"] = message["thinkingOptionId"].clone();
+                    fields["effectiveThinkingOptionId"] = message["thinkingOptionId"].clone();
+                }
+                _ => fields["currentModeId"] = message["modeId"].clone(),
+            }
+            patch_agent(state, &agent, fields);
+            Some((
+                reply,
+                json!({ "agentId": agent, "accepted": true, "error": null }),
+            ))
+        }
+        // Paseo 0.19: the agent runs on another provider from here.
+        "agent.provider.switch.request" => {
+            state.agents.get(&agent)?;
+            patch_agent(
+                state,
+                &agent,
+                json!({ "updatedAt": now, "provider": message["provider"].clone(),
+                        "model": message["model"].clone() }),
+            );
+            Some((
+                "agent.provider.switch.response",
+                json!({ "agentId": agent, "accepted": true, "error": null }),
+            ))
+        }
         "delete_agent_request" => {
             state.agents.remove(&agent)?;
             state.timelines.remove(&agent);
@@ -784,6 +1018,102 @@ fn write(state: &mut State, message: &Value) -> Option<(&'static str, Value)> {
         }
         _ => None,
     }
+}
+
+/// A user message into the agent's turn: a new turn when it is idle, its
+/// running one otherwise. `message` is a send, or a queued message (whose
+/// `id` is its message id).
+fn start_with(state: &mut State, agent: &str, at: &str, message: &Value) {
+    let (text, images) = (&message["text"], &message["images"]);
+    let id = (message.get("messageId")).unwrap_or(&message["id"]).clone();
+    let running = (state.agents.get(agent)).is_some_and(|a| a["status"] == "running");
+    if !running {
+        state.next_turn += 1;
+        let turn = format!("foreground-turn-{}", 100 + state.next_turn);
+        state.turns.insert(agent.to_string(), turn.clone());
+        let event = json!({"type": "turn_started", "provider": "claude", "turnId": turn});
+        push_stream(state, agent, event, at, None);
+    }
+    let turn = state.turns.get(agent).cloned().unwrap_or_default();
+    let mut item =
+        json!({"type": "user_message", "text": text, "messageId": id, "clientMessageId": id});
+    if images.is_array() {
+        item["images"] = images.clone();
+    }
+    stream_row(state, agent, &turn, at, item);
+    patch_agent(
+        state,
+        agent,
+        json!({ "status": "running", "updatedAt": at,
+                "activeTurn": { "turnId": turn, "startedAt": at } }),
+    );
+}
+
+/// The queue's epoch, which a fake keeps for its life.
+fn queue_epoch(state: &State) -> String {
+    format!("queue-{}", state.server_id)
+}
+
+/// Adds a message to an agent's queue and tells its subscribers.
+fn enqueue(state: &mut State, agent: &str, id: &str, text: &str, sender: Value) {
+    let gap = std::mem::take(&mut state.gap_next_change);
+    let queue = state.queues.entry(agent.to_string()).or_default();
+    queue.next_item += 1;
+    queue.head += if gap { 2 } else { 1 };
+    let item = json!({"id": id, "seq": queue.next_item, "enqueuedAt": fleet::clock::now_iso(),
+                      "text": text, "sender": sender, "held": false, "state": "queued"});
+    queue.items.push(item.clone());
+    let head = queue.head;
+    let event = json!({"upserts": [{"seq": head, "value": item}], "removals": []});
+    push_queue(state, agent, head, event);
+}
+
+/// Takes messages out of an agent's queue, one change for them all.
+fn dequeue(state: &mut State, agent: &str, ids: &[String]) {
+    let Some(queue) = state.queues.get_mut(agent) else {
+        return;
+    };
+    let gone = |item: &Value| ids.iter().any(|id| item["id"] == id.as_str());
+    queue.items.retain(|item| !gone(item));
+    queue.head += 1;
+    let head = queue.head;
+    let removals: Vec<Value> = (ids.iter())
+        .map(|id| json!({"id": id, "seq": head}))
+        .collect();
+    let event = json!({"upserts": [], "removals": removals});
+    push_queue(state, agent, head, event);
+}
+
+/// An `agent.queue.update` to each subscriber of `agent`'s queue.
+fn push_queue(state: &State, agent: &str, head: u64, event: Value) {
+    let epoch = queue_epoch(state);
+    for socket in state.sockets.values() {
+        let Some(tx) = &socket.tx else { continue };
+        for (sub, of) in &socket.queue_subs {
+            if of == agent {
+                let _ = tx.send(session(json!({"type": "agent.queue.update", "payload": {
+                    "subscriptionId": sub, "epoch": epoch, "prevSeq": head - 1, "seq": head,
+                    "event": event,
+                }})));
+            }
+        }
+    }
+}
+
+/// `agent.queue.sync.response`: always a snapshot, as a host that kept no
+/// history answers.
+fn queue_snapshot(state: &State, agent: &str) -> Value {
+    let queue = state.queues.get(agent);
+    let items: Vec<Value> = (queue.iter().flat_map(|q| q.items.iter()))
+        .map(|item| json!({"seq": item["seq"], "value": item}))
+        .collect();
+    let head = queue.map_or(0, |q| q.head);
+    json!({
+        "sync": {"mode": "snapshot", "epoch": queue_epoch(state), "headSeq": head,
+                 "reason": "no_cursor"},
+        "snapshot": {"items": items, "meta": {"held": false}},
+        "error": null,
+    })
 }
 
 fn project_of(state: &State, agent: &Value) -> Value {
@@ -898,6 +1228,7 @@ fn handle(state: &mut State, socket: u64, message: &Value) -> Value {
             let released = message["subscriptionId"].as_str().unwrap_or_default();
             if let Some(s) = state.sockets.get_mut(&socket) {
                 s.timeline_subs.retain(|(id, _)| id != released);
+                s.queue_subs.retain(|(id, _)| id != released);
             }
             reply(
                 "subscription.release.response",
@@ -933,6 +1264,9 @@ fn handle(state: &mut State, socket: u64, message: &Value) -> Value {
         | "agent.create.request"
         | "delete_agent_request"
         | "update_agent_request"
+        | "set_agent_model_request"
+        | "set_agent_thinking_request"
+        | "set_agent_mode_request"
         | "workspace.label.assignment.set.request" => match write(state, message) {
             Some((reply_kind, payload)) => {
                 state.writes.push(message.clone());
@@ -943,6 +1277,82 @@ fn handle(state: &mut State, socket: u64, message: &Value) -> Value {
                 json!({ "requestType": kind, "error": "no such agent", "code": "not_found" }),
             ),
         },
+        // An agent's queue, with a subscription to its changes.
+        "agent.queue.sync.request" if state.message_queue => {
+            let agent = message["args"]["agentId"].as_str().unwrap_or_default();
+            if state.fail_queue_syncs > 0 {
+                state.fail_queue_syncs -= 1;
+                return reply(
+                    "rpc_error",
+                    json!({ "requestType": kind, "error": "busy", "code": "unavailable" }),
+                );
+            }
+            let refused = state.refuse_queue_sync.take();
+            let error = match state.agents.get(agent) {
+                _ if refused.is_some() => refused,
+                None => Some(format!("Unknown agent '{agent}'")),
+                Some(found) if !found["archivedAt"].is_null() => {
+                    Some(format!("Agent is archived: {agent}"))
+                }
+                Some(_) => None,
+            };
+            if let Some(error) = error {
+                return reply("agent.queue.sync.response", json!({ "error": error }));
+            }
+            let mut payload = queue_snapshot(state, agent);
+            if message.get("subscribe").is_some() {
+                payload["subscriptionId"] = json!(sub);
+                if let Some(s) = state.sockets.get_mut(&socket) {
+                    s.queue_subs.push((sub.clone(), agent.to_string()));
+                }
+            }
+            let during = (state.queue_during_sync.take()).filter(|(of, ..)| of == agent);
+            if let Some((_, id, text)) = during {
+                enqueue(state, agent, &id, &text, json!({"kind": "user"}));
+            }
+            let junk = std::mem::take(&mut state.junk_during_sync);
+            if let Some(tx) = state.sockets.get(&socket).and_then(|s| s.tx.clone()) {
+                for n in 0..junk {
+                    let _ = tx.send(session(json!({"type": "agent.queue.update", "payload": {
+                        "subscriptionId": format!("junk-{n}"), "epoch": queue_epoch(state),
+                        "prevSeq": n, "seq": n + 1, "event": {"upserts": [], "removals": []},
+                    }})));
+                }
+            }
+            if std::mem::take(&mut state.stale_queue_sync) {
+                payload["sync"] = json!({"mode": "changes", "epoch": queue_epoch(state),
+                                         "headSeq": 0});
+                payload["delta"] = json!({"upserts": [], "removals": []});
+                if let Some(snapshot) = payload.as_object_mut() {
+                    snapshot.remove("snapshot");
+                }
+            }
+            reply("agent.queue.sync.response", payload)
+        }
+        "agent.queue.promote.request" | "agent.queue.withdraw.request" if state.message_queue => {
+            match write(state, message) {
+                Some((reply_kind, payload)) => {
+                    state.writes.push(message.clone());
+                    reply(reply_kind, payload)
+                }
+                None => reply(
+                    "rpc_error",
+                    json!({ "requestType": kind, "error": "no such agent", "code": "not_found" }),
+                ),
+            }
+        }
+        "agent.provider.switch.request" if state.provider_switching => {
+            match write(state, message) {
+                Some((reply_kind, payload)) => {
+                    state.writes.push(message.clone());
+                    reply(reply_kind, payload)
+                }
+                None => reply(
+                    "rpc_error",
+                    json!({ "requestType": kind, "error": "no such agent", "code": "not_found" }),
+                ),
+            }
+        }
         _ => {
             state.refused.push(message.clone());
             reply(
@@ -1098,6 +1508,26 @@ pub fn seed_many(daemon: &FakeDaemon, prefix: &str, count: usize) {
         } else if i % 11 == 2 {
             extra = json!({"requiresAttention": true, "attentionReason": "permission",
                 "pendingPermissions": [shell_permission(&format!("perm_{prefix}_m{i}"), "make deploy-preview")]});
+        }
+        // Its tiers ([`fleet::tiers`]): two t1s, t2s under them, one t2
+        // with a t3 lane, and every tenth agent unplaced.
+        const TIERS: [&[&str]; 9] = [
+            &["work", "billing"],
+            &["work", "search"],
+            &["work", "search", "perf"],
+            &["home", "docs"],
+            &["work", "infra"],
+            &["home"],
+            &["work", "billing"],
+            &["home", "garden"],
+            &["work", "search"],
+        ];
+        if i % 10 != 9 {
+            let tiers: serde_json::Map<String, Value> = (TIERS[(i + shift) % TIERS.len()].iter())
+                .enumerate()
+                .map(|(tier, value)| (fleet::tiers::key(tier + 1), json!(value)))
+                .collect();
+            extra["labels"] = Value::Object(tiers);
         }
         // How full each one's context is, from a fifth up to nearly full.
         extra["lastUsage"] = json!({

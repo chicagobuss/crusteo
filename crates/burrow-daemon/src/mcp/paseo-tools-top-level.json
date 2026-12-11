@@ -227,13 +227,13 @@
     {
       "name": "send_agent_prompt",
       "title": "Send agent prompt",
-      "description": "Send a task. Agent callers receive an immediate queued receipt; delivery follows after two quiet seconds per recipient. Completion reports include the target\u2019s last response by default. Paseo supplies caller identity.",
+      "description": "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {
           "activeTurnBehavior": {
-            "description": "How to send into a running turn: \"steer\" joins it, falling back to interrupt when unavailable; \"interrupt\" replaces it. Defaults to steer for agent callers and interrupt otherwise.",
+            "description": "Default \"interrupt\": the running turn stops and a new turn starts with the prompt. \"steer\": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead.",
             "type": "string",
             "enum": [
               "interrupt",

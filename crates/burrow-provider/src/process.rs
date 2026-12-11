@@ -94,10 +94,35 @@ impl Default for Config<'_> {
     }
 }
 
+/// What became of one frame written to the CLI's stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The whole line was written and flushed.
+    Written,
+    /// No byte was written: stdin was already closed, or the write failed
+    /// before the first byte.
+    Lost,
+    /// Some of the line was written, or the flush failed after the bytes
+    /// were handed to the pipe. Whether the CLI got the frame is not known.
+    Ambiguous,
+}
+
+/// A frame whose writer is told [`WriteOutcome`].
+pub struct Submitted {
+    pub frame: Value,
+    pub done: oneshot::Sender<WriteOutcome>,
+}
+
 /// The two ends of a running CLI.
 #[derive(Debug)]
 pub struct Process {
     pub input: mpsc::UnboundedSender<Value>,
+    pub output: mpsc::UnboundedReceiver<Output>,
+}
+
+/// A CLI whose caller waits for each frame's [`WriteOutcome`].
+pub struct Reporting {
+    pub input: mpsc::UnboundedSender<Submitted>,
     pub output: mpsc::UnboundedReceiver<Output>,
 }
 
@@ -112,9 +137,10 @@ pub struct Stoppable {
 /// Starts `command` with piped stdio, in a process group of its own that ends
 /// with it ([`crate::group`]).
 pub fn spawn(mut command: Command, config: Config<'_>) -> std::io::Result<Process> {
-    let started = start(&mut command, config, false)?;
+    let (input, inbound) = bare();
+    let started = start(&mut command, config, false, inbound)?;
     Ok(Process {
-        input: started.input,
+        input,
         output: started.output,
     })
 }
@@ -122,12 +148,57 @@ pub fn spawn(mut command: Command, config: Config<'_>) -> std::io::Result<Proces
 /// Starts `command` as [`spawn`] does, with a [`Stop`] channel: the session
 /// interrupts it as Paseo does, rather than only letting it go.
 pub fn spawn_stoppable(mut command: Command, config: Config<'_>) -> std::io::Result<Stoppable> {
-    let started = start(&mut command, config, true)?;
+    let (input, inbound) = bare();
+    let started = start(&mut command, config, true, inbound)?;
     Ok(Stoppable {
-        input: started.input,
+        input,
         stop: started.stop.expect("stop channel"),
         output: started.output,
     })
+}
+
+/// [`spawn`], and each frame's write is reported on the [`Submitted`] that
+/// carried it. A frame sent after stdin has closed is [`WriteOutcome::Lost`];
+/// one whose write stopped part way is [`WriteOutcome::Ambiguous`].
+pub fn spawn_acking(mut command: Command, config: Config<'_>) -> std::io::Result<Reporting> {
+    let (input, input_rx) = mpsc::unbounded_channel();
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut input_rx = input_rx;
+        while let Some(submitted) = input_rx.recv().await {
+            if inbound_tx.send(Inbound::Acked(submitted)).is_err() {
+                break;
+            }
+        }
+    });
+    let started = start(&mut command, config, false, inbound_rx)?;
+    Ok(Reporting {
+        input,
+        output: started.output,
+    })
+}
+
+/// Frames with no write result, and the receiver the owner task reads.
+fn bare() -> (
+    mpsc::UnboundedSender<Value>,
+    mpsc::UnboundedReceiver<Inbound>,
+) {
+    let (input, input_rx) = mpsc::unbounded_channel();
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut input_rx = input_rx;
+        while let Some(frame) = input_rx.recv().await {
+            if inbound_tx.send(Inbound::Bare(frame)).is_err() {
+                break;
+            }
+        }
+    });
+    (input, inbound_rx)
+}
+
+enum Inbound {
+    Bare(Value),
+    Acked(Submitted),
 }
 
 /// The JSONL trace of a process's frames, when its provider was asked for one.
@@ -154,12 +225,16 @@ impl Trace {
 }
 
 struct Started {
-    input: mpsc::UnboundedSender<Value>,
     stop: Option<mpsc::UnboundedSender<Stop>>,
     output: mpsc::UnboundedReceiver<Output>,
 }
 
-fn start(command: &mut Command, config: Config<'_>, stops: bool) -> std::io::Result<Started> {
+fn start(
+    command: &mut Command,
+    config: Config<'_>,
+    stops: bool,
+    input: mpsc::UnboundedReceiver<Inbound>,
+) -> std::io::Result<Started> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -170,7 +245,6 @@ fn start(command: &mut Command, config: Config<'_>, stops: bool) -> std::io::Res
     let stderr = child.stderr.take().expect("piped stderr");
     let trace = Trace::create(config.trace);
     let provider = config.provider;
-    let (input, input_rx) = mpsc::unbounded_channel();
     let (stop, stop_rx) = mpsc::unbounded_channel();
     let (output_tx, output) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = oneshot::channel();
@@ -223,7 +297,7 @@ fn start(command: &mut Command, config: Config<'_>, stops: bool) -> std::io::Res
             &mut child,
             Ends {
                 stdin,
-                input: input_rx,
+                input,
                 stops: stops.then_some(stop_rx),
                 done: done_rx,
             },
@@ -248,10 +322,39 @@ fn start(command: &mut Command, config: Config<'_>, stops: bool) -> std::io::Res
     });
 
     Ok(Started {
-        input,
         stop: stops.then_some(stop),
         output,
     })
+}
+
+/// Writes `bytes` to `pipe`. A failure before the first byte is
+/// [`WriteOutcome::Lost`]; one after that, or a flush that fails, is
+/// [`WriteOutcome::Ambiguous`].
+async fn write_line(pipe: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &[u8]) -> WriteOutcome {
+    let mut written = 0;
+    while written < bytes.len() {
+        match pipe.write(&bytes[written..]).await {
+            Ok(0) => {
+                return if written == 0 {
+                    WriteOutcome::Lost
+                } else {
+                    WriteOutcome::Ambiguous
+                };
+            }
+            Ok(n) => written += n,
+            Err(_) => {
+                return if written == 0 {
+                    WriteOutcome::Lost
+                } else {
+                    WriteOutcome::Ambiguous
+                };
+            }
+        }
+    }
+    match pipe.flush().await {
+        Ok(()) => WriteOutcome::Written,
+        Err(_) => WriteOutcome::Ambiguous,
+    }
 }
 
 /// Reads the CLI's stderr into the tail that ends the session's error.
@@ -289,7 +392,7 @@ fn keep_tail(tail: &mut String, limit: usize) {
 /// The ends of the session the owner task drives.
 struct Ends {
     stdin: ChildStdin,
-    input: mpsc::UnboundedReceiver<Value>,
+    input: mpsc::UnboundedReceiver<Inbound>,
     stops: Option<mpsc::UnboundedReceiver<Stop>>,
     /// Resolves once the CLI's stdout has closed.
     done: oneshot::Receiver<()>,
@@ -345,16 +448,26 @@ async fn own(
                 };
             }
             frame = input.recv(), if input_open => match frame {
-                Some(frame) => {
-                    if let Some(pipe) = stdin.as_mut() {
+                Some(inbound) => {
+                    let (frame, done) = match inbound {
+                        Inbound::Bare(frame) => (frame, None),
+                        Inbound::Acked(Submitted { frame, done }) => (frame, Some(done)),
+                    };
+                    let outcome = if let Some(pipe) = stdin.as_mut() {
                         trace.record("in", &frame);
                         let mut line = frame.to_string();
                         line.push('\n');
-                        if pipe.write_all(line.as_bytes()).await.is_err()
-                            || pipe.flush().await.is_err()
-                        {
-                            stdin = None;
-                        }
+                        write_line(pipe, line.as_bytes()).await
+                    } else {
+                        WriteOutcome::Lost
+                    };
+                    // A broken stdin stays closed: later frames are not
+                    // written into it and then forgotten.
+                    if !matches!(outcome, WriteOutcome::Written) {
+                        stdin = None;
+                    }
+                    if let Some(done) = done {
+                        let _ = done.send(outcome);
                     }
                 }
                 // Every sender is gone: the session let go. One that stops the
@@ -755,5 +868,97 @@ mod tests {
             took >= group::KILL_AFTER && took < Duration::from_secs(8),
             "{took:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_lost_before_any_byte_and_ambiguous_after_one() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::AsyncWrite;
+
+        struct Limited {
+            accept: usize,
+            written: usize,
+        }
+
+        impl AsyncWrite for Limited {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.written >= self.accept {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed",
+                    )));
+                }
+                let n = buf.len().min(self.accept - self.written);
+                self.written += n;
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut none = Limited {
+            accept: 0,
+            written: 0,
+        };
+        assert_eq!(
+            super::write_line(&mut none, b"hi\n").await,
+            super::WriteOutcome::Lost
+        );
+        let mut some = Limited {
+            accept: 2,
+            written: 0,
+        };
+        assert_eq!(
+            super::write_line(&mut some, b"hi\n").await,
+            super::WriteOutcome::Ambiguous
+        );
+        let mut all = Limited {
+            accept: 8,
+            written: 0,
+        };
+        assert_eq!(
+            super::write_line(&mut all, b"hi\n").await,
+            super::WriteOutcome::Written
+        );
+    }
+
+    #[tokio::test]
+    async fn a_frame_after_the_cli_has_exited_is_not_a_successful_write() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]);
+        let super::Reporting { input, mut output } =
+            super::spawn_acking(command, config()).unwrap();
+        loop {
+            match timeout(WAIT, output.recv()).await.expect("no exit") {
+                Some(Output::Exited { .. }) => break,
+                Some(_) => {}
+                None => panic!("the process said nothing more"),
+            }
+        }
+        let (done, result) = tokio::sync::oneshot::channel();
+        match input.send(super::Submitted {
+            frame: json!({"n": 1}),
+            done,
+        }) {
+            Err(_) => {}
+            Ok(()) => {
+                let outcome = result.await.unwrap_or(super::WriteOutcome::Lost);
+                assert_ne!(outcome, super::WriteOutcome::Written, "{outcome:?}");
+            }
+        }
     }
 }

@@ -66,6 +66,13 @@ pub struct AgentSnapshot {
     /// one. Paseo's clients drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<AgentCli>,
+    /// Burrow's, not Paseo's: when the agent last did something, a turn
+    /// starting, taking a prompt or ending; at load, its conversation's last
+    /// row. Unlike `updatedAt`, which versions the snapshot and moves on any
+    /// change (a label, a title), nothing else moves it, so clients show
+    /// and sort by it. Paseo's clients drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<String>,
 }
 
 /// The CLI an agent's process runs, and whether the host has a newer one

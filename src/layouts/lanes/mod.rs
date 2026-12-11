@@ -9,6 +9,7 @@ pub(crate) mod colors;
 mod column;
 mod expand;
 mod find;
+mod find_chat;
 mod header;
 mod interactions;
 mod menus;
@@ -17,9 +18,10 @@ mod place;
 mod placement;
 mod relabel;
 mod rows;
+mod tabs;
 mod toolbar;
 
-pub use place::{agent_folder, agent_swatch, place_label, swatch_tint};
+pub use place::{agent_folder, agent_swatch, details_button, place_label, swatch_tint, tilde};
 use {
     cards::*, column::*, header::*, interactions::*, menus::*, model::*, place::*, relabel::*,
     rows::*, toolbar::*,
@@ -43,7 +45,7 @@ use gpui_kit::gpui::{
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::Core;
-use crate::layouts::columns::{self, COLUMN_GAP, COLUMNS_PADDING, ColumnWidth, SideScroll};
+use crate::layouts::columns::{self, COLUMNS_PADDING, ColumnWidth, SideScroll};
 use crate::layouts::paseo::{Conversation, TerminalView};
 use crate::theme::palette;
 use crate::widgets::agent_rename::AgentRename;
@@ -62,8 +64,6 @@ const HEADER_TITLE_HEIGHT: f32 = 24.;
 /// The hosts, and the lane's state counts at its right end.
 const HEADER_HOST_HEIGHT: f32 = 20.;
 const HEADER_ROW_GAP: f32 = 6.;
-/// The strip over the columns while any lane is under a band.
-const BAND_HEIGHT: f32 = 28.;
 const HEADER_HEIGHT: f32 =
     HEADER_PADDING_Y * 2. + HEADER_TITLE_HEIGHT + HEADER_HOST_HEIGHT + HEADER_ROW_GAP + 1.;
 
@@ -72,6 +72,16 @@ const HEADER_HEIGHT: f32 =
 pub fn open_find(view: &AnyView, window: &mut Window, cx: &mut App) {
     if let Ok(lanes) = view.clone().downcast::<Lanes>() {
         lanes.update(cx, |lanes, cx| lanes.open_find(window, cx));
+    }
+}
+
+/// How long typing pauses before Find asks its sources, here and in History.
+pub(crate) use find::PAUSE as FIND_PAUSE;
+
+/// Opens the find bar ready for a question, as the Ask key does.
+pub fn open_ask(view: &AnyView, window: &mut Window, cx: &mut App) {
+    if let Ok(lanes) = view.clone().downcast::<Lanes>() {
+        lanes.update(cx, |lanes, cx| lanes.open_ask(window, cx));
     }
 }
 
@@ -230,9 +240,6 @@ pub struct Lanes {
     /// Agents showing their subagents unfolded, by host and agent id.
     subagents_open: HashMap<HostId, HashSet<String>>,
     label_pickers: HashMap<(String, HostId, String, String), Entity<LabelPicker>>,
-    /// The catalog revision whose ids the saved lane keys were last
-    /// brought to, in reef mode.
-    labels_adopted: Option<u64>,
     relabel_pending: Option<RelabelPending>,
     next_relabel: u64,
     view_membership: Option<placement::ViewMembership>,
@@ -252,7 +259,7 @@ pub struct Lanes {
 /// unchanged lane keeps its identity across updates.
 type LaneSet = Rc<Vec<Rc<Lane>>>;
 
-gpui_kit::actions!(lanes, [FindOnBoard]);
+gpui_kit::actions!(lanes, [FindOnBoard, AskOnBoard, FindSwitchSide]);
 
 impl Render for Lanes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -317,9 +324,18 @@ impl Render for Lanes {
             Some(drag) => in_order(&visible, &drag.order),
             None => visible,
         };
-        // While any lane is under a band, every column has a strip on top.
-        let banded = visible.iter().any(|lane| lane.band.is_some());
-        let strip = if banded { BAND_HEIGHT } else { 0. };
+        // Grouped by tier, rows of band bars over the columns.
+        let drawn = if self.core.nav.read(cx).lane_grouping == fleet::lanes::LaneGrouping::Label {
+            bands::drawn_bands(&lanes)
+        } else {
+            HashSet::new()
+        };
+        let rows = bands::band_rows(&visible, &drawn);
+        let lane_rows = bands::lane_rows(&visible, rows, &drawn);
+        // The wheel turns sideways over the headers, which sit lower under
+        // a t2 bar; over the shallowest, so it never takes a card's wheel.
+        let strip = lane_rows.iter().min().copied().unwrap_or(0) as f32 * bands::BAND_HEIGHT;
+        let gap = self.width.gap(cx);
         let mut columns = columns::wheel(
             div()
                 .id("lanes-columns")
@@ -327,7 +343,7 @@ impl Render for Lanes {
                 .min_h(px(0.))
                 .w_full()
                 .flex()
-                .gap(px(COLUMN_GAP))
+                .gap(gap)
                 .px(px(COLUMNS_PADDING))
                 .pb(px(16.))
                 .overflow_x_scroll()
@@ -385,7 +401,7 @@ impl Render for Lanes {
                     }
                     break;
                 }
-                x += width + px(COLUMN_GAP);
+                x += width + gap;
             }
         }
         let (near_from, near_to) = (
@@ -394,13 +410,14 @@ impl Render for Lanes {
         );
         // Where each column sits on the board, and the part of the board in
         // view: a band's name and buttons stay in the part of it you see.
+        let banded = rows > 0;
         let spans: Vec<(Pixels, Pixels)> = if banded {
             let mut at = px(COLUMNS_PADDING);
             (visible.iter())
                 .map(|lane| {
                     let width = self.lane_width(lane, expanded_width);
                     let span = (at, width);
-                    at += width + px(COLUMN_GAP);
+                    at += width + gap;
                     span
                 })
                 .collect()
@@ -421,9 +438,10 @@ impl Render for Lanes {
                         .map(|ws| (ws.host.clone(), ws.workspace_id.clone())),
                 );
             }
-            x += width + px(COLUMN_GAP);
+            x += width + gap;
             let column = if near {
-                let style = self.lane_style(lane, cx);
+                let mut style = self.lane_style(lane, cx);
+                style.named = bands::named_tiers(lane, &drawn);
                 let inputs = ColumnInputs {
                     lanes: visible.clone(),
                     ix,
@@ -461,7 +479,7 @@ impl Render for Lanes {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .child(self.band_strip(&visible, ix, width, cx))
+                    .child(self.band_strip(&visible, ix, width, lane_rows[ix], &drawn, cx))
                     .child(column)
                     .into_any_element()
             } else {
@@ -473,22 +491,18 @@ impl Render for Lanes {
         // leaving the lane's edge away from the pointer. Room at the end
         // holds the view still; it goes as the view scrolls back over it.
         if self.hold_board_length {
-            let length = x - px(COLUMN_GAP) + px(COLUMNS_PADDING);
+            let length = x - gap + px(COLUMNS_PADDING);
             let slack = scroll_x + visible_width - length;
             if slack > px(0.) {
-                columns = columns.child(
-                    div()
-                        .w((slack - px(COLUMN_GAP)).max(px(0.)))
-                        .flex_shrink_0()
-                        .h_full(),
-                );
+                columns =
+                    columns.child(div().w((slack - gap).max(px(0.))).flex_shrink_0().h_full());
             } else if self.resizing.is_none() {
                 self.hold_board_length = false;
             }
         }
         // Bands' names and buttons, over their strips, where they are seen.
         if banded {
-            columns = columns.children(self.band_bars(&visible, &spans, in_view, cx));
+            columns = columns.children(self.band_bars(&visible, &spans, in_view, rows, &drawn, cx));
         }
         self.watch_terminals(watched, cx);
         self.lists.retain(|key, _| keys.contains(key.as_str()));
@@ -514,6 +528,9 @@ impl Render for Lanes {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &FindOnBoard, window, cx| {
                 this.open_find(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AskOnBoard, window, cx| {
+                this.open_ask(window, cx);
             }));
         columns::listen(root, |this| &mut this.side, cx)
             .size_full()
@@ -533,7 +550,7 @@ impl Render for Lanes {
                 }
                 // The find bar closes first.
                 if this.find.is_some() {
-                    this.close_find(window, cx);
+                    this.escape_find(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -623,7 +640,6 @@ fn eid(prefix: &str, key: &str) -> SharedString {
 impl Lanes {
     fn new(core: Core, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&core.store, |this, _, cx| {
-            this.adopt_label_ids(cx);
             this.finish_relabel(false, cx);
             this.prune_expanded(cx);
             let membership = this.view_membership(cx);
@@ -709,7 +725,6 @@ impl Lanes {
         core.toolbars.update(cx, |registry, cx| {
             for kind in [
                 LanesControl::Grouping,
-                LanesControl::LabelMode,
                 LanesControl::Filters,
                 LanesControl::CollapsedLanes,
             ] {
@@ -761,7 +776,6 @@ impl Lanes {
             rename_lane: None,
             subagents_open: HashMap::new(),
             label_pickers: HashMap::new(),
-            labels_adopted: None,
             relabel_pending: None,
             next_relabel: 0,
             view_membership: None,

@@ -125,7 +125,7 @@ impl Render for ColumnView {
 pub(super) fn lane_decor(lane: &Lane, colors: &BTreeMap<String, String>) -> LaneDecor {
     LaneDecor {
         activity: activity::Summary::from_cards(&lane.cards),
-        swatch: matches!(lane.kind, LaneKind::Label | LaneKind::Combination)
+        swatch: (lane.kind == LaneKind::Label)
             .then(|| colors::index(&lane.key, lane.color.as_deref(), colors)),
     }
 }
@@ -160,6 +160,9 @@ pub(super) struct LaneStyle {
     pub(super) card_hover: Rgba,
     pub(super) swatch: Option<usize>,
     editable: bool,
+    /// How many of the lane's tiers the band bars over it already name: its
+    /// header names the rest ([`super::header::heading`]).
+    pub(super) named: usize,
 }
 
 /// A lane's card list only builds the rows in view. `source` is the lane
@@ -266,13 +269,22 @@ impl OpenList {
 }
 
 /// A lane's vertical scrollbar: always shown while there is more to scroll
-/// to, thin, so where the lane is in its cards is plain at a glance.
+/// to, thin, so where the lane is in its cards is plain at a glance. Its
+/// track, where a click scrolls, is no wider than the thumb and its inset:
+/// a wider one lay over the buttons at the right of the boxes' headers.
 pub(super) fn lane_scrollbar(bar: Scrollbar) -> impl IntoElement {
-    div().absolute().inset_0().child(
-        bar.mode(ScrollbarMode::Always)
-            .styles(|styles| styles.thumb(|thumb| thumb.width(px(4.)).inset(px(1.)))),
-    )
+    div()
+        .absolute()
+        .inset_0()
+        .child(bar.mode(ScrollbarMode::Always).styles(|styles| {
+            styles
+                .track(|track| track.width(px(LANE_SCROLLBAR_TRACK)))
+                .thumb(|thumb| thumb.width(px(4.)).inset(px(1.)))
+        }))
 }
+
+/// The lane scrollbar's track: its 4px thumb and 1px either side.
+const LANE_SCROLLBAR_TRACK: f32 = 6.;
 
 impl Lanes {
     /// Whether lane has a card or a terminal open in it, which makes it
@@ -316,6 +328,7 @@ impl Lanes {
             ordinary,
             lanes.len(),
             fixed,
+            self.width.gap(cx),
             visible,
         )
     }
@@ -370,6 +383,7 @@ impl Lanes {
             card_hover: tint(p.surface2, theme::LANE_CARD_TINT),
             swatch: decor.swatch,
             editable: nav.colored_lanes,
+            named: 0,
         }
     }
 
@@ -377,9 +391,35 @@ impl Lanes {
         if let Some(index) = style.swatch {
             if style.editable {
                 let nav = self.core.nav.clone();
+                let store = self.core.store.clone();
                 let key = lane.key.clone();
+                // In reef mode the pick is kept at Reef, for every client:
+                // a t3 lane's for that lane alone, a shallower one's on its
+                // t2 (else t1), which the lanes below it start with.
+                let value =
+                    (fleet::tiers::path_of_key(&lane.key)).and_then(|p| fleet::tiers::pick_key(&p));
                 lane_color_picker::picker(&lane.key, index, width, move |index, _, cx| {
                     nav.update(cx, |nav, cx| nav.set_lane_color(&key, index, cx));
+                    let Some((value, hex)) = value.as_ref().zip(theme::lane_swatch_hex(index))
+                    else {
+                        return;
+                    };
+                    let edit = serde_json::json!({
+                        "op": "tier_color", "value": value, "color": hex,
+                    });
+                    let Some(shared) = store.update(cx, |store, cx| store.edit_tiers(edit, cx))
+                    else {
+                        return;
+                    };
+                    // Once Reef has it, this desktop's own choice would only
+                    // hide a later change made elsewhere.
+                    let (nav, key) = (nav.clone(), key.clone());
+                    cx.spawn(async move |cx| {
+                        if shared.await.is_ok() {
+                            nav.update(cx, |nav, cx| nav.clear_lane_color(&key, cx));
+                        }
+                    })
+                    .detach();
                 })
                 .into_any_element()
             } else {
@@ -539,6 +579,7 @@ impl Lanes {
         }
         style.swatch.hash(&mut hash);
         style.editable.hash(&mut hash);
+        style.named.hash(&mut hash);
         hash.finish()
     }
 

@@ -411,6 +411,18 @@ pub fn item_json(
                 }
             });
         }
+        ItemKind::ProviderSwitch {
+            from,
+            to,
+            carried,
+            truncated,
+            ..
+        } => {
+            out["kind"] = json!("switch");
+            out["label"] = json!(fleet::timeline::switch_label(
+                from, to, *carried, *truncated
+            ));
+        }
     }
     out
 }

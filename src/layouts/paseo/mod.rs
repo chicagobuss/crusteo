@@ -12,7 +12,7 @@ mod terminal;
 mod workspace;
 
 pub use composer::bind_keys;
-pub use conversation::{Conversation, ConversationEvent};
+pub use conversation::{Conversation, ConversationEvent, ScrollMark};
 pub use screens::{HOSTS_WIDTH, HostsPane, SETTINGS_WIDTH, SettingsAt, SettingsPane};
 pub use sidebar::{Sidebar, add_project};
 pub use terminal::TerminalView;

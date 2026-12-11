@@ -361,7 +361,12 @@ impl Lanes {
                 .map(|lane| lane.key.clone())
                 .collect(),
         };
-        if let Some(order) = crate::app::nav::move_lane_to(&shown, key, over) {
+        // Grouped by tier, it stays in its band: over another band's lane it
+        // waits at its own band's nearer edge.
+        if let Some(order) = crate::app::nav::move_lane_to(&shown, key, over)
+            .map(|order| fleet::bands::regroup(&order, &[key]))
+            .filter(|order| *order != shown)
+        {
             self.lane_drag = Some(LaneDragPreview {
                 key: key.to_string(),
                 order,

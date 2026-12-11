@@ -1,6 +1,6 @@
 //! Reef's allowlist: every request to a daemon goes through [`guarded`],
 //! which refuses any type not in [`READ_REQUESTS`] or [`WRITE_REQUESTS`]
-//! (or one of the two checked `update_agent_request`s). The writes are the
+//! (or one of the three checked `update_agent_request`s). The writes are the
 //! phone's actions (`actions.rs`, and `agents.rs` for creating, deleting and
 //! relabelling), each added on purpose. `clear_agent_attention` is one:
 //! opening an agent in Skiff marks it seen, on its host, so a desktop sees
@@ -38,6 +38,9 @@ pub const READ_REQUESTS: &[&str] = &[
     // How a prompt Reef routed from another host ends, to tell its sender
     // (`routing.rs`); only while routing is on, or for routes under way.
     "wait_for_finish_request",
+    // The host's queue of an agent a phone has open (Paseo 0.19), for the
+    // messages waiting under its conversation.
+    "agent.queue.sync.request",
 ];
 
 /// The only writes: what the phone's actions send, and nothing else.
@@ -46,8 +49,12 @@ pub const WRITE_REQUESTS: &[&str] = &[
     "agent_permission_response",
     // Stop the running turn.
     "cancel_agent_request",
-    // Send a message: to an idle agent, from the queue, or steering.
+    // Send a message: to an idle agent, into the host's queue, or steering.
     "send_agent_message_request",
+    // A message waiting in the host's queue: send it now (and everything
+    // before it), or drop it (Paseo 0.19's Send now and Cancel).
+    "agent.queue.promote.request",
+    "agent.queue.withdraw.request",
     // Archive an agent; the page asks first.
     "archive_agent_request",
     // Create an agent, in a workspace or a directory.
@@ -56,6 +63,13 @@ pub const WRITE_REQUESTS: &[&str] = &[
     "delete_agent_request",
     // Mark an agent seen: its "ready to review" goes, everywhere.
     "clear_agent_attention",
+    // Model, effort and mode, from an agent's details.
+    "set_agent_model_request",
+    "set_agent_thinking_request",
+    "set_agent_mode_request",
+    // Move a chat to another provider with its first message there
+    // (Paseo 0.19), from an agent's details.
+    "agent.provider.switch.request",
     // Put a label on an agent's workspace, or take it off: the labels a
     // row shows are its workspace's, as in crusteo.
     "workspace.label.assignment.set.request",
@@ -78,6 +92,26 @@ pub fn labels_write(message: &Value) -> bool {
     message["type"] == "update_agent_request"
         && message["agentId"].is_string()
         && only_labels
+        && (fields.keys())
+            .all(|key| matches!(key.as_str(), "type" | "agentId" | "labels" | "requestId"))
+}
+
+/// The other labels write Reef may send: an agent's tiers
+/// ([`fleet::tiers::set_request`]), `crusteo_t1` to `crusteo_t9` as text,
+/// and no other label or field, so moving an agent between lanes never
+/// touches anything else.
+pub fn tiers_write(message: &Value) -> bool {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let only_tiers = (message["labels"].as_object()).is_some_and(|labels| {
+        !labels.is_empty()
+            && (labels.iter())
+                .all(|(key, value)| fleet::tiers::tier_of(key).is_some() && value.is_string())
+    });
+    message["type"] == "update_agent_request"
+        && message["agentId"].is_string()
+        && only_tiers
         && (fields.keys())
             .all(|key| matches!(key.as_str(), "type" | "agentId" | "labels" | "requestId"))
 }
@@ -157,6 +191,7 @@ pub fn guarded_with_timeout(
     let allowed = READ_REQUESTS.contains(&kind.as_str())
         || WRITE_REQUESTS.contains(&kind.as_str())
         || labels_write(&message)
+        || tiers_write(&message)
         || name_write(&message)
         || tool_write(&message);
     let reply = allowed.then(|| client.request_with_timeout(message, timeout));
@@ -206,6 +241,31 @@ mod tests {
                    "labels": {fleet::labels::KEY: "v1:"}}),
         ] {
             assert!(!labels_write(&refused), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_tier_update_carries_tiers_and_nothing_else() {
+        let current = serde_json::Map::new();
+        let moved = fleet::tiers::set_request("a", &[Some("home".into())], &current);
+        assert!(tiers_write(&moved));
+        assert!(tiers_write(
+            &json!({"type": "update_agent_request", "agentId": "a",
+            "labels": {"crusteo_t2": ""}})
+        ));
+        for refused in [
+            json!({"type": "update_agent_request", "agentId": "a", "labels": {}}),
+            json!({"type": "update_agent_request", "agentId": "a", "name": "x",
+                   "labels": {"crusteo_t1": "home"}}),
+            json!({"type": "update_agent_request", "agentId": "a",
+                   "labels": {"crusteo_t1": "home", "role": "x"}}),
+            json!({"type": "update_agent_request", "agentId": "a",
+                   "labels": {"crusteo_t1": "home", fleet::labels::KEY: "v1:"}}),
+            json!({"type": "update_agent_request", "agentId": "a", "labels": {"crusteo_t1": 1}}),
+            json!({"type": "update_agent_request", "agentId": "a", "labels": {"crusteo_t10": "x"}}),
+            json!({"type": "update_agent_request", "labels": {"crusteo_t1": "home"}}),
+        ] {
+            assert!(!tiers_write(&refused), "{refused}");
         }
     }
 

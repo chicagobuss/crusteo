@@ -158,34 +158,23 @@ async fn hosts_say_since_when() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn labels_come_with_their_colours() {
+async fn tiers_come_with_their_colours_and_places() {
     let daemon = FakeDaemon::start("srv_a").await.unwrap();
     fake::seed_many(&daemon, "a", 12);
     let addr = reef_with(&[("example-a", &daemon)]).await;
     let (mut phone, _) = Phone::connect(addr, TOKEN).await;
-    // By label id, from Reef's catalog: each name once, in its colour.
-    let color = |p: &Phone, name: &str| {
-        (p.labels.as_object().into_iter().flat_map(|l| l.values()))
-            .find(|l| l["name"] == name)
-            .map(|l| l["color"].clone())
-    };
+    // A value the hosts had a label for keeps that label's colour.
     phone
-        .until("the label colours", |p| {
-            color(p, "billing") == Some(json!("#cc8f64"))
+        .until("the tier colours", |p| {
+            p.tiers["values"]["billing"]["color"] == json!("#cc8f64")
         })
         .await;
-    assert!(
-        phone
-            .labels
-            .as_object()
-            .unwrap()
-            .keys()
-            .all(|id| id.starts_with("lbl_"))
-    );
-    assert_eq!(color(&phone, "mobile"), Some(json!("#a392d5")));
-    // perf has no definition: a colour picked from its name.
-    assert_eq!(
-        color(&phone, "perf"),
-        Some(json!(reef::lists::label_color("perf", None)))
-    );
+    assert_eq!(phone.tiers["values"]["billing"]["name"], "orange");
+    // One with none gets a colour of its own.
+    assert!(phone.tiers["values"]["work"]["color"].is_string());
+    let places: Vec<&str> = (phone.tiers["places"].as_array().unwrap().iter())
+        .map(|place| place["label"].as_str().unwrap())
+        .collect();
+    assert!(places.contains(&"work"), "{places:?}");
+    assert!(places.contains(&"work › search › perf"), "{places:?}");
 }

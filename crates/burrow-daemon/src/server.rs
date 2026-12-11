@@ -42,21 +42,22 @@ impl Running {
 pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
     let listener = TcpListener::bind(daemon.config.listen).await?;
     let local_addr = listener.local_addr()?;
-    let _ = (daemon.local_endpoint).set(crate::daemon::local_endpoint(
-        local_addr,
-        &daemon.config.also_listen,
-    ));
+    // Only advertise the socket we actually bound, never an unbound secondary
+    // listener that another process might already occupy.
+    let _ = (daemon.local_endpoint).set(crate::daemon::local_endpoint(local_addr, &[]));
     let (shutdown, shutdown_rx) = watch::channel(false);
     info!(%local_addr, server_id = %daemon.config.server_id, "listening on ws://{local_addr}/ws");
     let mut tasks = vec![tokio::spawn(accept_loop(
         daemon.clone(),
         listener,
+        local_addr,
         shutdown_rx.clone(),
     ))];
     for &addr in &daemon.config.also_listen {
         tasks.push(tokio::spawn(listen_when_possible(
             daemon.clone(),
             addr,
+            local_addr,
             shutdown_rx.clone(),
         )));
     }
@@ -75,6 +76,8 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
         Err(err) => tracing::warn!(%err, "agent tools (MCP) not served"),
     }
     crate::mcp::finish::resume(&daemon);
+    // The queues restored at open start moving, with the tools served.
+    crate::agents::resume_queues(&daemon);
     Ok(Running {
         daemon,
         local_addr,
@@ -89,6 +92,7 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
 async fn listen_when_possible(
     daemon: Arc<Daemon>,
     addr: SocketAddr,
+    primary_addr: SocketAddr,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let retry = daemon.config.timing.listen_retry;
@@ -109,12 +113,13 @@ async fn listen_when_possible(
         }
     };
     info!(%addr, "listening on ws://{addr}/ws");
-    accept_loop(daemon, listener, shutdown).await;
+    accept_loop(daemon, listener, primary_addr, shutdown).await;
 }
 
 async fn accept_loop(
     daemon: Arc<Daemon>,
     listener: TcpListener,
+    primary_addr: SocketAddr,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut connections = tokio::task::JoinSet::new();
@@ -122,7 +127,13 @@ async fn accept_loop(
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    connections.spawn(upgrade(daemon.clone(), stream, peer, shutdown.clone()));
+                    connections.spawn(upgrade(
+                        daemon.clone(),
+                        stream,
+                        peer,
+                        primary_addr,
+                        shutdown.clone(),
+                    ));
                 }
                 Err(err) => warn!(%err, "accept failed"),
             },
@@ -134,20 +145,52 @@ async fn accept_loop(
     while connections.join_next().await.is_some() {}
 }
 
+/// How long an unauthenticated TCP peer has to finish the HTTP upgrade.
+const UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[allow(clippy::result_large_err)] // tungstenite's callback error type
 async fn upgrade(
     daemon: Arc<Daemon>,
     stream: TcpStream,
     peer: SocketAddr,
-    shutdown: watch::Receiver<bool>,
+    primary_addr: SocketAddr,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let config = daemon.config.clone();
-    let check =
-        move |request: &Request, response: Response| check_upgrade(&config, request, response);
-    match tokio_tungstenite::accept_hdr_async(stream, check).await {
-        Ok(socket) => crate::connection::run(daemon, socket, peer, shutdown).await,
+    let mut header = HeaderAuth::None;
+    let check = |request: &Request, response: Response| {
+        let (response, said) = check_upgrade(&config, Some(primary_addr), request, response)?;
+        header = said;
+        Ok(response)
+    };
+    let upgraded = tokio::select! {
+        res = tokio::time::timeout(
+            UPGRADE_TIMEOUT,
+            tokio_tungstenite::accept_hdr_async(stream, check),
+        ) => match res {
+            Ok(upgraded) => upgraded,
+            Err(_) => {
+                debug!(%peer, "upgrade timed out");
+                return;
+            }
+        },
+        _ = shutdown.changed() => return,
+    };
+    match upgraded {
+        Ok(socket) => crate::connection::run(daemon, socket, peer, shutdown, header).await,
         Err(err) => debug!(%peer, %err, "upgrade refused"),
     }
+}
+
+/// What an upgrade's headers said about the daemon password
+/// (`attachAuthenticatedSocket`): nothing, so the hello is asked; the
+/// password, so it is not; or a wrong one, closed before any hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeaderAuth {
+    #[default]
+    None,
+    Admitted,
+    Refused,
 }
 
 fn refuse(status: StatusCode, body: &str) -> ErrorResponse {
@@ -156,33 +199,56 @@ fn refuse(status: StatusCode, body: &str) -> ErrorResponse {
     response
 }
 
-/// Paseo's upgrade rules: path `/ws`; a `Host` that is localhost, a
-/// `*.localhost` name, an IP literal or a configured name; an `Origin` that
-/// is absent, allowlisted or the same as the host. No subprotocol is echoed.
+/// Paseo's upgrade rules (`websocket-server.ts` `verifyWsUpgrade`,
+/// `attachAuthenticatedSocket`, `selectWebSocketProtocol`): path `/ws`; a
+/// `Host` that is localhost, a `*.localhost` name, an IP literal or a
+/// configured name; an `Origin` that is absent, allowed
+/// ([`origin_allowed`]) or the same as the host. The subprotocol answered is
+/// the first offered, or with a password the `paseo.bearer.*` one; a bearer
+/// token is checked against the password once the socket is open.
 #[allow(clippy::result_large_err)] // the error type is tungstenite's
 fn check_upgrade(
     config: &Config,
+    local: Option<SocketAddr>,
     request: &Request,
-    response: Response,
-) -> Result<Response, ErrorResponse> {
+    mut response: Response,
+) -> Result<(Response, HeaderAuth), ErrorResponse> {
     if request.uri().path() != "/ws" {
         return Err(refuse(StatusCode::BAD_REQUEST, "Not a WebSocket endpoint"));
     }
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+    let header = |name: &str| (request.headers().get(name)).and_then(|value| value.to_str().ok());
+    let host = header("host").unwrap_or_default();
     if !host_allowed(config, host) {
         return Err(refuse(StatusCode::FORBIDDEN, "Host not allowed"));
     }
     if let Some(origin) = request.headers().get("origin") {
         let origin = origin.to_str().unwrap_or_default();
-        if !origin_allowed(config, origin, host) {
+        if !origin_allowed(config, local, origin, host) {
             return Err(refuse(StatusCode::FORBIDDEN, "Origin not allowed"));
         }
     }
-    Ok(response)
+    let protocols_joined: Vec<&str> = request
+        .headers()
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let protocols = (!protocols_joined.is_empty()).then(|| protocols_joined.join(", "));
+    let protocols = protocols.as_deref();
+    let password = config.password.as_ref();
+    if let Some(protocol) = crate::auth::chosen_protocol(protocols, password.is_some())
+        && let Ok(value) = protocol.parse()
+    {
+        (response.headers_mut()).insert("sec-websocket-protocol", value);
+    }
+    let token = crate::auth::header_token(header("authorization"), protocols);
+    let said = match (password, token) {
+        (_, None) => HeaderAuth::None,
+        (None, Some(_)) => HeaderAuth::Admitted,
+        (Some(password), Some(token)) if password.matches(&token) => HeaderAuth::Admitted,
+        (Some(_), Some(_)) => HeaderAuth::Refused,
+    };
+    Ok((response, said))
 }
 
 fn host_name(host: &str) -> &str {
@@ -206,39 +272,95 @@ fn host_allowed(config: &Config, host: &str) -> bool {
             .any(|allowed| allowed.eq_ignore_ascii_case(&name))
 }
 
-/// The origins Paseo's daemon always accepts (`bootstrap.ts`): its packaged
-/// desktop app's renderer, `paseo://app`; its hosted web app, the default
-/// of `daemon.cors.allowedOrigins`; and the localhost forms of the port
-/// it listens on. Without the first, Paseo's desktop app cannot connect:
-/// the refused upgrade shows there as "Transport closed (1006)".
-const PASEO_ORIGINS: &[&str] = &["paseo://app", "https://app.paseo.sh"];
+/// Paseo's fixed app origin (`bootstrap.ts` `fixedAllowedOrigins`): always
+/// accepted so Paseo's packaged desktop app can connect.
+const FIXED_PASEO_ORIGIN: &str = "paseo://app";
 
-fn origin_allowed(config: &Config, origin: &str, host: &str) -> bool {
-    if origin == "*"
-        || PASEO_ORIGINS.contains(&origin)
-        || config
-            .allowed_origins
-            .iter()
-            .any(|allowed| allowed == origin)
-    {
+/// Paseo's default configurable origin (`persisted-config.ts`): accepted when
+/// `--allow-origin` is not set; setting `--allow-origin` replaces it, as
+/// setting `cors.allowedOrigins` in Paseo's config file does.
+const DEFAULT_ALLOWED_ORIGIN: &str = "https://app.paseo.sh";
+
+/// `isDaemonOriginAllowed`, with Paseo's allowed set: literal `*` is always
+/// refused; those configured (`*` among them allows any non-`*` origin, or
+/// `https://app.paseo.sh` by default when none are configured), `paseo://app`,
+/// and `http://<address>`, `http://localhost:<port>`, `http://127.0.0.1:<port>`
+/// for the primary listen address; else an origin the same as the host
+/// (`isWebSocketSameOrigin`).
+fn origin_allowed(config: &Config, local: Option<SocketAddr>, origin: &str, host: &str) -> bool {
+    if origin.trim() == "*" {
+        return false;
+    }
+    let listening = local.is_some_and(|local| {
+        let port = local.port();
+        [
+            format!("http://{local}"),
+            format!("http://localhost:{port}"),
+            format!("http://127.0.0.1:{port}"),
+        ]
+        .contains(&origin.to_string())
+    });
+    let configured = if config.allowed_origins.is_empty() {
+        origin == DEFAULT_ALLOWED_ORIGIN
+    } else {
+        (config.allowed_origins.iter()).any(|allowed| allowed == "*" || allowed == origin)
+    };
+    listening || origin == FIXED_PASEO_ORIGIN || configured || same_origin(origin, host)
+}
+
+/// `isWebSocketSameOrigin`: `http://<host>` or `https://<host>`, or both
+/// loopback (`localhost`, `127.0.0.1`, `::1`) on the same port.
+fn same_origin(origin: &str, host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if origin == format!("http://{host}") || origin == format!("https://{host}") {
         return true;
     }
-    // http://localhost:<port> and http://127.0.0.1:<port>, on this port.
-    let port = host
-        .rsplit_once(':')
-        .map(|(_, port)| port)
-        .filter(|p| p.chars().all(|c| c.is_ascii_digit()));
-    if let Some(port) = port
-        && (origin == format!("http://localhost:{port}")
-            || origin == format!("http://127.0.0.1:{port}"))
-    {
-        return true;
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => "80",
+        "https" => "443",
+        _ => return false,
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (Some((origin_host, origin_port)), Some((request_host, request_port))) =
+        (authority_parts(authority), authority_parts(host))
+    else {
+        return false;
+    };
+    origin_port.unwrap_or(default_port) == request_port.unwrap_or(default_port)
+        && loopback(&origin_host)
+        && loopback(&request_host)
+}
+
+/// A `host[:port]`'s host, lowercased and without brackets, and its port.
+fn authority_parts(authority: &str) -> Option<(String, Option<&str>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (name, after) = rest.split_once(']')?;
+        let port = match after {
+            "" => None,
+            port => Some(port.strip_prefix(':').filter(|p| !p.is_empty())?),
+        };
+        return Some((name.to_ascii_lowercase(), port));
     }
-    let authority = origin
-        .split_once("://")
-        .map_or(origin, |(_, rest)| rest)
-        .trim_end_matches('/');
-    authority.eq_ignore_ascii_case(host)
+    match authority.split_once(':') {
+        // More than one colon: an IPv6 address without brackets, no port.
+        Some((_, rest)) if rest.contains(':') => Some((authority.to_ascii_lowercase(), None)),
+        Some((name, port)) if !name.is_empty() && !port.is_empty() => {
+            Some((name.to_ascii_lowercase(), Some(port)))
+        }
+        Some(_) => None,
+        None => Some((authority.to_ascii_lowercase(), None)),
+    }
+}
+
+/// `isLoopbackAlias`: only these spellings, not `*.localhost` or other
+/// `127.x` addresses.
+fn loopback(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0:0:0:0:0:0:0:1")
 }
 
 #[cfg(test)]
@@ -259,43 +381,51 @@ mod tests {
 
     #[test]
     fn origin_rules() {
-        let config = Config::ephemeral();
-        assert!(origin_allowed(
-            &config,
-            "http://127.0.0.1:6797",
-            "127.0.0.1:6797"
-        ));
-        assert!(!origin_allowed(
+        let mut config = Config::ephemeral();
+        let vpn: Option<SocketAddr> = Some("10.0.0.5:6767".parse().unwrap());
+        let allowed =
+            |config: &Config, origin: &str, host: &str| origin_allowed(config, vpn, origin, host);
+        assert!(allowed(&config, "http://127.0.0.1:6797", "127.0.0.1:6797"));
+        assert!(!allowed(
             &config,
             "https://elsewhere.example",
             "127.0.0.1:6797"
         ));
         // Paseo's desktop app, over a VPN address, as Paseo's daemon allows.
-        assert!(origin_allowed(&config, "paseo://app", "10.0.0.5:6767"));
-        assert!(origin_allowed(
+        assert!(allowed(&config, "paseo://app", "10.0.0.5:6767"));
+        assert!(allowed(&config, "https://app.paseo.sh", "10.0.0.5:6767"));
+        // The localhost forms of the port it listens on, and its own address.
+        assert!(allowed(&config, "http://localhost:6767", "10.0.0.5:6767"));
+        assert!(allowed(&config, "http://127.0.0.1:6767", "10.0.0.5:6767"));
+        assert!(allowed(
             &config,
-            "https://app.paseo.sh",
-            "10.0.0.5:6767"
+            "http://10.0.0.5:6767",
+            "example-host:6767"
         ));
-        assert!(origin_allowed(
-            &config,
-            "http://localhost:6767",
-            "10.0.0.5:6767"
-        ));
-        assert!(origin_allowed(
-            &config,
-            "http://127.0.0.1:6767",
-            "10.0.0.5:6767"
-        ));
-        assert!(!origin_allowed(
-            &config,
-            "http://localhost:6768",
-            "10.0.0.5:6767"
-        ));
-        assert!(!origin_allowed(
-            &config,
-            "paseo://elsewhere",
-            "10.0.0.5:6767"
-        ));
+        assert!(!allowed(&config, "http://localhost:6768", "10.0.0.5:6767"));
+        assert!(!allowed(&config, "paseo://elsewhere", "10.0.0.5:6767"));
+        // An Origin of `*` is no origin Paseo allows.
+        assert!(!allowed(&config, "*", "10.0.0.5:6767"));
+        // Configured ones, and `*` configured, which allows any.
+        config.allowed_origins = vec!["https://tools.example".into()];
+        assert!(allowed(&config, "https://tools.example", "10.0.0.5:6767"));
+        assert!(!allowed(&config, "https://other.example", "10.0.0.5:6767"));
+        config.allowed_origins = vec!["*".into()];
+        assert!(allowed(&config, "https://other.example", "10.0.0.5:6767"));
+    }
+
+    #[test]
+    fn same_origin_is_paseos() {
+        assert!(same_origin("http://box.example:6767", "box.example:6767"));
+        assert!(same_origin("https://box.example:6767", "box.example:6767"));
+        assert!(!same_origin("ws://box.example:6767", "box.example:6767"));
+        // Loopback spelled two ways, on one port, the default one included.
+        assert!(same_origin("http://localhost:6767", "127.0.0.1:6767"));
+        assert!(same_origin("http://[::1]:6767", "localhost:6767"));
+        assert!(same_origin("http://localhost", "127.0.0.1:80"));
+        assert!(!same_origin("http://localhost:6767", "127.0.0.1:6768"));
+        assert!(!same_origin("http://app.localhost:6767", "127.0.0.1:6767"));
+        assert!(!same_origin("http://127.0.0.2:6767", "127.0.0.1:6767"));
+        assert!(!same_origin("http://localhost:6767", ""));
     }
 }

@@ -81,7 +81,7 @@ impl AntigravityProvider {
             version,
             models: Arc::default(),
             refreshing: Arc::default(),
-            trace_dir: burrow_provider::env::var_os("BURROW_AGY_TRACE").map(PathBuf::from),
+            trace_dir: std::env::var_os("BURROW_AGY_TRACE").map(PathBuf::from),
             plugin_dir: None,
         };
         if let Err(err) = provider.refresh_models() {
@@ -221,10 +221,6 @@ impl Provider for AntigravityProvider {
             commands,
             events: event_rx,
         })
-    }
-
-    fn opening_items(&self, _spec: &SessionSpec) -> Vec<Value> {
-        vec![catalog::full_access_notice()]
     }
 }
 

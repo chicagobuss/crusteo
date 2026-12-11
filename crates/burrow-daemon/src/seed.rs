@@ -30,7 +30,7 @@ pub fn agent(id: &str, cwd: &str, workspace_id: Option<&str>, title: &str) -> Ag
         thinking_option_id: None,
         effective_thinking_option_id: None,
         created_at: now.clone(),
-        updated_at: now,
+        updated_at: now.clone(),
         last_user_message_at: None,
         status: AgentStatus::Idle,
         active_turn: None,
@@ -57,6 +57,7 @@ pub fn agent(id: &str, cwd: &str, workspace_id: Option<&str>, title: &str) -> Ag
         archived_at: None,
         last_reply_preview: None,
         cli: None,
+        last_activity_at: Some(now),
     }
 }
 

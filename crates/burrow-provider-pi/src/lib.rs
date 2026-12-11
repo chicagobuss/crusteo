@@ -81,7 +81,7 @@ impl PiProvider {
         Some(Self {
             binary,
             version,
-            trace_dir: burrow_provider::env::var_os("BURROW_PI_TRACE").map(PathBuf::from),
+            trace_dir: std::env::var_os("BURROW_PI_TRACE").map(PathBuf::from),
             models: Arc::default(),
             extension_dir: None,
         })

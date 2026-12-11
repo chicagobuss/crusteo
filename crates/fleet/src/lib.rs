@@ -5,6 +5,7 @@
 //! That keeps the reducers testable against captured frames.
 
 pub mod agent_messages;
+pub mod bands;
 pub mod cli_watch;
 pub mod clock;
 pub mod creation;
@@ -19,11 +20,13 @@ pub mod prompt;
 pub mod prompt_index;
 pub mod providers;
 pub mod questions;
+pub mod queue;
 pub mod requests;
 pub mod sidebar;
 pub mod state_list;
 pub mod subagents;
 pub mod sync;
+pub mod tiers;
 pub mod timeline;
 pub mod workspace_archive;
 
@@ -211,6 +214,24 @@ impl Fleet {
         }
     }
 
+    /// This fleet with `configs` as its hosts: a host whose config is the
+    /// same keeps what it has loaded, and the label catalog stays. In reef
+    /// mode the first hosts come in the same answer as the catalog, set
+    /// just before them; a fleet that dropped it drew every lane in the
+    /// colour its name picks until the next poll.
+    pub fn with_hosts(&self, configs: impl IntoIterator<Item = HostConfig>) -> Self {
+        let mut next = Self::new(configs);
+        for host in &mut next.hosts {
+            if let Some(previous) = self.host(host.id())
+                && previous.config == host.config
+            {
+                *host = previous.clone();
+            }
+        }
+        next.labels = self.labels.clone();
+        next
+    }
+
     pub fn host(&self, id: &HostId) -> Option<&Host> {
         self.hosts.iter().find(|host| host.id() == id)
     }
@@ -338,6 +359,40 @@ mod tests {
         assert_eq!(shown, ["a1", "a3"]);
         // Lookups by id still find a hidden agent.
         assert!(fleet.agent(&HostId::new("a"), "a2").is_some());
+    }
+
+    #[test]
+    fn new_hosts_keep_the_label_catalog_and_what_unchanged_hosts_loaded() {
+        let host = |name: &str, endpoint: &str| HostConfig {
+            id: HostId::new(name),
+            name: name.into(),
+            endpoint: Some(endpoint.into()),
+            ..Default::default()
+        };
+        // Reef mode starts with no hosts; its first answer sets the
+        // catalog, then the hosts.
+        let mut fleet = Fleet::new([]);
+        fleet.labels = Some(labels::Catalog {
+            revision: 7,
+            ..Default::default()
+        });
+        let fleet = fleet.with_hosts([host("a", "ws://a"), host("b", "ws://b")]);
+        assert_eq!(fleet.labels.as_ref().map(|c| c.revision), Some(7));
+
+        let mut fleet = fleet;
+        fleet.hosts[0]
+            .directory
+            .apply_push(&json!({"type": "agent_update",
+            "payload": {"kind": "upsert", "agent": {"id": "a1", "status": "idle"}}}));
+        fleet.hosts[1]
+            .directory
+            .apply_push(&json!({"type": "agent_update",
+            "payload": {"kind": "upsert", "agent": {"id": "b1", "status": "idle"}}}));
+        // a is unchanged and keeps its agents; b moved and starts again.
+        let next = fleet.with_hosts([host("a", "ws://a"), host("b", "ws://b2")]);
+        assert!(next.agent(&HostId::new("a"), "a1").is_some());
+        assert!(next.agent(&HostId::new("b"), "b1").is_none());
+        assert_eq!(next.labels.as_ref().map(|c| c.revision), Some(7));
     }
 
     #[test]

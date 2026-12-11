@@ -75,13 +75,35 @@ const SECTIONS: &[Section] = &[
             (&["Esc"], "Leave focus mode, or collapse the card"),
             (&["Mod", "Wheel"], "Make lanes wider or narrower"),
             (&["Middle-drag"], "Pan the board"),
+            (
+                &["Mod", "F"],
+                "Find on the board, then in older conversations",
+            ),
+            (
+                &["Mod", "Shift", "F"],
+                "Ask a question, where something answers",
+            ),
+        ],
+    ),
+    (
+        "Find",
+        &[
+            (&["↑", "↓"], "Step through the results"),
+            (
+                &["Enter"],
+                "Open the result chosen; with none, search older ones now",
+            ),
+            (&["?", "Enter"], "Ask: a question after a ?"),
         ],
     ),
     (
         "History's Grep box",
         &[
             (&["↑", "↓"], "Move the ring through the agents"),
-            (&["Enter"], "Open the ringed agent"),
+            (
+                &["Enter"],
+                "Open the ringed agent; with none, search older ones now",
+            ),
             (&["Esc"], "Empty the box; when it is empty, close History"),
         ],
     ),

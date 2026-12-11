@@ -88,6 +88,25 @@ pub mod feature {
     /// sender outside Burrow (`burrow send --from`). A daemon without it
     /// takes such a prompt as its user's, so `--from` is refused there.
     pub const MESSAGE_SOURCE_NAME: &str = "burrowMessageSourceName";
+    /// Paseo 0.17.2: an agent's `send_agent_message_request` takes
+    /// `activeTurnBehavior` `steer`, `queue` or `interrupt`, and an agent's
+    /// unset behaviour steers (queues where the provider cannot steer).
+    /// Paseo's CLI refuses `--behavior steer` from inside an agent on a host
+    /// without it (`websocket-server.ts:2518-2519` at v0.19.1).
+    pub const AGENT_ACTIVE_TURN_BEHAVIORS: &str = "agentActiveTurnBehaviors";
+    /// Paseo 0.18.2: a person's prompt takes `activeTurnBehavior: "queue"`,
+    /// and waits in the host's queue for the running turn to end
+    /// (`websocket-server.ts:2520-2521`).
+    pub const NON_AGENT_MESSAGE_QUEUE: &str = "nonAgentMessageQueue";
+    /// Paseo 0.18.2: the host queues agents' messages, saved, and serves
+    /// the queue (`agent.queue.sync`, `agent.queue.update`,
+    /// `agent.queue.withdraw`, `agent.queue.promote`), and a send's reply
+    /// carries its receipt (`websocket-server.ts:2522-2523`).
+    pub const AGENT_MESSAGE_QUEUE: &str = "agentMessageQueue";
+    /// Paseo 0.19: `agent.provider.switch.request` moves a chat to another
+    /// provider, keeping its conversation (`websocket-server.ts:2422-2423`
+    /// at v0.19.1, which always sets it).
+    pub const PROVIDER_SWITCHING: &str = "providerSwitching";
     // P1
     pub const PROVIDERS_SNAPSHOT: &str = "providersSnapshot";
     pub const CREATION_LIFECYCLE: &str = "creationLifecycle";
@@ -103,6 +122,10 @@ pub mod feature {
     /// A resize says whether it claims the terminal's size or only updates
     /// it from the client that holds it.
     pub const TERMINAL_SIZE_OWNERSHIP: &str = "terminal-size-ownership";
+    /// Review's "All changes": `subscribe_checkout_diff_request` with
+    /// `compare.mode` `"all"`. Without it the app says to update the host
+    /// and does not ask. Paseo 0.12.
+    pub const CHECKOUT_DIFF_ALL: &str = "checkoutDiffAll";
 }
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -138,8 +161,15 @@ pub const P0_FEATURES: &[&str] = &[
     feature::WORKSPACE_TERMINALS,
     feature::TERMINAL_RESTORE_MODES,
     feature::TERMINAL_SIZE_OWNERSHIP,
+    feature::CHECKOUT_DIFF_ALL,
     feature::FLEET_ROUTING,
     feature::MESSAGE_SOURCE_NAME,
+    // Paseo 0.19.1's host queue (crusteo 0.3.0, M4).
+    feature::AGENT_ACTIVE_TURN_BEHAVIORS,
+    feature::NON_AGENT_MESSAGE_QUEUE,
+    feature::AGENT_MESSAGE_QUEUE,
+    // Paseo 0.19.1's provider switching (crusteo 0.3.0, M7).
+    feature::PROVIDER_SWITCHING,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -202,6 +232,15 @@ mod tests {
         assert_eq!(payload["features"]["pushTokenRevocation"], true);
         assert_eq!(payload["features"]["importSessionWorkspaceTarget"], true);
         assert_eq!(payload["features"]["importSessionSearch"], true);
+        assert_eq!(payload["features"]["checkoutDiffAll"], true);
+        for queue in [
+            "agentActiveTurnBehaviors",
+            "nonAgentMessageQueue",
+            "agentMessageQueue",
+        ] {
+            assert_eq!(payload["features"][queue], true, "{queue}");
+        }
+        assert_eq!(payload["features"]["providerSwitching"], true);
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
     }
 }

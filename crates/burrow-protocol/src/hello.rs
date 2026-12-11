@@ -37,6 +37,9 @@ impl Hello {
     /// Schema validation only. The daemon then checks, in Paseo's order: the
     /// protocol version, auth, an empty trimmed clientId, a reserved clientId.
     pub fn from_frame(frame: Value) -> Result<Self, String> {
+        if frame.get("auth").is_some_and(Value::is_null) {
+            return Err("auth must be an object, not null".into());
+        }
         serde_json::from_value(frame).map_err(|err| err.to_string())
     }
 
@@ -86,6 +89,14 @@ pub mod capability {
     pub const TIMELINE_NOTIFICATIONS: &str = "timeline_notifications";
     pub const PLUGIN_TIMELINE_ITEMS: &str = "plugin_timeline_items";
     pub const WORKSPACE_SETUP_BLOCKED: &str = "workspace_setup_blocked";
+    /// Paseo 0.19: the client reads `provider_switch` timeline items; a
+    /// daemon leaves them out for one that does not say so.
+    pub const TIMELINE_PROVIDER_SWITCHES: &str = "timeline_provider_switches";
+    /// Paseo 0.17.2's clients (`client-capabilities.ts:65-68` at v0.19.1):
+    /// the client knows the active-turn behaviours. From a client without
+    /// it, an agent's message queues unless it asks to interrupt, as Paseo
+    /// maps it (`COMPAT(agentActiveTurnBehaviors)`).
+    pub const AGENT_ACTIVE_TURN_BEHAVIORS: &str = "agent_active_turn_behaviors";
 }
 
 #[cfg(test)]

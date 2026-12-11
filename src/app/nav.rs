@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use fleet::lanes::{LabelLaneMode, LaneGrouping};
+use fleet::lanes::LaneGrouping;
 use fleet::sidebar::{Filters, Grouping};
 use fleet::{Fleet, HostId};
 use gpui_kit::gpui::{Context, EventEmitter};
@@ -18,6 +18,10 @@ pub const LANE_WIDTH_DEFAULT: f32 = 360.;
 /// layout of columns.
 pub const COLUMN_WIDTH_MIN: f32 = 200.;
 pub const COLUMN_WIDTH_MAX: f32 = 600.;
+/// The gap between columns in every layout of them, by default and at
+/// most (Settings, Layout).
+pub const COLUMN_GAP_DEFAULT: f32 = 6.;
+pub const COLUMN_GAP_MAX: f32 = 15.;
 
 /// A layout's column width until the user picks one.
 pub fn column_width_default(layout: &str) -> f32 {
@@ -130,71 +134,15 @@ impl Selection {
 }
 
 /// Moves past the neighbouring displayed column while preserving every
-/// hidden lane in the saved order. The other keys retain their relative order.
+/// hidden lane in the saved order. Grouped by tier, it moves within its
+/// band, or its band when alone in it ([`fleet::bands::step`]).
 fn reorder_visible_lanes(
     keys: &[String],
     key: &str,
     delta: isize,
     collapsed: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
-    let visible: Vec<usize> = keys
-        .iter()
-        .enumerate()
-        .filter(|(_, key)| !collapsed.contains(*key))
-        .map(|(index, _)| index)
-        .collect();
-    let source = visible.iter().position(|&index| keys[index] == key)?;
-    let target = source.checked_add_signed(delta)?;
-    let from = visible[source];
-    let to = *visible.get(target)?;
-    if from == to {
-        return None;
-    }
-    let mut order = keys.to_vec();
-    let lane = order.remove(from);
-    order.insert(to, lane);
-    Some(order)
-}
-
-/// `keys`, every lane in order with its band's key, with the lanes of the
-/// band `run` moved past the next lane or band on the `step` side, skipping
-/// those wholly collapsed. `None` when nothing moves.
-fn move_run(
-    keys: &[(String, Option<String>)],
-    run: &str,
-    step: isize,
-    collapsed: &BTreeSet<String>,
-) -> Option<Vec<String>> {
-    // Each band's lanes are one unit; every other lane its own.
-    let mut units: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
-    for (key, band) in keys {
-        match (band.as_deref(), units.last_mut()) {
-            (Some(band), Some((Some(last), lanes))) if *last == band => lanes.push(key),
-            (band, _) => units.push((band, vec![key])),
-        }
-    }
-    let hidden = |unit: &(Option<&str>, Vec<&str>)| {
-        unit.0
-            .is_some_and(|band| collapsed.contains(&fleet::lanes::band_collapse_key(band)))
-            || unit.1.iter().all(|key| collapsed.contains(*key))
-    };
-    let from = units.iter().position(|unit| unit.0 == Some(run))?;
-    let mut to = from;
-    loop {
-        to = to.checked_add_signed(step.signum())?;
-        if !hidden(units.get(to)?) {
-            break;
-        }
-    }
-    let unit = units.remove(from);
-    units.insert(to, unit);
-    Some(
-        units
-            .into_iter()
-            .flat_map(|(_, lanes)| lanes)
-            .map(str::to_string)
-            .collect(),
-    )
+    fleet::bands::step(keys, key, fleet::bands::Step::By(delta), collapsed)
 }
 
 /// `keys` with `key` moved to where `target` is: after it when it was to
@@ -228,6 +176,8 @@ fn place_as_shown(keys: &[String], shown: &[String], key: &str) -> Option<Vec<St
         from
     };
     order.insert(to, lane);
+    // Grouped by tier, it stays in its band.
+    let order = fleet::bands::regroup(&order, &[key]);
     (order != keys).then_some(order)
 }
 
@@ -306,18 +256,17 @@ pub struct Nav {
     /// Groups showing all rows instead of the first 20.
     pub show_all: BTreeSet<String>,
     pub lane_grouping: LaneGrouping,
-    pub lane_label_mode: LabelLaneMode,
     /// Column keys in the user's order. Empty means the default sort.
     pub lane_order: Vec<String>,
     pub lane_collapsed: BTreeSet<String>,
-    /// Lane keys of labels shown as bands over their agents' lanes.
-    pub lane_bands: BTreeSet<String>,
     /// Lanes column width, before fitting to the view.
     pub lane_width: f32,
     pub lane_fit: bool,
     /// Other layouts' column widths, by layout id; see [`Self::column_width`].
     column_widths: BTreeMap<String, f32>,
     column_fit: BTreeSet<String>,
+    /// Pixels between columns, 0 to [`COLUMN_GAP_MAX`].
+    pub column_gap: f32,
     pub follow_relabel: bool,
     pub colored_lanes: bool,
     pub recency_headers: bool,
@@ -449,10 +398,8 @@ impl Nav {
             panel_gen: 0,
             show_all: BTreeSet::new(),
             lane_grouping: LaneGrouping::parse(&ui.lane_grouping),
-            lane_label_mode: LabelLaneMode::parse(&ui.lane_label_mode),
             lane_order: ui.lane_order,
             lane_collapsed: ui.lane_collapsed.into_iter().collect(),
-            lane_bands: ui.lane_bands.into_iter().collect(),
             lane_width: ui
                 .lane_width
                 .unwrap_or(LANE_WIDTH_DEFAULT)
@@ -462,6 +409,9 @@ impl Nav {
                 .map(|(layout, width)| (layout, width.clamp(COLUMN_WIDTH_MIN, COLUMN_WIDTH_MAX)))
                 .collect(),
             column_fit: ui.column_fit.into_iter().collect(),
+            column_gap: (ui.column_gap)
+                .unwrap_or(COLUMN_GAP_DEFAULT)
+                .clamp(0., COLUMN_GAP_MAX),
             follow_relabel: ui.follow_relabel.unwrap_or(true),
             colored_lanes: ui.colored_lanes,
             recency_headers: ui.recency_headers.unwrap_or(true),
@@ -469,7 +419,9 @@ impl Nav {
             zoom: ui.zoom.unwrap_or(1.).clamp(0.25, 5.),
             appearance: crate::theme::Appearance::parse(&ui.appearance),
             toolbars: ui.toolbars,
-            lane_filter: ui.lane_filter,
+            // Every start shows the whole fleet: a filter left on from last
+            // time hides agents with nothing on screen to say why.
+            lane_filter: LaneFilter::default(),
             pinned_workspaces: ui.pinned_workspaces.into_iter().collect(),
             card_order: ui.card_order,
             ordering_revision: 0,
@@ -579,10 +531,8 @@ impl Nav {
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect(),
             lane_grouping: self.lane_grouping.as_str().to_string(),
-            lane_label_mode: self.lane_label_mode.as_str().to_string(),
             lane_order: self.lane_order.clone(),
             lane_collapsed: self.lane_collapsed.iter().cloned().collect(),
-            lane_bands: self.lane_bands.iter().cloned().collect(),
             lane_width: Some(self.lane_width),
             lane_fit: self.lane_fit,
             follow_relabel: Some(self.follow_relabel),
@@ -608,6 +558,7 @@ impl Nav {
             window_border_color: self.window_border_color.clone(),
             column_widths: self.column_widths.clone(),
             column_fit: self.column_fit.iter().cloned().collect(),
+            column_gap: Some(self.column_gap),
             workspace_choices: self.workspace_choices.clone(),
             add_project_host: self.add_project_host.clone(),
             agent_choices: self.agent_choices.clone(),
@@ -846,15 +797,6 @@ impl Nav {
         cx.notify();
     }
 
-    pub fn set_lane_label_mode(&mut self, mode: LabelLaneMode, cx: &mut Context<Self>) {
-        if self.lane_label_mode == mode {
-            return;
-        }
-        self.lane_label_mode = mode;
-        self.save();
-        cx.notify();
-    }
-
     /// The column width the user picked in `layout`, before fitting to the
     /// view. Each layout of columns keeps its own; Lanes' is
     /// [`Self::lane_width`].
@@ -890,6 +832,19 @@ impl Nav {
                     self.column_widths.insert(layout.to_string(), width);
                 }
             }
+            cx.notify();
+        }
+        if persist {
+            self.save();
+        }
+    }
+
+    /// The gap between columns, whole pixels. A slider calls this as it
+    /// moves; `persist` saves, as its release does.
+    pub fn set_column_gap(&mut self, gap: f32, persist: bool, cx: &mut Context<Self>) {
+        let gap = gap.round().clamp(0., COLUMN_GAP_MAX);
+        if self.column_gap != gap {
+            self.column_gap = gap;
             cx.notify();
         }
         if persist {
@@ -1140,37 +1095,6 @@ impl Nav {
         }
     }
 
-    /// Reef mode: what Lanes saved by label name (lane order, collapsed
-    /// lanes, colour choices, the label filter) keyed by the catalog's
-    /// label ids instead, as its lanes are. Keys already ids, and names the
-    /// catalog lacks, stay as they are.
-    pub fn adopt_label_ids(&mut self, catalog: &fleet::labels::Catalog, cx: &mut Context<Self>) {
-        let map =
-            |key: &String| fleet::lanes::key_with_ids(catalog, key).unwrap_or_else(|| key.clone());
-        let order: Vec<String> = self.lane_order.iter().map(map).collect();
-        let collapsed: BTreeSet<String> = self.lane_collapsed.iter().map(map).collect();
-        let bands: BTreeSet<String> = self.lane_bands.iter().map(map).collect();
-        let colors: BTreeMap<String, String> = (self.lane_color_choices.iter())
-            .map(|(key, color)| (map(key), color.clone()))
-            .collect();
-        let labels: BTreeSet<String> = self.lane_filter.labels.iter().map(map).collect();
-        if order == self.lane_order
-            && collapsed == self.lane_collapsed
-            && bands == self.lane_bands
-            && colors == self.lane_color_choices
-            && labels == self.lane_filter.labels
-        {
-            return;
-        }
-        self.lane_order = order;
-        self.lane_collapsed = collapsed;
-        self.lane_bands = bands;
-        self.lane_color_choices = colors;
-        self.lane_filter.labels = labels;
-        self.save();
-        cx.notify();
-    }
-
     pub fn set_lane_filter(&mut self, filter: LaneFilter, cx: &mut Context<Self>) {
         if self.lane_filter == filter {
             return;
@@ -1274,6 +1198,15 @@ impl Nav {
         cx.notify();
     }
 
+    /// Forgets this desktop's own colour for lane `key`, so the one shared
+    /// at Reef shows.
+    pub fn clear_lane_color(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.lane_color_choices.remove(key).is_some() {
+            self.save();
+            cx.notify();
+        }
+    }
+
     pub fn set_lane_collapsed(&mut self, key: &str, collapsed: bool, cx: &mut Context<Self>) {
         let changed = if collapsed {
             self.lane_collapsed.insert(key.to_string())
@@ -1284,37 +1217,6 @@ impl Nav {
             self.save();
             cx.notify();
         }
-    }
-
-    /// Shows the label whose lane key is `key` as a band, or stops.
-    pub fn set_lane_band(&mut self, key: &str, band: bool, cx: &mut Context<Self>) {
-        let changed = if band {
-            self.lane_bands.insert(key.to_string())
-        } else {
-            self.lane_bands.remove(key)
-        };
-        if changed {
-            self.save();
-            cx.notify();
-        }
-    }
-
-    /// Moves the run of lanes `run` (a band's, in `keys`, the lanes in their
-    /// current order) past the next lane or band on the `step` side that is
-    /// not collapsed. Every lane then sticks in that order.
-    pub fn move_lane_run(
-        &mut self,
-        keys: &[(String, Option<String>)],
-        run: &str,
-        step: isize,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(order) = move_run(keys, run, step, &self.lane_collapsed) else {
-            return;
-        };
-        self.lane_order = order;
-        self.save();
-        cx.notify();
     }
 
     /// `keys` is the current visual order. The moved column, and every
@@ -1343,19 +1245,14 @@ impl Nav {
         first: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut order = keys.to_vec();
-        let Some(index) = order.iter().position(|item| item == key) else {
+        let step = if first {
+            fleet::bands::Step::First
+        } else {
+            fleet::bands::Step::Last
+        };
+        let Some(order) = fleet::bands::step(keys, key, step, &self.lane_collapsed) else {
             return;
         };
-        let lane = order.remove(index);
-        if first {
-            order.insert(0, lane);
-        } else {
-            order.push(lane);
-        }
-        if order == keys {
-            return;
-        }
         self.lane_order = order;
         self.save();
         cx.notify();
@@ -1575,40 +1472,5 @@ mod visible_order_tests {
         assert!(reorder_visible_lanes(&keys, "b", 1, &collapsed).is_none());
         assert!(reorder_visible_lanes(&keys, "hidden", 1, &collapsed).is_none());
         assert!(reorder_visible_lanes(&keys, "missing", 1, &collapsed).is_none());
-    }
-
-    #[test]
-    fn a_band_moves_as_one_past_a_lane_or_a_band_and_over_hidden_ones() {
-        let lane = |key: &str, band: Option<&str>| (key.to_string(), band.map(str::to_string));
-        let keys = [
-            lane("a", None),
-            lane("g1", Some("g")),
-            lane("g2", Some("g")),
-            lane("h", None),
-            lane("p1", Some("p")),
-            lane("q1", Some("q")),
-        ];
-        let none = BTreeSet::new();
-        assert_eq!(
-            move_run(&keys, "g", -1, &none).unwrap(),
-            ["g1", "g2", "a", "h", "p1", "q1"]
-        );
-        assert_eq!(
-            move_run(&keys, "g", 1, &none).unwrap(),
-            ["a", "h", "g1", "g2", "p1", "q1"]
-        );
-        // Past a whole band, not into it.
-        assert_eq!(
-            move_run(&keys, "p", 1, &none).unwrap(),
-            ["a", "g1", "g2", "h", "q1", "p1"]
-        );
-        // A collapsed lane, or band, is passed over to the next one shown.
-        let hidden = BTreeSet::from(["h".to_string(), fleet::lanes::band_collapse_key("p")]);
-        assert_eq!(
-            move_run(&keys, "g", 1, &hidden).unwrap(),
-            ["a", "h", "p1", "q1", "g1", "g2"]
-        );
-        assert!(move_run(&keys, "q", 1, &none).is_none());
-        assert!(move_run(&keys, "missing", 1, &none).is_none());
     }
 }

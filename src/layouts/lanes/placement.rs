@@ -1,10 +1,6 @@
 //! Expansion placement and acknowledgement decisions after directory changes.
 use crate::app::store::LabelChange;
-use fleet::{
-    HostId,
-    directory::label_key,
-    lanes::{Lane, LaneKind, is_combination_key},
-};
+use fleet::{HostId, directory::label_key, lanes::Lane, tiers::Path};
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
@@ -23,12 +19,6 @@ impl Progress {
             }
         }
     }
-    pub fn changes(&self) -> &[LabelChange] {
-        match self {
-            Self::Writing => &[],
-            Self::Acknowledged(changes) => changes,
-        }
-    }
 }
 
 pub fn landed(labels: &[String], changes: &[LabelChange]) -> bool {
@@ -45,13 +35,15 @@ fn view<L: Borrow<Lane>>(lanes: &[L]) -> Vec<&Lane> {
     lanes.iter().map(Borrow::borrow).collect()
 }
 
+/// Where the agent's card is now, by preference: `target` (the lane a
+/// relabel sent it to), then `source` (the lane it was in), then any lane
+/// that has it.
 pub fn destination(
     lanes: &[impl Borrow<Lane>],
     source: &str,
     host: &HostId,
     agent: &str,
-    changes: &[LabelChange],
-    label_grouping: bool,
+    target: Option<&str>,
 ) -> Option<usize> {
     let lanes = view(lanes);
     let contains = |lane: &Lane| {
@@ -59,29 +51,10 @@ pub fn destination(
             .iter()
             .any(|card| &card.host == host && card.agent_id == agent)
     };
-    // A conversation opened in an exact-set lane stays in an exact-set lane
-    // after relabeling when that view is available, including in Both mode.
-    if is_combination_key(source)
-        && let Some(index) = lanes
-            .iter()
-            .position(|lane| lane.is_combination() && contains(lane))
-    {
-        return Some(index);
-    }
-    if label_grouping {
-        for change in changes.iter().filter(|change| change.assigned) {
-            if let Some(index) = lanes.iter().position(|lane| {
-                lane.kind == LaneKind::Label
-                    && lane.label_keys == [label_key(&change.name)]
-                    && contains(lane)
-            }) {
-                return Some(index);
-            }
-        }
-    }
-    lanes
-        .iter()
-        .position(|lane| lane.key == source && contains(lane))
+    let at = |key: &str| (lanes.iter()).position(|lane| lane.key == key && contains(lane));
+    target
+        .and_then(at)
+        .or_else(|| at(source))
         .or_else(|| lanes.iter().position(|lane| contains(lane)))
 }
 
@@ -95,24 +68,23 @@ pub struct ViewMembership {
 struct AgentMembership {
     agent: (HostId, String),
     live: bool,
+    /// Its tiers, which decide its lane when grouping by label.
+    tiers: Path,
     workspace: Option<WorkspaceMembership>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspaceMembership {
     workspace: (HostId, String),
     present: bool,
-    labels: Vec<String>,
+    background: bool,
 }
 pub fn view_membership(fleet: &fleet::Fleet, focused: Option<&(HostId, String)>) -> ViewMembership {
     let workspace = |host: &HostId, id: &str| {
         let found = fleet.workspace(host, id);
-        let labels = found
-            .map(|workspace| fleet::lanes::label_set(workspace).into_keys().collect())
-            .unwrap_or_default();
         WorkspaceMembership {
             workspace: (host.clone(), id.into()),
             present: found.is_some(),
-            labels,
+            background: found.is_some_and(|workspace| workspace.background),
         }
     };
     ViewMembership {
@@ -121,6 +93,9 @@ pub fn view_membership(fleet: &fleet::Fleet, focused: Option<&(HostId, String)>)
             AgentMembership {
                 agent: key.clone(),
                 live: agent.is_some_and(|agent| agent.archived_at.is_none()),
+                tiers: agent
+                    .map(|agent| fleet::tiers::path(&agent.labels))
+                    .unwrap_or_default(),
                 workspace: agent
                     .and_then(|agent| agent.workspace_id.as_ref())
                     .map(|id| workspace(&key.0, id)),
@@ -135,7 +110,7 @@ pub fn focus_destination(
 ) -> Option<usize> {
     let lanes = view(lanes);
     let found = if let Some((host, agent)) = focused {
-        destination(&lanes, source.unwrap_or_default(), host, agent, &[], false)
+        destination(&lanes, source.unwrap_or_default(), host, agent, None)
     } else {
         source.and_then(|key| lanes.iter().position(|lane| lane.key == key))
     };
@@ -205,7 +180,7 @@ pub fn relocate(
                 } else if protected.contains(agent) {
                     source.clone()
                 } else {
-                    destination(&lanes, source, &agent.0, &agent.1, &[], false)
+                    destination(&lanes, source, &agent.0, &agent.1, None)
                         .map_or_else(|| source.clone(), |index| lanes[index].key.clone())
                 };
             (target, source, agent)
@@ -233,14 +208,13 @@ mod tests {
     fn lane(key: &str) -> Lane {
         Lane {
             key: key.into(),
-            kind: LaneKind::Label,
+            kind: fleet::lanes::LaneKind::Label,
             title: key.into(),
             color: None,
-            label_keys: vec![key.into()],
+            path: vec![Some(key.into())],
             hosts: vec![HostId::new("mac")],
             workspaces: vec![],
             collapsed: false,
-            band: None,
             cards: vec![LaneCard {
                 host: HostId::new("mac"),
                 agent_id: "a".into(),
@@ -258,14 +232,15 @@ mod tests {
     }
 
     #[test]
-    fn membership_tracks_external_relabels_without_following_status_pushes() {
+    fn membership_tracks_external_retiering_without_following_status_pushes() {
         let workspace = serde_json::from_value(serde_json::json!({
             "id": "w", "projectId": "p", "name": "w", "labels": ["A", "B"]
         }))
         .unwrap();
         let agent = paseo_client::proto::Agent::from_value(serde_json::json!({
             "id": "a", "workspaceId": "w", "status": "done",
-            "updatedAt": "2026-10-01T00:00:00Z", "provider": "claude"
+            "updatedAt": "2026-10-01T00:00:00Z", "provider": "claude",
+            "labels": {"crusteo_t1": "home"}
         }))
         .unwrap();
         let mut fleet = fleet::Fleet {
@@ -286,29 +261,27 @@ mod tests {
         };
         let focused = (HostId::new("mac"), "a".into());
         let before = view_membership(&fleet, Some(&focused));
+        // Its status, title, its tier spelled another way, and its
+        // workspace's labels change none of its lanes.
         fleet.hosts[0]
             .directory
             .workspaces
             .get_mut("w")
             .unwrap()
-            .labels = vec![" b ".into(), "a".into(), "A".into(), " ".into()];
+            .labels = vec!["C".into()];
         fleet.hosts[0].directory.agents.insert(
             "a".into(),
             paseo_client::proto::Agent::from_value(serde_json::json!({
                 "id": "a", "workspaceId": "w", "status": "running",
                 "updatedAt": "2026-10-04T12:00:00Z", "provider": "claude",
-                "activeTurn": {"phase": "open"}, "title": "new title"
+                "activeTurn": {"phase": "open"}, "title": "new title",
+                "labels": {"crusteo_t1": " Home ", "role": "builder"}
             }))
             .unwrap(),
         );
         assert_eq!(view_membership(&fleet, Some(&focused)), before);
-        fleet.hosts[0]
-            .directory
-            .workspaces
-            .get_mut("w")
-            .unwrap()
-            .labels
-            .push("C".into());
+        (fleet.hosts[0].directory.agents.get_mut("a").unwrap().labels)
+            .insert("crusteo_t2".into(), serde_json::json!("search"));
         let relabelled = view_membership(&fleet, Some(&focused));
         assert_ne!(relabelled.focused, before.focused);
         fleet.hosts[0].directory.workspaces.remove("w");
@@ -324,13 +297,12 @@ mod tests {
 
     #[test]
     fn focus_follows_its_card_and_falls_back_when_removed() {
-        let mut combo = lane("\u{0}label-set:[\"b\",\"c\"]");
-        combo.kind = LaneKind::Combination;
-        combo.label_keys = vec!["b".into(), "c".into()];
-        let lanes = vec![lane("b"), combo];
+        let mut gone = lane("b");
+        gone.cards.clear();
+        let lanes = vec![gone, lane("c")];
         let focused = (HostId::new("mac"), "a".into());
         assert_eq!(
-            focus_destination(&lanes, Some("\u{0}label-set:[\"a\",\"b\"]"), Some(&focused),),
+            focus_destination(&lanes, Some("b"), Some(&focused)),
             Some(1)
         );
         assert_eq!(focus_destination(&lanes, Some("removed"), None), Some(0));
@@ -349,9 +321,7 @@ mod tests {
     fn view_outcome_follows_its_card_and_honors_follow_without_hidden_focus() {
         let mut old = lane("b");
         old.cards.clear();
-        let mut combo = lane("\u{0}label-set:[\"b\",\"c\"]");
-        combo.kind = LaneKind::Combination;
-        combo.label_keys = vec!["b".into(), "c".into()];
+        let mut combo = lane("c");
         combo.workspaces.push(fleet::LaneWorkspace {
             host: HostId::new("mac"),
             workspace_id: "w".into(),
@@ -428,84 +398,30 @@ mod tests {
         assert_eq!(empty.scroll_to, None);
     }
     #[test]
-    fn combinations_keep_expansion_kind() {
-        let mut combo = lane("\u{0}label-set:[\"b\",\"c\"]");
-        combo.kind = LaneKind::Combination;
-        combo.label_keys = vec!["b".into(), "c".into()];
-        combo.workspaces = vec![fleet::LaneWorkspace {
-            host: HostId::new("mac"),
-            workspace_id: "multi".into(),
-            name: "multi".into(),
-            background: false,
-        }];
-        let mut individual = lane("b");
-        individual.workspaces = vec![fleet::LaneWorkspace {
-            host: HostId::new("mac"),
-            workspace_id: "single".into(),
-            name: "single".into(),
-            background: false,
-        }];
-        let lanes = vec![individual.clone(), combo.clone()];
-        let added = vec![LabelChange {
-            name: "b".into(),
-            color: "red".into(),
-            assigned: true,
-        }];
-        let old_combo = "\u{0}label-set:[\"a\",\"c\"]";
+    fn a_moved_card_is_followed_to_its_target_then_its_source_then_anywhere() {
+        let lanes = vec![lane("old"), lane("new"), lane("other")];
+        let mac = HostId::new("mac");
+        assert_eq!(destination(&lanes, "old", &mac, "a", Some("new")), Some(1));
+        assert_eq!(destination(&lanes, "old", &mac, "a", None), Some(0));
+        assert_eq!(destination(&lanes, "old", &mac, "a", Some("gone")), Some(0));
+        assert_eq!(destination(&lanes[1..], "old", &mac, "a", None), Some(0));
         assert_eq!(
-            destination(&lanes, old_combo, &HostId::new("mac"), "a", &added, true),
-            Some(1)
+            destination(&lanes, "old", &mac, "missing", Some("new")),
+            None
         );
-        assert_eq!(
-            destination(&lanes, "old", &HostId::new("mac"), "a", &added, true),
-            Some(0)
-        );
-        assert_eq!(
-            destination(&lanes[1..], "b", &HostId::new("mac"), "a", &[], false),
-            Some(0)
-        );
-        let a = (HostId::new("mac"), "a".into());
-        let old = BTreeMap::from([("b".into(), a.clone()), (old_combo.into(), a.clone())]);
-        let relocated = relocate(&old, &[combo.clone()], &[], Some(&a), None);
-        assert_eq!(relocated.len(), 1);
-        assert_eq!(relocated.get(&combo.key), Some(&a));
-        assert_eq!(
-            relocate(&relocated, &[individual], &[], Some(&a), None).get("b"),
-            Some(&a)
-        );
+        let a = (mac.clone(), "a".into());
+        let old = BTreeMap::from([("old".into(), a.clone())]);
+        let relocated = relocate(&old, &lanes[1..], &[], Some(&a), None);
+        assert_eq!(relocated.get("new"), Some(&a));
     }
 
     #[test]
-    fn prefer_added_label_and_preserve_source_in_other_groupings() {
-        let lanes = vec![lane("old"), lane("new")];
+    fn workspace_labels_land_when_each_change_shows() {
         let changes = vec![LabelChange {
             name: " NEW ".into(),
             color: "teal".into(),
             assigned: true,
         }];
-        assert_eq!(
-            destination(&lanes, "old", &HostId::new("mac"), "a", &changes, true),
-            Some(1)
-        );
-        assert_eq!(
-            destination(&lanes, "old", &HostId::new("mac"), "a", &changes, false),
-            Some(0)
-        );
-        assert_eq!(
-            destination(&lanes[1..], "old", &HostId::new("mac"), "a", &[], true),
-            Some(0)
-        );
-        assert_eq!(
-            destination(
-                &lanes,
-                "old",
-                &HostId::new("mac"),
-                "missing",
-                &changes,
-                true
-            ),
-            None
-        );
         assert!(landed(
             &["new".into(), "concurrent unrelated label".into()],
             &changes

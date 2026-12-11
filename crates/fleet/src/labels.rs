@@ -90,6 +90,9 @@ pub struct Catalog {
     pub import_summary: Vec<String>,
     /// Bumped on every change, so readers can tell theirs is stale.
     pub revision: u64,
+    /// How tier values look and sort (see [`crate::tiers`]). Clients that
+    /// predate tiers ignore it.
+    pub tiers: crate::tiers::Styles,
 }
 
 /// What an agent's [`KEY`] says.

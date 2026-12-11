@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-const FILE: &str = "paseo.pid";
+pub const FILE: &str = "paseo.pid";
 /// Slack for a boot instant derived from whole seconds of uptime (Paseo's).
 const BOOT_TOLERANCE_SECS: i64 = 5;
 
@@ -123,8 +123,56 @@ pub fn take(
     hostname: &str,
     started_at: &str,
 ) -> io::Result<Taken> {
+    take_file(home, FILE, listen, server_id, hostname, started_at)
+}
+
+/// Burrow's own lock, in its state directory, in the same format: how a
+/// `burrow` command finds the Burrow whose state it is, whether or not that
+/// Burrow holds Paseo's lock (it does not beside a running Paseo).
+pub const BURROW_FILE: &str = "burrow.pid";
+
+/// Takes Burrow's own lock ([`BURROW_FILE`]) in its state directory. Two
+/// Burrows on one state directory is a mistake, said in the log.
+pub fn take_own(burrow_home: &Path, daemon: &crate::Daemon) -> Option<Lock> {
+    let listen = daemon.local_endpoint.get()?.clone();
+    let hostname = daemon.config.hostname.clone().unwrap_or_default();
+    let path = burrow_home.join(BURROW_FILE);
+    match take_file(
+        burrow_home,
+        BURROW_FILE,
+        &listen,
+        &daemon.config.server_id,
+        &hostname,
+        &daemon.started_at,
+    ) {
+        Ok(Taken::Held(lock)) => Some(lock),
+        Ok(Taken::Busy(pid)) => {
+            warn!(path = %path.display(), pid, "another Burrow runs on this state directory");
+            None
+        }
+        Err(err) => {
+            warn!(path = %path.display(), %err, "could not write Burrow's own lock");
+            None
+        }
+    }
+}
+
+/// The address the Burrow holding `burrow_home`'s own lock listens on, when
+/// it runs.
+pub fn running_burrow(burrow_home: &Path) -> Option<String> {
+    running_listen_in(burrow_home, BURROW_FILE)
+}
+
+fn take_file(
+    home: &Path,
+    file: &str,
+    listen: &str,
+    server_id: &str,
+    hostname: &str,
+    started_at: &str,
+) -> io::Result<Taken> {
     private_dir(home)?;
-    let path = home.join(FILE);
+    let path = home.join(file);
     let pid = std::process::id();
     for _ in 0..3 {
         if let Some(text) = read(&path)? {
@@ -158,7 +206,11 @@ pub fn take(
         };
         match publish(&path, lock) {
             Ok(()) => {
-                info!(path = %path.display(), listen, "holding Paseo's daemon lock, so its CLI finds Burrow");
+                if file == FILE {
+                    info!(path = %path.display(), listen, "holding Paseo's daemon lock, so its CLI finds Burrow");
+                } else {
+                    info!(path = %path.display(), listen, "holding Burrow's own lock, so burrow commands find it");
+                }
                 return Ok(Taken::Held(Lock {
                     path,
                     pid,
@@ -219,7 +271,11 @@ fn parse(text: &str) -> Option<LockInfo> {
 /// The address the daemon holding `home`'s lock listens on, when a running
 /// one holds it: how `burrow status`, like Paseo's CLI, finds the daemon.
 pub fn running_listen(home: &Path) -> Option<String> {
-    let lock = parse(&read(&home.join(FILE)).ok()??)?;
+    running_listen_in(home, FILE)
+}
+
+pub(crate) fn running_listen_in(home: &Path, file: &str) -> Option<String> {
+    let lock = parse(&read(&home.join(file)).ok()??)?;
     owner_running(&lock).then_some(lock.listen).flatten()
 }
 
@@ -289,7 +345,7 @@ fn pid_running(_pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new()
         .recursive(true)
@@ -303,12 +359,12 @@ fn private_dir(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)
 }
 
 #[cfg(unix)]
-fn private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .write(true)
@@ -318,7 +374,7 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(not(unix))]
-fn private_file(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -392,6 +448,38 @@ mod tests {
             Taken::Held(lock) => lock,
             Taken::Busy(pid) => panic!("busy: {pid}"),
         }
+    }
+
+    /// Burrow's own lock, in its state directory, names it beside a Paseo
+    /// that holds Paseo's: a `burrow` command reads Burrow's first.
+    #[test]
+    fn burrows_own_lock_finds_it_beside_paseos() {
+        let paseo = scratch("paseo-home");
+        let burrow = scratch("burrow-home");
+        let started = crate::clock::now_iso();
+        // Paseo's daemon holds Paseo's lock on its own port.
+        let _paseo = held(take(&paseo, "127.0.0.1:6767", "srv_paseo", "box", &started).unwrap());
+        let own = held(
+            take_file(
+                &burrow,
+                BURROW_FILE,
+                "127.0.0.1:6797",
+                "srv_b",
+                "box",
+                &started,
+            )
+            .unwrap(),
+        );
+        assert_eq!(running_listen(&paseo).as_deref(), Some("127.0.0.1:6767"));
+        assert_eq!(running_burrow(&burrow).as_deref(), Some("127.0.0.1:6797"));
+        assert_eq!(
+            running_burrow(&paseo),
+            None,
+            "Paseo's home has no Burrow lock"
+        );
+        drop(own);
+        assert!(!burrow.join(BURROW_FILE).exists(), "gone when Burrow stops");
+        assert_eq!(running_burrow(&burrow), None);
     }
 
     #[test]
