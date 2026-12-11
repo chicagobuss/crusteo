@@ -215,6 +215,10 @@ async fn spawn_adapter(python: &str, envs: &[(&str, &str)], pipe_stderr: bool) -
         .local_addr()
         .unwrap()
         .port();
+    // What the adapter says goes to a file unless the test reads it, so a
+    // start that fails can say why: GitHub's macOS runner once timed out
+    // here with nothing to go on.
+    let said = std::env::temp_dir().join(format!("es-adapter-{port}.err"));
     let mut cmd = Command::new(python);
     cmd.arg("-I")
         .arg(adapter_script())
@@ -223,17 +227,25 @@ async fn spawn_adapter(python: &str, envs: &[(&str, &str)], pipe_stderr: bool) -
         .stderr(if pipe_stderr {
             Stdio::piped()
         } else {
-            Stdio::null()
+            Stdio::from(std::fs::File::create(&said).unwrap())
         });
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let child = Adapter(cmd.spawn().expect("adapter spawns"));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut child = Adapter(cmd.spawn().expect("adapter spawns"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-        assert!(tokio::time::Instant::now() < deadline, "adapter listening");
+        if tokio::time::Instant::now() >= deadline {
+            let exited = child.0.try_wait().ok().flatten();
+            let stderr = std::fs::read_to_string(&said).unwrap_or_default();
+            panic!(
+                "the adapter ({python}) is not listening on {port} after 30s; exited: \
+                 {exited:?}; stderr: {stderr}"
+            );
+        }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    let _ = std::fs::remove_file(&said);
     (child, port)
 }
 
