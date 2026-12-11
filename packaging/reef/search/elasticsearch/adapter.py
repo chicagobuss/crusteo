@@ -32,6 +32,7 @@ import base64
 import json
 import os
 import re
+import socketserver
 import sys
 import urllib.error
 import urllib.parse
@@ -292,10 +293,21 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # HTTPServer's own looks its address up in DNS (socket.getfqdn)
+        # before it listens, for a name only its logs use; a resolver that
+        # stalls kept it from listening for over 30 seconds on GitHub's
+        # macOS runner.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     host, _, port = LISTEN.rpartition(":")
-    server = ThreadingHTTPServer((host or "127.0.0.1", int(port)), Handler)
-    server.daemon_threads = True
+    server = Server((host or "127.0.0.1", int(port)), Handler)
     sys.stderr.write("adapter: listening on %s, Elasticsearch at %s\n" % (LISTEN, redacted_url(ES_URL)))
     server.serve_forever()
 

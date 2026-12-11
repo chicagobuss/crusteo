@@ -206,6 +206,9 @@ Before you upgrade:
 - **A plain-mode `exec` sink no longer stalls when its program writes to stdout.** Reef never read
   it, so once the pipe filled the program stopped, and with it the records. What it writes now
   goes to Reef's log, as stderr does, and a program that stops reading is restarted.
+- **The example Elasticsearch adapter starts without asking DNS for its own name**, which Python's
+  HTTP server does before it listens, for a name only its logs use. A slow resolver kept it from
+  listening for over 30 seconds.
 - **Records carry an agent's tiers as its labels**, t1 first, as the lists show them, so a sink's
   and Find's label filters match tiered agents. An agent in no tier keeps the older labels.
 - **Find in a conversation, and opening an older Find hit, no longer re-ask a host that cannot
