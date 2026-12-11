@@ -475,7 +475,19 @@ mod tests {
             total: Duration::from_secs(30),
             ..call(url)
         });
-        assert_gave_up_while_sending(started, answers.next_blocking().unwrap().unwrap_err());
+        let err = answers.next_blocking().unwrap().unwrap_err();
+        // macOS gives up on the handshake itself after about 7.5 seconds,
+        // before the send's limit, and says so in its own words.
+        if cfg!(target_os = "macos") && !err.contains("could not send in time") {
+            let took = started.elapsed();
+            assert!(
+                took < crate::SEND_LIMIT + Duration::from_secs(5),
+                "{err} after {took:?}"
+            );
+            assert!(err.contains("timed out"), "{err} after {took:?}");
+            return;
+        }
+        assert_gave_up_while_sending(started, err);
     }
 
     /// The send's own deadline, not the answer's.

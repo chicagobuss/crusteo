@@ -1291,9 +1291,14 @@ async fn the_recorder_feeds_the_built_in_index_and_a_deleted_agent_leaves_it() {
     })
     .await;
     drop(handle);
-    // Kept, for a Reef started again.
-    let saved = std::fs::read_to_string(dir.0.join("search").join("forgotten.json")).unwrap();
-    assert!(saved.contains("agt_find"), "{saved}");
+    // Kept, for a Reef started again. Find drops it at once and the file is
+    // written after, so on a slow machine it can lag a moment.
+    let path = dir.0.join("search").join("forgotten.json");
+    eventually("the deletion on disk", async || {
+        let saved = std::fs::read_to_string(&path).unwrap_or_default();
+        saved.contains("agt_find").then_some(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

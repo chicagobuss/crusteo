@@ -4,10 +4,10 @@
 //! sends sinks `forget`), and the list is kept in the data dir, so it holds
 //! across restarts.
 //!
-//! An agent counts as deleted here only once that is on disk: one that
-//! could not be saved is not taken as deleted, and the recorder asks again,
-//! rather than one that seemed forgotten coming back after a restart. Saving
-//! syncs to disk, so callers do it off Reef's own task.
+//! A deletion leaves Find at once, before it is on disk; one that could not
+//! be saved stays marked unsaved, and the recorder asks again, rather than
+//! one that seemed forgotten coming back after a restart. Saving syncs to
+//! disk, so callers do it off Reef's own task.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
