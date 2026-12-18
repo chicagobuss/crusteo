@@ -444,16 +444,23 @@ async fn mcp_subscriptions_send_list_changed_only_when_requested() {
         .unwrap();
     assert!(ack_b["params"]["notifications"]["toolsListChanged"].is_null());
 
+    // The acknowledgement goes out before the server starts listening for
+    // changes, so one made at once can land before it listens: change the
+    // tools again until one is heard.
     let (tx, _rx) = mpsc::unbounded_channel();
-    running
-        .daemon
-        .router
-        .announce(1, &tx, "reef-a", true, Some(json!({ "ask": true })));
-
-    let notif = tokio::time::timeout(Duration::from_secs(2), rx_a.recv())
-        .await
-        .expect("client A receives list_changed")
-        .unwrap();
+    let notif = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ask = true;
+        loop {
+            (running.daemon.router).announce(1, &tx, "reef-a", true, Some(json!({ "ask": ask })));
+            ask = !ask;
+            if let Ok(notif) = tokio::time::timeout(Duration::from_millis(250), rx_a.recv()).await {
+                return notif;
+            }
+        }
+    })
+    .await
+    .expect("client A receives list_changed")
+    .unwrap();
     assert_eq!(notif["method"], "notifications/tools/list_changed");
 
     // Client B did not request toolsListChanged: no notification and stream stays open.
