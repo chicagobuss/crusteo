@@ -20,7 +20,7 @@ A 76-second overview video:
 
 https://github.com/user-attachments/assets/f5af6fcf-6d1e-4ad6-b496-8fcaaa0aaa2d
 
-> **Status: 0.3.2. Early, and moving fast; expect rough edges.** Crusteo is not affiliated
+> **Status: 0.3.3. Early, and moving fast; expect rough edges.** Crusteo is not affiliated
 > with or endorsed by the Paseo project. Everything speaks Paseo's daemon protocol (version 1), so
 > Paseo's own apps and CLI work with Burrow, and Crusteo and Reef work with Paseo's daemons. See
 > [docs/burrow/compatibility.md](docs/burrow/compatibility.md) for exactly which versions were
@@ -97,7 +97,7 @@ pocket:
   | **Paseo** | The reference app: sidebar, workspace header, tabs, conversation, composer, plus the New workspace, History (with archived agents) and Hosts screens. |
   | **Lanes** | Workspaces as cards in lanes grouped by label (individual labels, label combinations, or both), project, host or workspace. Expand a card to read and answer its conversation in place, relabel it, or archive it. Labels can be shown as bands. Optional coloured lanes and recency-tinted headers. |
   | **Fleet** | One column per host, every agent on it, most urgent first, with per-host state counts. Answer permission prompts and stop agents right from the cards. |
-  | **Board** | Every workspace as a card, in columns by state: Needs input, Failed, Ready to review, Working, Done. |
+  | **Board** | Every workspace as a card, in columns by state: Needs input, Failed, Ready to review, Working, Done. A card names its lane as Lanes does; the t1 picker narrows the Board to some lanes. |
 
 - **History, docked.** The History button keeps every agent, latest first, at the window's right
   beside whatever layout is up; drag its edge to size it. A click on an agent shows it in the

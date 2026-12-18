@@ -35,7 +35,7 @@ and `examples/`: two systemd user units and a launchd agent (in the source tree 
 `packaging/burrow/`).
 
 ```sh
-version=0.3.2
+version=0.3.3
 target=x86_64-unknown-linux-musl
 base=https://github.com/chicagobuss/crusteo/releases/download/v$version
 curl -LO "$base/burrow-$version-$target.tar.gz"
@@ -55,7 +55,7 @@ The examples keep the binary in `~/burrow`; its state goes to `~/.burrow`.
 ```sh
 mkdir -p ~/burrow
 install -m 0755 "burrow-$version-$target/burrow" ~/burrow/
-~/burrow/burrow --version      # burrow 0.3.2 (<commit>)
+~/burrow/burrow --version      # burrow 0.3.3 (<commit>)
 ```
 
 Burrow offers each agent it finds: `claude`, `codex`, `pi`, `agy` and `cursor-agent` on PATH,

@@ -363,7 +363,9 @@ impl Lanes {
                 "lane-filter-tools",
                 "Tool",
                 "tools",
-                tools.into_iter().collect(),
+                (tools.into_iter())
+                    .chain([(TERMINAL_TOOL.to_string(), "Terminal".to_string())])
+                    .collect(),
                 &filter,
                 |f| &mut f.tools,
                 false,

@@ -5,7 +5,7 @@ use fleet::HostId;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use fleet::lanes::{Lane, LaneKind, LaneModel, open_lane_order};
+use fleet::lanes::{Lane, LaneKind, LaneModel};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::gpui::{
@@ -141,6 +141,8 @@ pub(super) struct LaneCache {
     pub(super) visible: LaneSet,
     /// The filter `visible` was made with; `None` when it must be remade.
     pub(super) visible_filter: Option<LaneFilter>,
+    /// With Terminal chosen, the terminals `visible` was made with.
+    pub(super) visible_terminals: u64,
     pub(super) decor: HashMap<String, LaneDecor>,
 }
 
@@ -685,8 +687,8 @@ impl Lanes {
             }
         } else if let Some((host, agent)) = expanded {
             // The open card at the top of its lane, outside its workspace's
-            // box, and the lane's other cards under it as one-line rows:
-            // those needing the user first, then running ones, then the rest.
+            // box, and the lane's terminals and other cards under it as
+            // one-line rows (see `open_lane_rows`).
             let lane = &lanes[lane_ix];
             let in_focus = self.in_focus_mode(&lane.key, &host, &agent);
             let open = if in_focus {
@@ -695,7 +697,7 @@ impl Lanes {
                 let card = self.expanded_card(lane, &host, &agent, style, true, window, cx);
                 self.measured_card(&lane.key, card)
             };
-            let others = open_lane_order(lane, &(host.clone(), agent.clone()));
+            let others = self.open_lane_rows(lane, &host, &agent, cx);
             let below = !others.is_empty();
             // Its placeholder in focus mode keeps its own size.
             let height = (!in_focus).then(|| self.expanded_heights.get(&lane.key).copied());

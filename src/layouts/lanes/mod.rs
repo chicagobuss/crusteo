@@ -50,6 +50,7 @@ use crate::layouts::paseo::{Conversation, TerminalView};
 use crate::theme::palette;
 use crate::widgets::agent_rename::AgentRename;
 use crate::widgets::label_picker::LabelPicker;
+use crate::widgets::new_agent::Kind;
 
 const EXPANDED_MIN: f32 = 360.;
 const EXPANDED_MAX: f32 = 720.;
@@ -429,8 +430,16 @@ impl Render for Lanes {
         };
         let in_view = (scroll_x, scroll_x + visible_width);
         let mut x = px(COLUMNS_PADDING);
-        // Workspaces in lanes near the view, whose terminals they list.
+        // Workspaces in lanes near the view, whose terminals they list; with
+        // Terminal chosen, every lane's, as only a listed terminal can make
+        // its lane show.
         let mut watched: Vec<(HostId, String)> = Vec::new();
+        if terminal_chosen(&self.core.nav.read(cx).lane_filter) {
+            watched.extend(
+                (self.lanes(cx).iter().flat_map(|lane| &lane.workspaces))
+                    .map(|ws| (ws.host.clone(), ws.workspace_id.clone())),
+            );
+        }
         for (ix, lane) in visible.iter().enumerate() {
             let width = snap(self.lane_width(lane, expanded_width));
             let near = x + width >= near_from && x <= near_to;
@@ -534,7 +543,18 @@ impl Render for Lanes {
             }))
             .on_action(cx.listener(|this, _: &AskOnBoard, window, cx| {
                 this.open_ask(window, cx);
-            }));
+            }))
+            // Here rather than the Paseo view's selection: the lane in use.
+            .on_action(
+                cx.listener(|this, _: &crate::shell::NewAgentTab, window, cx| {
+                    this.open_from_keys(Kind::Agent, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::shell::NewTerminal, window, cx| {
+                    this.open_from_keys(Kind::Terminal, window, cx);
+                }),
+            );
         columns::listen(root, |this| &mut this.side, cx)
             .size_full()
             .flex()

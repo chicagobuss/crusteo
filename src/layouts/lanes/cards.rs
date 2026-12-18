@@ -4,7 +4,7 @@
 use fleet::HostId;
 use std::rc::Rc;
 
-use fleet::lanes::{Lane, LaneCard, card_workspace};
+use fleet::lanes::{Lane, LaneCard, card_workspace, open_lane_order};
 use fleet::timeline::ItemKind;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::Icon;
@@ -208,27 +208,79 @@ impl Lanes {
             .into_any_element()
     }
 
-    /// The cards under a lane's open card, one line each in `order` (see
-    /// [`open_lane_order`]), scrolling with fades and a thin bar. It holds
-    /// a few rows, or with `fill` the rest of the lane.
+    /// What a lane shows under its open card, one line each: the terminals
+    /// of the open card's workspace, the lane's other cards in
+    /// [`open_lane_order`], then its other terminals, which would otherwise
+    /// have no place while a card is open.
+    pub(super) fn open_lane_rows(
+        &self,
+        lane: &Lane,
+        host: &HostId,
+        agent: &str,
+        cx: &App,
+    ) -> Vec<Row> {
+        let box_single = self.core.nav.read(cx).box_single_workspaces;
+        let open = (lane.cards.iter())
+            .find(|card| &card.host == host && card.agent_id == agent)
+            .and_then(card_workspace);
+        let (mut own, mut rest) = (Vec::new(), Vec::new());
+        for row in self.rows(lane, box_single, cx) {
+            let Row::Terminal { owner, index, .. } = row else {
+                continue;
+            };
+            let mine = open.is_some() && owner.workspace(lane) == open;
+            (if mine { &mut own } else { &mut rest }).push(Row::Terminal {
+                owner,
+                index,
+                boxed: false,
+                last: true,
+            });
+        }
+        let cards = open_lane_order(lane, &(host.clone(), agent.to_string()))
+            .into_iter()
+            .map(|card| Row::Card {
+                card,
+                boxed: false,
+                last: true,
+                depth: 0,
+            });
+        own.into_iter().chain(cards).chain(rest).collect()
+    }
+
+    /// The rows under a lane's open card (see [`Self::open_lane_rows`]),
+    /// scrolling with fades and a thin bar. It holds a few rows, or with
+    /// `fill` the rest of the lane.
     pub(super) fn open_lane_list(
         &mut self,
         lanes: &LaneSet,
         lane_ix: usize,
-        order: Vec<usize>,
+        order: Vec<Row>,
         fill: bool,
         style: LaneStyle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lane = &lanes[lane_ix];
-        let cards: Vec<(HostId, String)> = (order.iter())
-            .map(|&ix| (lane.cards[ix].host.clone(), lane.cards[ix].agent_id.clone()))
+        let keys: Vec<(HostId, String)> = (order.iter())
+            .filter_map(|row| match *row {
+                Row::Card { card, .. } => Some((
+                    lane.cards[card].host.clone(),
+                    lane.cards[card].agent_id.clone(),
+                )),
+                // By its id, so one opened before it does not take its place.
+                Row::Terminal { owner, index, .. } => {
+                    let (host, workspace) = owner.workspace(lane)?;
+                    let store = self.core.store.read(cx);
+                    let id = store.workspace_terminal_ids(host, workspace).nth(index)?;
+                    Some((host.clone(), format!("\0terminal:{id}")))
+                }
+                _ => None,
+            })
             .collect();
         let entry = self
             .open_lists
             .entry(lane.key.clone())
             .or_insert_with(OpenList::new);
-        entry.sync(cards);
+        entry.sync(keys);
         let state = entry.state.clone();
         let count = order.len();
         let fades = edges::list_fades(state.clone());
@@ -238,14 +290,8 @@ impl Lanes {
             state,
             cx.processor(move |this, ix: usize, window, cx| {
                 let lane = &lanes[lane_ix];
-                let Some(&card) = order.get(ix) else {
+                let Some(&row) = order.get(ix) else {
                     return div().into_any_element();
-                };
-                let row = Row::Card {
-                    card,
-                    boxed: false,
-                    last: true,
-                    depth: 0,
                 };
                 div()
                     .w_full()

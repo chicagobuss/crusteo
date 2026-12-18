@@ -19,7 +19,7 @@ use crate::layouts::paseo::{Conversation, ConversationEvent, TerminalView};
 use crate::theme::{palette, size};
 use crate::ui;
 use crate::widgets::agent_rename::{AgentRename, RenameDone};
-use crate::widgets::new_agent::{self, Place};
+use crate::widgets::new_agent::{self, Kind, Place};
 
 use super::*;
 
@@ -422,46 +422,6 @@ impl Lanes {
         });
     }
 
-    /// Makes a terminal in a workspace and opens it in `lane`.
-    pub(super) fn new_terminal(
-        &mut self,
-        lane: &str,
-        host: &HostId,
-        workspace: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(cwd) = self
-            .core
-            .store
-            .read(cx)
-            .fleet
-            .workspace(host, workspace)
-            .map(|record| record.directory().to_string())
-            .filter(|cwd| !cwd.is_empty())
-        else {
-            return;
-        };
-        let task = self.core.store.update(cx, |store, cx| {
-            store.create_terminal(host, workspace, &cwd, cx)
-        });
-        let (lane, host) = (lane.to_string(), host.clone());
-        let handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(id) => this.expand_terminal(&lane, &host, &id, window, cx),
-                    Err(error) => this
-                        .core
-                        .store
-                        .update(cx, |store, cx| store.toast(error, cx)),
-                });
-            });
-        })
-        .detach();
-    }
-
     /// Edits a workspace's title in place, from its box.
     fn start_workspace_rename(
         &mut self,
@@ -642,7 +602,7 @@ impl Lanes {
         let place = (lane.workspaces.first())
             .map(|ws| Place::Workspace(ws.host.clone(), ws.workspace_id.clone()))
             .unwrap_or(Place::NewWorkspace(None));
-        self.open_new_agent(lane, place, window, cx);
+        self.open_new(lane, place, Kind::Agent, window, cx);
     }
 
     /// New agent in a workspace of `lane`.
@@ -653,7 +613,55 @@ impl Lanes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_new_agent(lane, Place::Workspace(workspace.0, workspace.1), window, cx);
+        let place = Place::Workspace(workspace.0, workspace.1);
+        self.open_new(lane, place, Kind::Agent, window, cx);
+    }
+
+    /// New terminal in a workspace of `lane`.
+    pub(super) fn open_terminal_draft_in(
+        &mut self,
+        lane: &Lane,
+        workspace: (HostId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = Place::Workspace(workspace.0, workspace.1);
+        self.open_new(lane, place, Kind::Terminal, window, cx);
+    }
+
+    /// Cmd+T and Cmd+Shift+T on the board: for the focused lane, else the
+    /// selected workspace's, else the first, in the selected workspace when
+    /// it is there, else the lane's first.
+    pub(super) fn open_from_keys(
+        &mut self,
+        kind: Kind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lanes = self.visible_lanes(cx);
+        let selected = self.selected_workspace(cx);
+        let holds =
+            |lane: &Lane, (host, workspace): &(HostId, String)| lane_holds(lane, host, workspace);
+        let lane = (self.focused_lane.as_deref())
+            .and_then(|key| lanes.iter().find(|lane| lane.key == key))
+            .or_else(|| {
+                selected
+                    .as_ref()
+                    .and_then(|s| lanes.iter().find(|lane| holds(lane, s)))
+            })
+            .or_else(|| lanes.first())
+            .cloned();
+        let Some(lane) = lane else {
+            return crate::layouts::paseo::open_new(&self.core, None, kind, window, cx);
+        };
+        let place = (selected.filter(|s| holds(&lane, s)))
+            .or_else(|| {
+                (lane.workspaces.first()).map(|ws| (ws.host.clone(), ws.workspace_id.clone()))
+            })
+            .map_or(Place::NewWorkspace(None), |(host, ws)| {
+                Place::Workspace(host, ws)
+            });
+        self.open_new(&lane, place, kind, window, cx);
     }
 
     /// New agent in a new workspace of the project `from` is in.
@@ -664,16 +672,18 @@ impl Lanes {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_new_agent(lane, Place::NewWorkspace(Some(from)), window, cx);
+        let place = Place::NewWorkspace(Some(from));
+        self.open_new(lane, place, Kind::Agent, window, cx);
     }
 
-    /// Opens New agent started from `lane`: its workspaces offered first,
-    /// and the lane's tiers on the agent, so it lands in the lane. The agent
-    /// made opens there.
-    fn open_new_agent(
+    /// Opens New agent or New terminal started from `lane`: its workspaces
+    /// offered first, and the lane's tiers on an agent, so it lands in the
+    /// lane. What is made opens there.
+    fn open_new(
         &mut self,
         lane: &Lane,
         place: Place,
+        kind: Kind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -684,21 +694,75 @@ impl Lanes {
                 .collect(),
             tiers: lane_path(lane).unwrap_or_default(),
             provider: None,
+            kind,
         };
         let (board, key) = (cx.entity().downgrade(), lane.key.clone());
         new_agent::open(&self.core, start, window, cx, move |made, window, cx| {
-            let _ = board.update(cx, |board, cx| board.new_agent_made(&key, made, window, cx));
+            let _ = board.update(cx, |board, cx| board.open_made(&key, made, window, cx));
         });
     }
 
-    /// Opens the agent New agent made, in the lane it was started from.
-    fn new_agent_made(
+    /// Opens a terminal the dialog made in the lane holding its workspace:
+    /// the one it was started from when it is there, else whichever is. A
+    /// new workspace with no agents is in Unplaced, and only once the host
+    /// has said so, so it is looked for again a few times.
+    #[allow(clippy::too_many_arguments)]
+    fn open_made_terminal(
+        &mut self,
+        hint: String,
+        host: HostId,
+        workspace: String,
+        terminal: String,
+        tries: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lanes = self.visible_lanes(cx);
+        let holds = |lane: &Lane| lane_holds(lane, &host, &workspace);
+        let lane = (lanes.iter().find(|lane| lane.key == hint && holds(lane)))
+            .or_else(|| lanes.iter().find(|lane| holds(lane)))
+            .map(|lane| lane.key.clone());
+        if let Some(lane) = lane {
+            return self.expand_terminal(&lane, &host, &terminal, window, cx);
+        }
+        if tries >= 20 {
+            return;
+        }
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_made_terminal(hint, host, workspace, terminal, tries + 1, window, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Opens what the dialog made: an agent in the lane it was started from,
+    /// a terminal as [`Self::open_made_terminal`] places it.
+    fn open_made(
         &mut self,
         lane: &str,
         made: &new_agent::Made,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(terminal) = made.terminal.clone() {
+            let (host, workspace) = (made.host.clone(), made.workspace.clone());
+            return self.open_made_terminal(
+                lane.to_string(),
+                host,
+                workspace,
+                terminal,
+                0,
+                window,
+                cx,
+            );
+        }
         let Some(agent) = made.agent.clone() else {
             // A workspace and no agent: it shows in its lane.
             self.focus.focus(window, cx);
@@ -707,6 +771,9 @@ impl Lanes {
         };
         let host = made.host.clone();
         self.pending = Some((lane.to_string(), host.clone(), agent.clone()));
+        // It opens in place of a terminal open in the lane, as `expand`.
+        self.expanded_terminals.remove(lane);
+        self.focused_row = None;
         self.expanded
             .insert(lane.to_string(), (host.clone(), agent.clone()));
         self.focused_lane = Some(lane.to_string());
@@ -718,4 +785,8 @@ impl Lanes {
         self.reconcile_view(true, cx);
         cx.notify();
     }
+}
+
+fn lane_holds(lane: &Lane, host: &HostId, workspace: &str) -> bool {
+    (lane.workspaces.iter()).any(|ws| &ws.host == host && ws.workspace_id == workspace)
 }

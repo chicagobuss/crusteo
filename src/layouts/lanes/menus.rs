@@ -278,11 +278,10 @@ impl Lanes {
             );
             let menu = menu.item(
                 PopupMenuItem::new("New terminal in this workspace").on_click({
-                    let (board, lane_key, (host, workspace)) =
-                        (board.clone(), lane.key.clone(), target.clone());
+                    let (board, lane, target) = (board.clone(), lane.clone(), target.clone());
                     move |_, window, cx| {
                         let _ = board.update(cx, |board, cx| {
-                            board.new_terminal(&lane_key, &host, &workspace, window, cx);
+                            board.open_terminal_draft_in(&lane, target.clone(), window, cx);
                         });
                     }
                 }),

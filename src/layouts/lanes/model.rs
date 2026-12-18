@@ -66,16 +66,31 @@ pub(super) fn lane_model_key(nav: &crate::app::Nav) -> LaneModelKey {
     }
 }
 
-/// A cached snapshot for board geometry and its item indices.
+/// The Tool filter's choice for workspaces' terminals. No provider's id
+/// starts with a NUL.
+pub(super) const TERMINAL_TOOL: &str = "\0terminal";
+
+pub(super) fn terminal_chosen(filter: &LaneFilter) -> bool {
+    filter.tools.contains(TERMINAL_TOOL)
+}
+
+/// Whether `filter` shows workspaces' terminals: with no tool chosen, or
+/// Terminal among those chosen.
+pub(super) fn shows_terminals(filter: &LaneFilter) -> bool {
+    filter.tools.is_empty() || terminal_chosen(filter)
+}
+
 /// `lanes` with only what `filter` lets through: cards whose host, tool
 /// and workspace labels match, and workspaces likewise; a lane left with
 /// neither goes. `labels` gives what a card (host, workspace, agent) or a
 /// workspace's box (no agent) matches by, as [`fleet::lanes::filter_keys`]
-/// has it. Lanes the filter leaves whole keep their identity.
+/// has it, and `has_terminals` whether a workspace has any, which Terminal
+/// matches. Lanes the filter leaves whole keep their identity.
 fn filter_lanes(
     lanes: &[Rc<Lane>],
     filter: &LaneFilter,
     labels: impl Fn(&HostId, Option<&str>, Option<&str>) -> Vec<String>,
+    has_terminals: impl Fn(&HostId, &str) -> bool,
 ) -> Vec<Rc<Lane>> {
     if filter.is_empty() {
         return lanes.to_vec();
@@ -98,12 +113,13 @@ fn filter_lanes(
                 Some(&card.agent_id),
             )
     };
+    let terminals = terminal_chosen(filter);
     lanes
         .iter()
         .filter_map(|lane| {
             let cards: Vec<LaneCard> = lane.cards.iter().filter(|c| card_ok(c)).cloned().collect();
             // With a tool or state chosen, a workspace shows only for its
-            // matching agents.
+            // matching agents, or with Terminal chosen, for its terminals.
             let workspaces: Vec<_> = lane
                 .workspaces
                 .iter()
@@ -114,7 +130,8 @@ fn filter_lanes(
                             || cards.iter().any(|card| {
                                 card.host == ws.host
                                     && card.workspace_id.as_deref() == Some(&ws.workspace_id)
-                            }))
+                            })
+                            || (terminals && has_terminals(&ws.host, &ws.workspace_id)))
                 })
                 .cloned()
                 .collect();
@@ -191,6 +208,7 @@ impl Lanes {
                 lanes: Rc::new(Vec::new()),
                 visible: Rc::new(Vec::new()),
                 visible_filter: None,
+                visible_terminals: 0,
                 decor: HashMap::new(),
             });
         }
@@ -240,17 +258,38 @@ impl Lanes {
     pub(super) fn visible_lanes(&self, cx: &App) -> LaneSet {
         self.lanes(cx);
         let filter = &self.core.nav.read(cx).lane_filter;
+        let store = self.core.store.read(cx);
         let mut slot = self.lanes_cache.borrow_mut();
         let cache = slot.as_mut().expect("lanes initialized");
-        // Made again only when the lanes or the filter change.
-        if cache.visible_filter.as_ref() != Some(filter) {
-            let fleet = &self.core.store.read(cx).fleet;
+        // With Terminal chosen, which workspaces show follows their terminals.
+        let terminals = match terminal_chosen(filter) {
+            true => {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                for ws in cache.lanes.iter().flat_map(|lane| &lane.workspaces) {
+                    (store.workspace_terminals_revision(&ws.host, &ws.workspace_id))
+                        .hash(&mut hash);
+                }
+                hash.finish()
+            }
+            false => 0,
+        };
+        // Made again only when the lanes, the filter or those change.
+        if cache.visible_filter.as_ref() != Some(filter) || cache.visible_terminals != terminals {
+            let fleet = &store.fleet;
             let labels = |host: &HostId, workspace: Option<&str>, agent: Option<&str>| {
                 fleet::lanes::filter_keys(fleet, host, workspace, agent)
             };
-            let shown = filter_lanes(&cache.lanes, filter, labels);
+            let has_terminals = |host: &HostId, workspace: &str| {
+                store
+                    .workspace_terminal_ids(host, workspace)
+                    .next()
+                    .is_some()
+            };
+            let shown = filter_lanes(&cache.lanes, filter, labels, has_terminals);
             cache.visible = displayed_lanes(&shown);
             cache.visible_filter = Some(filter.clone());
+            cache.visible_terminals = terminals;
         }
         cache.visible.clone()
     }
@@ -299,6 +338,7 @@ impl Lanes {
         }
         let mut terminals = std::collections::hash_map::DefaultHasher::new();
         let store = self.core.store.read(cx);
+        shows_terminals(&self.core.nav.read(cx).lane_filter).hash(&mut terminals);
         for workspace in &lane.workspaces {
             store
                 .workspace_terminals_revision(&workspace.host, &workspace.workspace_id)
@@ -310,6 +350,7 @@ impl Lanes {
     /// A grouped lane's rows, with this board's folds. See [`lane_rows`].
     pub(super) fn rows(&self, lane: &Lane, box_single: bool, cx: &App) -> Vec<Row> {
         let store = self.core.store.read(cx);
+        let shells = shows_terminals(&self.core.nav.read(cx).lane_filter);
         lane_rows(
             lane,
             box_single,
@@ -319,7 +360,10 @@ impl Lanes {
                     .get(&card.host)
                     .is_some_and(|ids| ids.contains(&card.agent_id))
             },
-            &|host, workspace| store.workspace_terminal_ids(host, workspace).count(),
+            &|host, workspace| match shells {
+                true => store.workspace_terminal_ids(host, workspace).count(),
+                false => 0,
+            },
         )
     }
 
@@ -712,8 +756,9 @@ mod filter_tests {
                 _ => vec![UNPLACED.into()],
             }
         };
+        let no_terminals = |_: &HostId, _: &str| false;
         let none = LaneFilter::default();
-        let all = filter_lanes(&lanes, &none, labels);
+        let all = filter_lanes(&lanes, &none, labels, no_terminals);
         assert!(Rc::ptr_eq(&all[0], &lanes[0]) && Rc::ptr_eq(&all[1], &lanes[1]));
 
         // A host: only its cards and workspaces, and lane b goes.
@@ -721,7 +766,7 @@ mod filter_tests {
             hosts: [HostId::new("mac")].into(),
             ..Default::default()
         };
-        let shown = filter_lanes(&lanes, &mac, labels);
+        let shown = filter_lanes(&lanes, &mac, labels, no_terminals);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].cards.len(), 1);
         assert_eq!(shown[0].workspaces.len(), 2);
@@ -733,7 +778,7 @@ mod filter_tests {
             tools: ["claude".to_string()].into(),
             ..Default::default()
         };
-        let shown = filter_lanes(&lanes, &claude, labels);
+        let shown = filter_lanes(&lanes, &claude, labels, no_terminals);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].workspaces.len(), 1);
 
@@ -742,7 +787,7 @@ mod filter_tests {
             labels: ["infra".to_string()].into(),
             ..Default::default()
         };
-        let shown = filter_lanes(&lanes, &infra, labels);
+        let shown = filter_lanes(&lanes, &infra, labels, no_terminals);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].cards[0].workspace_id.as_deref(), Some("w1"));
 
@@ -752,14 +797,14 @@ mod filter_tests {
             labels: [BACKGROUND.to_string()].into(),
             ..Default::default()
         };
-        let shown = filter_lanes(&lanes, &background, labels);
+        let shown = filter_lanes(&lanes, &background, labels, no_terminals);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].key, "b");
         let unplaced = LaneFilter {
             labels: [UNPLACED.to_string()].into(),
             ..Default::default()
         };
-        let shown = filter_lanes(&lanes, &unplaced, labels);
+        let shown = filter_lanes(&lanes, &unplaced, labels, no_terminals);
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].cards.len(), 1);
         assert_eq!(shown[0].workspaces.len(), 2, "w2 and the empty one");
@@ -770,7 +815,34 @@ mod filter_tests {
             tools: ["codex".to_string()].into(),
             ..Default::default()
         };
-        assert!(filter_lanes(&lanes, &both, labels).is_empty());
+        assert!(filter_lanes(&lanes, &both, labels, no_terminals).is_empty());
+
+        // Terminal: the workspaces with terminals, whatever their agents
+        // run; with a tool beside it, that tool's agents too.
+        let w2_shells = |_: &HostId, workspace: &str| workspace == "w2";
+        let terminal = LaneFilter {
+            tools: [TERMINAL_TOOL.to_string()].into(),
+            ..Default::default()
+        };
+        let shown = filter_lanes(&lanes, &terminal, labels, w2_shells);
+        let kept: Vec<&str> = (shown.iter().flat_map(|lane| &lane.workspaces))
+            .map(|ws| ws.workspace_id.as_str())
+            .collect();
+        assert_eq!(kept, ["w2"]);
+        assert!(shown.iter().all(|lane| lane.cards.is_empty()));
+        let with_claude = LaneFilter {
+            tools: [TERMINAL_TOOL.to_string(), "claude".to_string()].into(),
+            ..Default::default()
+        };
+        let shown = filter_lanes(&lanes, &with_claude, labels, w2_shells);
+        assert!(shown.iter().any(|lane| !lane.cards.is_empty()));
+        assert!(
+            shown
+                .iter()
+                .flat_map(|lane| &lane.workspaces)
+                .any(|ws| ws.workspace_id == "w2")
+        );
+        assert!(shows_terminals(&with_claude) && !shows_terminals(&claude));
     }
 }
 

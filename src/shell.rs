@@ -1511,8 +1511,8 @@ impl Shell {
         crate::layouts::paseo::open_new_agent(&self.core, None, window, cx);
     }
 
-    fn new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
-        crate::layouts::paseo::open_new_terminal(&self.core, cx);
+    fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        crate::layouts::paseo::open_new_terminal(&self.core, window, cx);
     }
 
     fn close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {

@@ -290,6 +290,9 @@ pub struct Nav {
     /// Where each toolbar item sits.
     pub toolbars: crate::toolbars::Arrangement,
     pub lane_filter: LaneFilter,
+    /// The t1 values the Board shows, as [`fleet::lanes::t1_keys`] names
+    /// them; empty shows every card. Not kept, as Lanes' filter is not.
+    pub board_t1: BTreeSet<String>,
     /// Workspaces pinned to the top of their lane, as [`workspace_key`]s.
     pub pinned_workspaces: BTreeSet<String>,
     /// The card order the user gave inside a workspace's box.
@@ -432,6 +435,7 @@ impl Nav {
             // Every start shows the whole fleet: a filter left on from last
             // time hides agents with nothing on screen to say why.
             lane_filter: LaneFilter::default(),
+            board_t1: BTreeSet::new(),
             pinned_workspaces: ui.pinned_workspaces.into_iter().collect(),
             card_order: ui.card_order,
             ordering_revision: 0,
@@ -1149,6 +1153,13 @@ impl Nav {
         cx.notify();
     }
 
+    pub fn set_board_t1(&mut self, t1: BTreeSet<String>, cx: &mut Context<Self>) {
+        if self.board_t1 != t1 {
+            self.board_t1 = t1;
+            cx.notify();
+        }
+    }
+
     /// Whether views list Paseo's background workspaces and their agents.
     /// One setting for every view; the daemons always send them.
     pub fn show_background(&self) -> bool {
@@ -1160,10 +1171,11 @@ impl Nav {
             return;
         }
         self.filters.hide_background = !show;
-        // The Lanes label filter's Background choice goes with them, or
-        // the board would filter to nothing.
+        // The Lanes and Board filters' Background choice goes with them,
+        // or a board would filter to nothing.
         if !show {
             self.lane_filter.labels.remove(fleet::lanes::BACKGROUND);
+            self.board_t1.remove(fleet::lanes::BACKGROUND);
         }
         self.save();
         cx.notify();

@@ -1,19 +1,26 @@
 //! Board: every workspace in the fleet as a card, in one column per state,
 //! so "what needs me" reads left to right across all hosts.
 
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
 use fleet::Bucket;
-use fleet::sidebar::{Filters, Grouping, SidebarView};
-use gpui_kit::component::menu::ContextMenuExt;
+use fleet::lanes::{BACKGROUND, CardIndex, CardLane, LaneKind, UNPLACED};
+use fleet::sidebar::{Filters, Grouping, SidebarRow, SidebarView};
+use gpui_kit::component::Sizable;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::gpui::{
-    AnyView, App, AppContext, ClickEvent, Context, CursorStyle, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AnyView, App, AppContext, ClickEvent, Context, CursorStyle, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::Core;
 use crate::layouts::columns::{self, COLUMNS_PADDING, ColumnWidth, SideScroll, edges};
-use crate::theme::{palette, size};
+use crate::layouts::lanes::colors;
+use crate::theme::{self, palette, size};
 use crate::ui;
 
 /// A column header's height: fixed, so a plain wheel along the header row
@@ -51,6 +58,11 @@ impl Board {
         })
         .detach();
         let width = ColumnWidth::new("board", &core, window, cx);
+        let item = Rc::new(T1Filter { core: core.clone() });
+        core.toolbars.update(cx, |registry, cx| {
+            registry.register(item);
+            cx.notify();
+        });
         Self {
             core,
             side: SideScroll::new(window),
@@ -71,11 +83,31 @@ impl Render for Board {
             hide_background: !self.core.nav.read(cx).show_background(),
             ..Filters::default()
         };
-        let view = SidebarView::build(&self.core.store.read(cx).fleet, Grouping::Status, &filters);
-        let pinned = view.pinned.clone();
         // The agent picked in the docked History: its workspace's card is
         // singled out, and scrolled to once per pick.
         let picked = self.core.nav.read(cx).picked.clone();
+        let index = CardIndex::build(&self.core.store.read(cx).fleet);
+        let (groups, pinned) = {
+            let fleet = &self.core.store.read(cx).fleet;
+            let chosen = &self.core.nav.read(cx).board_t1;
+            let mut view = SidebarView::build(fleet, Grouping::Status, &filters);
+            // The picked card shows whatever the filter says, or History
+            // would point at nothing.
+            let shown = |row: &SidebarRow| {
+                (picked.as_ref())
+                    .is_some_and(|p| p.host == row.host && p.workspace == row.workspace_id)
+                    || t1_matches(chosen, || {
+                        (index.card(&row.host, &row.workspace_id))
+                            .map(|card| card.t1.clone())
+                            .unwrap_or_default()
+                    })
+            };
+            for (_, rows) in &mut view.groups {
+                rows.retain(shown);
+            }
+            view.pinned.retain(shown);
+            (view.groups, view.pinned)
+        };
         let reveal = picked
             .as_ref()
             .filter(|p| p.serial != self.revealed)
@@ -108,8 +140,7 @@ impl Render for Board {
             .zip(self.lists.clone())
             .enumerate()
         {
-            let mut rows: Vec<_> = view
-                .groups
+            let mut rows: Vec<_> = groups
                 .iter()
                 .find(|(b, _)| *b == bucket)
                 .map(|(_, rows)| rows.clone())
@@ -152,6 +183,8 @@ impl Render for Board {
                 let host = row.host.clone();
                 let host_name = self.core.store.read(cx).fleet.host_name(&host).to_string();
                 let workspace = row.workspace_id.clone();
+                let lane = (index.card(&row.host, &row.workspace_id))
+                    .and_then(|card| self.lane_line(&card.lane, cx));
                 list = list.child(
                     div()
                         .id(SharedString::from(format!(
@@ -186,6 +219,7 @@ impl Render for Board {
                                 )
                                 .when(row.background, |line| line.child(ui::background_tag())),
                         )
+                        .children(lane)
                         .child(
                             div()
                                 .flex()
@@ -287,5 +321,176 @@ impl Render for Board {
             .children(self.side.overlays(p.surface0))
             .child(self.width.control(width, None, cx))
             .children(self.side.autoscroll_marker())
+    }
+}
+
+impl Board {
+    /// A card's lane, as Lanes names and colours it. A background card's
+    /// tag already says it is in Lanes' Background lane.
+    fn lane_line(&self, lane: &CardLane, cx: &App) -> Option<AnyElement> {
+        let store = self.core.store.read(cx);
+        if lane.kind == LaneKind::Background || store.hides_name(&lane.title) {
+            return None;
+        }
+        let nav = self.core.nav.read(cx);
+        let color = (lane.kind == LaneKind::Label && nav.colored_lanes)
+            .then(|| colors::index(&lane.key, lane.color.as_deref(), &nav.lane_color_choices))
+            .map(|swatch| rgb(theme::LANE_COLORS[swatch].1));
+        let p = palette();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(size::sm())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(color.unwrap_or(p.extra_muted)),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_color(color.unwrap_or(p.muted))
+                        .child(lane.title.clone()),
+                )
+                .when(lane.others > 0, |line| {
+                    line.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(p.extra_muted)
+                            .child(format!("+{}", lane.others)),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+/// Whether a card shows under the t1 filter `chosen`: with none chosen
+/// always, else when any of its t1s is. `keys` is only worked out then,
+/// as most of the time nothing is chosen.
+fn t1_matches(chosen: &BTreeSet<String>, keys: impl FnOnce() -> BTreeSet<String>) -> bool {
+    chosen.is_empty() || !keys().is_disjoint(chosen)
+}
+
+struct T1Filter {
+    core: Core,
+}
+
+impl crate::toolbars::ToolbarItem for T1Filter {
+    fn id(&self) -> &str {
+        "board.t1"
+    }
+    fn title(&self) -> SharedString {
+        "Board: t1 filter".into()
+    }
+    fn home(&self) -> (&'static str, crate::toolbars::Side) {
+        (crate::toolbars::LAYOUT, crate::toolbars::Side::Left)
+    }
+    fn shows_in(&self, layout: &str, _: &App) -> bool {
+        layout == "board"
+    }
+    fn render(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        Some(t1_picker(&self.core, cx))
+    }
+}
+
+/// As Lanes' Label filter ends: Background only while background
+/// workspaces show.
+fn t1_choices(core: &Core, cx: &App) -> Vec<(String, String)> {
+    let store = core.store.read(cx);
+    let mut choices: Vec<(String, String)> = (CardIndex::build(&store.fleet).t1_choices)
+        .into_iter()
+        .filter(|(_, name)| !store.hides_name(name))
+        .collect();
+    // Not "unplaced": an agent with only deeper tiers has a lane in Lanes.
+    choices.push((UNPLACED.into(), "No t1".into()));
+    if core.nav.read(cx).show_background() {
+        choices.push((BACKGROUND.into(), "Background".into()));
+    }
+    choices
+}
+
+fn t1_picker(core: &Core, cx: &App) -> AnyElement {
+    let p = palette();
+    let choices = t1_choices(core, cx);
+    let chosen = core.nav.read(cx).board_t1.clone();
+    let value = match chosen.len() {
+        0 => "All".to_string(),
+        // One no longer offered, as demo mode may hide it, goes unnamed.
+        1 => (choices.iter())
+            .find(|(key, _)| chosen.contains(key))
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| "1 chosen".into()),
+        n => format!("{n} chosen"),
+    };
+    let nav = core.nav.clone();
+    Button::new("board-t1")
+        .ghost()
+        .xsmall()
+        .child(div().text_color(p.muted).child("t1"))
+        .child(
+            div()
+                .text_color(if chosen.is_empty() {
+                    p.foreground
+                } else {
+                    p.accent
+                })
+                .child(value),
+        )
+        .child(ui::icon("chevron-down", 12., p.muted))
+        .dropdown_menu(move |mut menu, _, cx| {
+            let current = nav.read(cx).board_t1.clone();
+            let all = nav.clone();
+            menu = menu.item(
+                PopupMenuItem::new("All")
+                    .checked(current.is_empty())
+                    .on_click(move |_, _, cx| {
+                        all.update(cx, |nav, cx| nav.set_board_t1(BTreeSet::new(), cx))
+                    }),
+            );
+            menu = menu.separator();
+            for (key, name) in &choices {
+                let (nav, key) = (nav.clone(), key.clone());
+                menu = menu.item(
+                    PopupMenuItem::new(name.clone())
+                        .checked(current.contains(&key))
+                        .on_click(move |_, _, cx| {
+                            nav.update(cx, |nav, cx| {
+                                let mut t1 = nav.board_t1.clone();
+                                if !t1.remove(&key) {
+                                    t1.insert(key.clone());
+                                }
+                                nav.set_board_t1(t1, cx);
+                            })
+                        }),
+                );
+            }
+            // Scrolls, or a long list would hide its foot.
+            menu.scrollable(true).max_h(px(360.))
+        })
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_shows_under_the_t1_filter_when_any_of_its_t1s_is_chosen() {
+        let keys = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let none = BTreeSet::new();
+        assert!(t1_matches(&none, || unreachable!("nothing chosen")));
+        let chosen = keys(&["work", UNPLACED]);
+        assert!(t1_matches(&chosen, || keys(&["home", "work"])));
+        assert!(t1_matches(&chosen, || keys(&[UNPLACED])));
+        assert!(!t1_matches(&chosen, || keys(&["home"])));
+        assert!(!t1_matches(&chosen, || keys(&[BACKGROUND])));
     }
 }

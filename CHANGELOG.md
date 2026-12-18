@@ -7,6 +7,39 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-18
+
+0.3.3 names each Board card's lane and filters the Board by t1, and makes terminals easier to
+start and to find: a New terminal dialog, a Terminal choice in Lanes' Tool filter, and terminals
+listed under an open card.
+
+### Added
+
+- **Lanes' Tool filter has Terminal.** Chosen, it shows the workspaces that have terminals, with
+  or without the agents of the other tools chosen beside it; with only agents' tools chosen,
+  terminals stay out of the way.
+- **New terminal has a dialog: New agent's, switched to Terminal.** An Agent | Terminal switch tops
+  the dialog; a terminal needs only where it opens, in a workspace or a new one. Every way to start
+  one opens it there, as New agent does: the app menu, Ctrl/Cmd+Shift+T, the Paseo view's +, and a
+  lane's workspace menu. In Lanes, Ctrl/Cmd+T and Ctrl/Cmd+Shift+T start in the lane and workspace
+  in use, not the Paseo view's, and what is made opens in that lane.
+- **A Board card names its lane, as Lanes does, and the Board filters by t1.** A card shows the
+  lane of its agent that most needs you, in that lane's colour, with "+N" when its agents are in
+  other lanes too; the toolbar's t1 picker keeps the cards with an agent in any t1 chosen, or with
+  none. The Board said what state a workspace was in but not what it was for, so finding the
+  work of one area meant switching to Lanes.
+
+### Fixed
+
+- **A workspace's terminals show in Lanes while one of its cards is open.** Under an open card a
+  lane listed only its other cards, so a terminal whose workspace's agents were all open could not
+  be found. They now follow the open card, its own workspace's first.
+- **Skiff's notifications appear under its bars, not over them.** They covered the top bar, and
+  the filters when open; they now sit at the top of the view below.
+- **An open Skiff sheet no longer flickers as its agent works.** An agent's details were built anew
+  whenever anything in them changed, such as its context or how long it had worked, every few
+  seconds for a running one; the sheet now changes only what differs.
+
 ## [0.3.2] - 2026-12-17
 
 0.3.2 follows Paseo 0.21.6, and puts a workspace's labels in an agent's details, to see and edit,

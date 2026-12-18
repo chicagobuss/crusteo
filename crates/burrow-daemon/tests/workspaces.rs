@@ -12,8 +12,9 @@ use std::time::Duration;
 use burrow_daemon::git::canonical;
 use burrow_daemon::{Config, Daemon, Running, start};
 use burrow_provider::echo::EchoProvider;
-use paseo_client::{Client, ConnState, Event, EventReceiver};
+use paseo_client::{Client, ConnState, Event};
 use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -82,7 +83,10 @@ struct Harness {
     running: Running,
     daemon: Arc<Daemon>,
     client: Client,
-    events: EventReceiver,
+    /// What the daemon pushed, taken off the client's queue as it comes: a
+    /// client whose queue is full stops reading replies too, and a test that
+    /// makes many worktrees between its waits would fill it.
+    pushed: Mutex<mpsc::UnboundedReceiver<Value>>,
 }
 
 async fn harness(home: &Path, server_id: &str) -> Harness {
@@ -115,11 +119,21 @@ async fn harness(home: &Path, server_id: &str) -> Harness {
     })
     .await
     .expect("connected");
+    let (tx, pushed) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            if let Event::Message(message) = event
+                && tx.send(message).is_err()
+            {
+                break;
+            }
+        }
+    });
     let harness = Harness {
         running,
         daemon,
         client,
-        events,
+        pushed: Mutex::new(pushed),
     };
     harness
         .request(json!({"type": "session.events.set_subscription.request",
@@ -142,14 +156,14 @@ impl Harness {
     /// Pushed messages up to and including the first that matches.
     async fn until(&self, what: &str, matches: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut seen = Vec::new();
+        let mut pushed = self.pushed.lock().await;
         timeout(WAIT, async {
             loop {
-                if let Event::Message(message) = self.events.recv().await.unwrap() {
-                    let hit = matches(&message);
-                    seen.push(message);
-                    if hit {
-                        return;
-                    }
+                let message = pushed.recv().await.expect("the client is open");
+                let hit = matches(&message);
+                seen.push(message);
+                if hit {
+                    return;
                 }
             }
         })
@@ -1739,11 +1753,6 @@ async fn history_lists_one_workspaces_archived_agents() {
 async fn uncommitted_work_is_kept_unless_its_archive_is_forced() {
     let home = scratch("home");
     let h = harness(&home, "srv_uncommitted").await;
-    // Nothing here waits on a pushed update, and a client that leaves them
-    // unread stops reading replies too: eight worktrees push more than its
-    // queue holds on macOS.
-    let unread = h.events.clone();
-    tokio::spawn(async move { while unread.recv().await.is_ok() {} });
     let repo = repository("uncommitted");
     let archive = async |workspace: &Value, force: Value| -> Value {
         let mut request = json!({"type": "archive_workspace_request",

@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder;
 
 use super::conversation::{Conversation, ConversationEvent};
 use super::terminal::TerminalView;
-use crate::app::{Closed, Core, FleetEvent, Tab};
+use crate::app::{Closed, Core, Tab};
 use crate::theme::{palette, size};
 use crate::ui;
 use crate::widgets::agent_rename::{AgentRename, RenameDone};
@@ -466,8 +466,8 @@ impl Render for WorkspaceView {
                     })
                     .item({
                         let core_new = core_new.clone();
-                        PopupMenuItem::new("New terminal").on_click(move |_, _, cx| {
-                            open_new_terminal(&core_new, cx);
+                        PopupMenuItem::new("New terminal").on_click(move |_, window, cx| {
+                            open_new_terminal(&core_new, window, cx);
                         })
                     })
                 }),
@@ -593,57 +593,51 @@ pub fn open_new_agent(
     window: &mut gpui_kit::gpui::Window,
     cx: &mut gpui_kit::gpui::App,
 ) {
+    use crate::widgets::new_agent::Kind;
+    open_new(core, provider, Kind::Agent, window, cx);
+}
+
+/// Opens New terminal in the selected workspace, else wherever it starts;
+/// the terminal made opens in its tab.
+pub fn open_new_terminal(
+    core: &Core,
+    window: &mut gpui_kit::gpui::Window,
+    cx: &mut gpui_kit::gpui::App,
+) {
+    use crate::widgets::new_agent::Kind;
+    open_new(core, None, Kind::Terminal, window, cx);
+}
+
+/// The dialog for either, opening what it makes in its workspace's tabs.
+pub fn open_new(
+    core: &Core,
+    provider: Option<String>,
+    kind: crate::widgets::new_agent::Kind,
+    window: &mut gpui_kit::gpui::Window,
+    cx: &mut gpui_kit::gpui::App,
+) {
     use crate::widgets::new_agent::{self, Place};
     let selection = core.nav.read(cx).selection.clone();
     let start = new_agent::Start {
         place: selection.map(|s| Place::Workspace(s.host, s.workspace)),
         provider,
+        kind,
         ..Default::default()
     };
     let nav = core.nav.clone();
     new_agent::open(core, start, window, cx, move |made, _, cx| {
-        nav.update(cx, |nav, cx| match &made.agent {
-            Some(agent) => nav.open_agent(&made.host, &made.workspace, agent, cx),
-            None => nav.select(&made.host, &made.workspace, cx),
+        nav.update(cx, |nav, cx| match (&made.terminal, &made.agent) {
+            (Some(terminal), _) => {
+                nav.select(&made.host, &made.workspace, cx);
+                let key = (nav.selection.as_ref()).map(|selection| selection.key());
+                if let Some(key) = key {
+                    nav.focus_tab(&key, Tab::Terminal(terminal.clone()), cx);
+                }
+            }
+            (None, Some(agent)) => nav.open_agent(&made.host, &made.workspace, agent, cx),
+            (None, None) => nav.select(&made.host, &made.workspace, cx),
         });
     });
-}
-
-/// Creates a terminal in the selected workspace and focuses its tab.
-pub fn open_new_terminal(core: &Core, cx: &mut gpui_kit::gpui::App) {
-    let Some(selection) = core.nav.read(cx).selection.clone() else {
-        return;
-    };
-    let cwd = core
-        .store
-        .read(cx)
-        .fleet
-        .workspace(&selection.host, &selection.workspace)
-        .map(|workspace| workspace.directory().to_string())
-        .filter(|cwd| !cwd.is_empty());
-    let Some(cwd) = cwd else {
-        core.store.update(cx, |_, cx| {
-            cx.emit(FleetEvent::Toast("This workspace has no directory".into()));
-        });
-        return;
-    };
-    let host = selection.host.clone();
-    let workspace = selection.workspace.clone();
-    let key = selection.key();
-    let nav = core.nav.clone();
-    let store = core.store.clone();
-    let task = core.store.update(cx, |store, cx| {
-        store.create_terminal(&host, &workspace, &cwd, cx)
-    });
-    cx.spawn(async move |cx| match task.await {
-        Ok(id) => {
-            nav.update(cx, |nav, cx| nav.focus_tab(&key, Tab::Terminal(id), cx));
-        }
-        Err(err) => {
-            store.update(cx, |_, cx| cx.emit(FleetEvent::Toast(err)));
-        }
-    })
-    .detach();
 }
 
 /// Right-click on a tab: what Paseo's tab context menu offers for agents.

@@ -256,6 +256,119 @@ pub fn filter_keys(
     keys
 }
 
+/// The lane a workspace's card names outside Lanes, so a card says where
+/// its work is filed without listing every lane its agents are in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardLane {
+    pub kind: LaneKind,
+    pub key: String,
+    pub title: String,
+    /// As [`Lane::color`].
+    pub color: Option<String>,
+    /// How many other lanes its agents are in.
+    pub others: usize,
+}
+
+/// A workspace's card outside Lanes: its lane (see [`CardIndex`]) and what
+/// a t1 filter matches it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub lane: CardLane,
+    /// Each of its agents' t1, as [`label_key`] makes it, or [`UNPLACED`]
+    /// for an agent without one and for a workspace without agents; only
+    /// [`BACKGROUND`] for a background workspace, as in [`filter_keys`].
+    pub t1: BTreeSet<String>,
+}
+
+/// Every workspace's card, and the t1s a filter can offer, from one pass
+/// over each host's agents: a board draws every card each frame.
+#[derive(Debug, Default)]
+pub struct CardIndex {
+    cards: HashMap<(HostId, String), Card>,
+    /// (filter key, name), in lane order: only t1s some foreground
+    /// workspace's agent has, so each one picked matches a card.
+    pub t1_choices: Vec<(String, String)>,
+}
+
+impl CardIndex {
+    pub fn build(fleet: &Fleet) -> Self {
+        let mut cards = HashMap::new();
+        let mut t1s: BTreeSet<String> = BTreeSet::new();
+        for host in &fleet.hosts {
+            let mut agents: HashMap<&str, Vec<&Agent>> = HashMap::new();
+            for agent in live_agents(host, false) {
+                if let Some(workspace) = agent.workspace_id.as_deref() {
+                    agents.entry(workspace).or_default().push(agent);
+                }
+            }
+            for (id, workspace) in &host.directory.workspaces {
+                let mine = agents.remove(id.as_str()).unwrap_or_default();
+                let card = if workspace.background {
+                    Card {
+                        lane: Slot::background().card_lane(0),
+                        t1: BTreeSet::from([BACKGROUND.to_string()]),
+                    }
+                } else {
+                    t1s.extend(mine.iter().filter_map(|agent| t1_of(agent)));
+                    card_of(fleet, workspace, &mine)
+                };
+                cards.insert((host.id().clone(), id.clone()), card);
+            }
+        }
+        let mut t1s: Vec<String> = t1s.into_iter().collect();
+        t1s.sort_by(|a, b| crate::tiers::path_order(fleet, &[Some(a.clone())], &[Some(b.clone())]));
+        Self {
+            cards,
+            t1_choices: t1s.into_iter().map(|v| (v.clone(), v)).collect(),
+        }
+    }
+
+    pub fn card(&self, host: &HostId, workspace: &str) -> Option<&Card> {
+        self.cards.get(&(host.clone(), workspace.to_string()))
+    }
+}
+
+/// A foreground workspace's card: the lane of its agent that most needs
+/// the user, in Lanes' card order, and Unplaced with no agents, as Lanes
+/// boxes those.
+fn card_of(fleet: &Fleet, workspace: &Workspace, agents: &[&Agent]) -> Card {
+    let mut t1: BTreeSet<String> = (agents.iter())
+        .map(|agent| t1_of(agent).unwrap_or_else(|| UNPLACED.to_string()))
+        .collect();
+    if t1.is_empty() {
+        t1.insert(UNPLACED.to_string());
+    }
+    let first = (agents.iter()).min_by(|a, b| {
+        (urgency(a.bucket()).cmp(&urgency(b.bucket())))
+            .then(b.activity_at().cmp(&a.activity_at()))
+            .then(a.id.cmp(&b.id))
+    });
+    let Some(first) = first else {
+        return Card {
+            lane: Slot::unplaced().card_lane(0),
+            t1,
+        };
+    };
+    let found = Some(workspace);
+    let lane = agent_slot(fleet, found, first);
+    let others = (agents.iter())
+        .map(|agent| agent_slot(fleet, found, agent).key)
+        .filter(|key| *key != lane.key)
+        .collect::<BTreeSet<_>>()
+        .len();
+    Card {
+        lane: lane.card_lane(others),
+        t1,
+    }
+}
+
+fn t1_of(agent: &Agent) -> Option<String> {
+    crate::tiers::path(&agent.labels)
+        .into_iter()
+        .next()
+        .flatten()
+}
+
 pub struct LaneView;
 
 impl LaneView {
@@ -435,6 +548,15 @@ impl Slot {
             title: crate::tiers::title(&path),
             color: crate::tiers::lane_color(fleet, &path),
             path,
+        }
+    }
+    fn card_lane(self, others: usize) -> CardLane {
+        CardLane {
+            kind: self.kind,
+            key: self.key,
+            title: self.title,
+            color: self.color,
+            others,
         }
     }
     fn column<'a>(&self, cols: &'a mut BTreeMap<String, Acc>) -> &'a mut Acc {
@@ -2032,6 +2154,125 @@ mod tests {
             [BACKGROUND]
         );
         assert_eq!(filter_keys(&fleet, &h, None, Some("gone")), [UNPLACED]);
+    }
+
+    /// One host, "buildbox": `w` with agents in two lanes, the one that
+    /// needs the user the older; `solo` with one placed agent; `empty`; and
+    /// `bg`, a background workspace whose agent is placed.
+    fn card_fixture() -> (Fleet, HostId) {
+        let mut dir = Directory::default();
+        for id in ["w", "solo", "empty"] {
+            put_workspace(&mut dir, workspace(id, "p", id, &[]));
+        }
+        let mut bg = workspace("bg", "p", "bg", &[]);
+        bg.background = true;
+        put_workspace(&mut dir, bg);
+        let old = "2026-10-02T00:00:00Z";
+        let new = "2026-10-02T05:00:00Z";
+        for agent in [
+            tiered(
+                agent("busy", "w", "running", new, None),
+                &["work", "billing"],
+            ),
+            tiered(
+                agent("billing-2", "w", "idle", new, None),
+                &["Work", "billing"],
+            ),
+            tiered(
+                agent("asks", "w", "idle", old, Some("permission")),
+                &["home", "search"],
+            ),
+            agent("loose", "w", "idle", new, None),
+            tiered(agent("only", "solo", "idle", old, None), &["", "search"]),
+            tiered(agent("helper", "bg", "running", new, None), &["home"]),
+        ] {
+            put_agent(&mut dir, agent);
+        }
+        let mut gone = tiered(agent("gone", "w", "idle", new, None), &["side"]);
+        gone.archived_at = Some(new.into());
+        put_agent(&mut dir, gone);
+        let fleet = Fleet {
+            labels: None,
+            hosts: vec![host("buildbox", dir)],
+        };
+        (fleet, HostId::new("buildbox"))
+    }
+
+    #[test]
+    fn a_card_names_the_lane_of_the_agent_that_most_needs_the_user() {
+        let (fleet, h) = card_fixture();
+        let index = CardIndex::build(&fleet);
+        let card_lane = |workspace| index.card(&h, workspace).map(|card| card.lane.clone());
+        // The older agent asking for permission outranks the newer running
+        // one; the others are counted, a lane once, the archived not at all.
+        let lane = card_lane("w").unwrap();
+        assert_eq!(
+            (lane.kind, lane.title.as_str(), lane.others),
+            (LaneKind::Label, "home › search", 2)
+        );
+        assert_eq!(
+            lane.color,
+            Some(crate::tiers::style(&fleet, "search").color)
+        );
+        // Keyed as its lane in Lanes is, so a colour picked there applies.
+        let built = LaneView::build(&fleet, LaneGrouping::Label, &LaneState::default());
+        assert!(
+            built
+                .iter()
+                .any(|l| l.key == lane.key && l.title == lane.title)
+        );
+        assert_eq!(card_lane("solo").unwrap().title, "– › search");
+        assert_eq!(card_lane("unknown"), None);
+        for (workspace, kind, title) in [
+            ("empty", LaneKind::Unplaced, "unplaced"),
+            ("bg", LaneKind::Background, "Background"),
+        ] {
+            let lane = card_lane(workspace).unwrap();
+            assert_eq!(
+                (lane.kind, lane.title.as_str()),
+                (kind, title),
+                "{workspace}"
+            );
+            assert_eq!((lane.color, lane.others), (None, 0));
+        }
+    }
+
+    #[test]
+    fn the_t1_filter_matches_any_agent_s_t1_and_offers_those_it_can_match() {
+        let (mut fleet, h) = card_fixture();
+        // An agent whose workspace is gone, with a t1 no other agent has.
+        let stray = tiered(
+            agent("stray", "gone", "idle", "2026-10-02T00:00:00Z", None),
+            &["lost"],
+        );
+        let host = fleet.host_mut(&h).unwrap();
+        host.directory.agents.insert(stray.id.clone(), stray);
+        let index = CardIndex::build(&fleet);
+        let keys = |workspace| -> Vec<String> {
+            (index.card(&h, workspace).unwrap().t1.iter().cloned()).collect()
+        };
+        // Values match as lanes match them; an agent with no t1 is unplaced,
+        // even with a deeper tier.
+        assert_eq!(keys("w"), [UNPLACED, "home", "work"]);
+        assert_eq!(keys("solo"), [UNPLACED]);
+        assert_eq!(keys("empty"), [UNPLACED]);
+        assert_eq!(keys("bg"), [BACKGROUND]);
+        // A background agent's t1 is not offered, nor a workspaceless one's:
+        // nothing would match them.
+        let mut catalog = crate::labels::Catalog::default();
+        catalog.tiers.values.insert(
+            "work".into(),
+            crate::tiers::Style {
+                color: "red".into(),
+                order: 0,
+            },
+        );
+        fleet.labels = Some(catalog);
+        let names: Vec<String> = (CardIndex::build(&fleet).t1_choices)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["work", "home"], "styled first, as Lanes sorts them");
     }
 
     #[test]

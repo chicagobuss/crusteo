@@ -1,8 +1,10 @@
-//! New agent: one centered dialog for every way to start an agent (a lane's
-//! or a workspace's +, the Paseo view's New agent, Cmd+T). In Skiff's order:
-//! where it works (a workspace, a new workspace, or a new project), the tool,
-//! model, mode and thinking, the lane it goes in (its tiers), and the first
-//! message. The choices made on a host start the next agent there.
+//! New agent and New terminal: one centered dialog for every way to start
+//! either (a lane's or a workspace's +, the Paseo view's New, Cmd+T and
+//! Cmd+Shift+T), switched between the two at its top. For an agent, in
+//! Skiff's order: where it works (a workspace, a new workspace, or a new
+//! project), the tool, model, mode and thinking, the lane it goes in (its
+//! tiers), and the first message. A terminal needs only where. The choices
+//! made on a host start the next agent there.
 
 use std::rc::Rc;
 
@@ -16,9 +18,9 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, px, rgb,
+    AnyElement, App, AppContext, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, WeakEntity, Window, div, px, rgb,
 };
 use gpui_kit::prelude::FluentBuilder;
 
@@ -36,11 +38,19 @@ pub fn bind_keys(cx: &mut App) {
     use gpui_kit::gpui::KeyBinding;
     // Its own, or the dialog's Enter would close it with nothing made.
     // Shift+Enter still breaks the line.
-    cx.bind_keys([KeyBinding::new(
-        "enter",
-        CreateAgent,
-        Some("NewAgent > Input"),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new("enter", CreateAgent, Some("NewAgent > Input")),
+        // A terminal has no message box to take Enter.
+        KeyBinding::new("enter", CreateAgent, Some("NewTerminal")),
+    ]);
+}
+
+/// What the dialog makes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Agent,
+    Terminal,
 }
 
 /// Where the agent works, as the dialog first shows it.
@@ -66,6 +76,8 @@ pub struct Start {
     pub tiers: Path,
     /// A tool to start with, over the host's last one.
     pub provider: Option<String>,
+    /// What to make.
+    pub kind: Kind,
 }
 
 /// What the dialog made.
@@ -73,14 +85,16 @@ pub struct Start {
 pub struct Made {
     pub host: HostId,
     pub workspace: String,
-    /// None for a new workspace made without a first message.
+    /// None for a new workspace made without a first message, and for a
+    /// terminal.
     pub agent: Option<String>,
+    pub terminal: Option<String>,
 }
 
 type OnMade = Rc<dyn Fn(&Made, &mut Window, &mut App)>;
 
-/// Opens New agent. `on_made` runs once something was made, after the
-/// dialog closed: open the agent there.
+/// Opens New agent, or New terminal. `on_made` runs once something was
+/// made, after the dialog closed: open the agent or terminal there.
 pub fn open(
     core: &Core,
     start: Start,
@@ -90,9 +104,13 @@ pub fn open(
 ) {
     let on_made: OnMade = Rc::new(on_made);
     let view = cx.new(|cx| NewAgent::new(core.clone(), start, on_made, window, cx));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let title = match view.read(cx).kind {
+            Kind::Agent => "New agent",
+            Kind::Terminal => "New terminal",
+        };
         dialog
-            .title("New agent")
+            .title(title)
             .w(px(580.))
             .margin_top(px(48.))
             // A click beside it must not lose a long first message.
@@ -110,6 +128,10 @@ enum Step {
 
 pub struct NewAgent {
     core: Core,
+    kind: Kind,
+    /// Held while making a terminal, which has no field that keeps focus,
+    /// so Enter still reaches the dialog.
+    focus: FocusHandle,
     step: Step,
     /// The workspace step's host and workspace.
     host: Option<HostId>,
@@ -151,8 +173,10 @@ impl NewAgent {
                 .submit_on_enter(true)
                 .placeholder("What should the agent do?")
         });
-        // What was typed when it last closed without making anything.
-        if let Some(text) = core.nav.update(cx, |nav, _| nav.new_agent_stash.take()) {
+        // What was typed when it last closed without making anything. Kept
+        // there until an agent is made: setting it here is no change, which
+        // is what keeps it otherwise.
+        if let Some(text) = core.nav.read(cx).new_agent_stash.clone() {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         let mut subscriptions = vec![cx.subscribe_in(
@@ -166,7 +190,9 @@ impl NewAgent {
                     this.core.nav.update(cx, |nav, _| {
                         nav.new_agent_stash = (!text.trim().is_empty()).then(|| text.clone());
                     });
-                    if let Some(form) = &this.form {
+                    if let Some(form) = &this.form
+                        && this.kind == Kind::Agent
+                    {
                         form.update(cx, |form, cx| form.set_prompt(&text, cx));
                     }
                     this.error = None;
@@ -178,6 +204,8 @@ impl NewAgent {
         subscriptions.push(cx.observe(&core.store, |_, _, cx| cx.notify()));
         let mut this = Self {
             core,
+            kind: start.kind,
+            focus: cx.focus_handle(),
             step: Step::Workspace,
             host: None,
             workspace: None,
@@ -234,7 +262,31 @@ impl NewAgent {
             (Step::NewProject, Some(project)) => {
                 project.update(cx, |project, cx| project.focus(window, cx))
             }
+            _ if self.kind == Kind::Terminal => window.focus(&self.focus, cx),
             _ => self.input.update(cx, |input, cx| input.focus(window, cx)),
+        }
+    }
+
+    fn set_kind(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == kind {
+            return;
+        }
+        self.kind = kind;
+        self.error = None;
+        if let Some(form) = &self.form {
+            let prompt = self.form_prompt(cx);
+            form.update(cx, |form, cx| form.set_prompt(&prompt, cx));
+        }
+        self.focus_first(window, cx);
+        cx.notify();
+    }
+
+    /// What a new workspace's form names it from: the first message, which
+    /// a terminal has none of.
+    fn form_prompt(&self, cx: &App) -> String {
+        match self.kind {
+            Kind::Agent => self.input.read(cx).value().to_string(),
+            Kind::Terminal => String::new(),
         }
     }
 
@@ -341,7 +393,7 @@ impl NewAgent {
             .map_or((None, None), |(host, project)| (Some(host), Some(project)));
         let core = self.core.clone();
         let form = cx.new(|cx| WorkspaceForm::new(core, host, project, preferred, window, cx));
-        let text = self.input.read(cx).value().to_string();
+        let text = self.form_prompt(cx);
         form.update(cx, |form, cx| form.set_prompt(&text, cx));
         self._subscriptions
             .push(cx.subscribe(&form, |this, _, _: &FormChanged, cx| {
@@ -353,9 +405,7 @@ impl NewAgent {
         self._subscriptions.push(cx.subscribe_in(
             &form,
             window,
-            |this, _, _: &FormPicked, window, cx| {
-                this.input.update(cx, |input, cx| input.focus(window, cx));
-            },
+            |this, _, _: &FormPicked, window, cx| this.focus_first(window, cx),
         ));
         self._subscriptions.push(cx.subscribe_in(
             &form,
@@ -410,7 +460,7 @@ impl NewAgent {
         self.project = None;
         self.error = None;
         self.load_providers(cx);
-        self.input.update(cx, |input, cx| input.focus(window, cx));
+        self.focus_first(window, cx);
         cx.notify();
     }
 
@@ -519,6 +569,9 @@ impl NewAgent {
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind == Kind::Terminal {
+            return self.create_terminal(window, cx);
+        }
         if self.creating || self.attachments.pending() {
             return;
         }
@@ -561,6 +614,7 @@ impl NewAgent {
                                 host,
                                 workspace,
                                 agent: Some(agent),
+                                terminal: None,
                             },
                             window,
                             cx,
@@ -608,6 +662,7 @@ impl NewAgent {
                                 host: host.clone(),
                                 workspace: created.workspace.clone(),
                                 agent,
+                                terminal: None,
                             };
                             match resolved {
                                 Some(resolved) => this.made(resolved, made, window, cx),
@@ -632,6 +687,109 @@ impl NewAgent {
                 .detach();
             }
         }
+    }
+
+    /// A terminal in the workspace, or in a new one made first.
+    fn create_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating {
+            return;
+        }
+        match self.step {
+            Step::NewProject => {
+                self.fail("Add the project first, then open the terminal in it", cx)
+            }
+            Step::Workspace => {
+                let Some((host, workspace)) = self.host.clone().zip(self.workspace.clone()) else {
+                    return self.fail("Pick a workspace, or make a new one", cx);
+                };
+                let Some(cwd) = (self.core.store.read(cx).fleet)
+                    .workspace(&host, &workspace)
+                    .map(|workspace| workspace.directory().to_string())
+                    .filter(|directory| !directory.is_empty())
+                else {
+                    return self.fail("That workspace has no directory", cx);
+                };
+                self.begin(cx);
+                let task = self.core.store.update(cx, |store, cx| {
+                    store.create_terminal(&host, &workspace, &cwd, cx)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(id) => this.terminal_made(host, workspace, id, window, cx),
+                        Err(error) => this.failed(error, cx),
+                    });
+                })
+                .detach();
+            }
+            Step::NewWorkspace => {
+                let Some(form) = self.form.clone() else {
+                    return;
+                };
+                let plan = match form.read(cx).plan(cx) {
+                    Ok(plan) => plan,
+                    Err(error) => return self.fail(error, cx),
+                };
+                let host = plan.host.clone();
+                self.begin(cx);
+                let task = self.core.store.update(cx, |store, cx| {
+                    store.create_workspace(&plan, None, &Path::new(), cx)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    // Its own directory: a new worktree's is not the project's.
+                    let (workspace, cwd) = match task.await {
+                        Ok(created) => (created.workspace, created.directory),
+                        Err(error) => {
+                            let _ = this.update(cx, |this, cx| this.failed(error, cx));
+                            return;
+                        }
+                    };
+                    let _ = this.update(cx, |_, cx| form.update(cx, |form, cx| form.remember(cx)));
+                    // The workspace is there now: a failed terminal leaves
+                    // the dialog on it, for Open terminal to try again.
+                    let Ok(terminal) = this.update(cx, |this, cx| {
+                        this.step = Step::Workspace;
+                        this.host = Some(host.clone());
+                        this.workspace = Some(workspace.clone());
+                        this.core.store.update(cx, |store, cx| {
+                            store.create_terminal(&host, &workspace, &cwd, cx)
+                        })
+                    }) else {
+                        return;
+                    };
+                    let result = terminal.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(id) => this.terminal_made(host, workspace, id, window, cx),
+                        Err(error) => this.failed(
+                            format!(
+                                "The workspace is made, but its terminal did not open: {error}"
+                            ),
+                            cx,
+                        ),
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn terminal_made(
+        &mut self,
+        host: HostId,
+        workspace: String,
+        terminal: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.creating = false;
+        window.close_dialog(cx);
+        let made = Made {
+            host,
+            workspace,
+            agent: None,
+            terminal: Some(terminal),
+        };
+        (self.on_made)(&made, window, cx);
     }
 
     fn fail(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
@@ -708,10 +866,10 @@ impl HasAttachments for NewAgent {
         &mut self.attachments
     }
     fn attachments_disabled(&self) -> bool {
-        self.creating
+        self.creating || self.kind == Kind::Terminal
     }
     fn focus_message(&self, window: &mut Window, cx: &mut App) {
-        self.input.update(cx, |input, cx| input.focus(window, cx));
+        self.focus_first(window, cx);
     }
 }
 
@@ -748,6 +906,28 @@ fn field(id: impl Into<SharedString>, name: &str, value: impl Into<SharedString>
         .child(ui::icon("chevron-down", 12., p.muted))
 }
 
+/// The Agent | Terminal and Where switches: one choice selected among
+/// segments filling a row.
+fn segments(buttons: impl IntoIterator<Item = Button>) -> gpui_kit::gpui::Div {
+    div()
+        .flex()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette().border)
+        .children(buttons)
+}
+
+fn segment(id: &'static str, label: &'static str, selected: bool) -> Button {
+    Button::new(id)
+        .label(label)
+        .ghost()
+        .small()
+        .flex_1()
+        .selected(selected)
+}
+
 /// Two fields side by side, each half the row.
 fn pair(left: impl IntoElement, right: Option<impl IntoElement>) -> impl IntoElement {
     div()
@@ -763,46 +943,36 @@ fn pair(left: impl IntoElement, right: Option<impl IntoElement>) -> impl IntoEle
 }
 
 impl NewAgent {
+    /// Agent or Terminal, as the Where switch below it looks.
+    fn kind_switch(&self, cx: &mut Context<Self>) -> AnyElement {
+        let kind = self.kind;
+        let pick = |id, label, value: Kind, cx: &mut Context<Self>| {
+            segment(id, label, kind == value)
+                .on_click(cx.listener(move |this, _, window, cx| this.set_kind(value, window, cx)))
+        };
+        segments([
+            pick("new-kind-agent", "Agent", Kind::Agent, cx),
+            pick("new-kind-terminal", "Terminal", Kind::Terminal, cx),
+        ])
+        .into_any_element()
+    }
+
     fn where_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette();
         let step = self.step;
-        let segment = |id: &'static str,
-                       label: &'static str,
-                       value: Step,
-                       cx: &mut Context<Self>| {
-            Button::new(id)
-                .label(label)
-                .ghost()
-                .small()
-                .flex_1()
-                .selected(step == value)
+        let pick = |id, label, value: Step, cx: &mut Context<Self>| {
+            segment(id, label, step == value)
                 .on_click(cx.listener(move |this, _, window, cx| this.set_step(value, window, cx)))
         };
-        let switch = div()
-            .flex()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .child(segment(
-                "new-agent-in-workspace",
-                "Workspace",
-                Step::Workspace,
-                cx,
-            ))
-            .child(segment(
+        let switch = segments([
+            pick("new-agent-in-workspace", "Workspace", Step::Workspace, cx),
+            pick(
                 "new-agent-new-workspace",
                 "New workspace",
                 Step::NewWorkspace,
                 cx,
-            ))
-            .child(segment(
-                "new-agent-new-project",
-                "New project",
-                Step::NewProject,
-                cx,
-            ));
+            ),
+            pick("new-agent-new-project", "New project", Step::NewProject, cx),
+        ]);
         let body = match step {
             Step::Workspace => self.workspace_fields(cx).into_any_element(),
             Step::NewWorkspace => match &self.form {
@@ -1180,19 +1350,35 @@ impl Render for NewAgent {
             self.focus_first(window, cx);
         }
         let p = palette();
-        let error = self
-            .attachments
-            .error
-            .clone()
+        // A terminal takes no images, so a refused drop says nothing of it.
+        let error = (self.attachments.error.clone())
+            .filter(|_| self.kind == Kind::Agent)
             .or_else(|| self.error.clone());
+        let terminal = self.kind == Kind::Terminal;
         let label = match (self.step, self.input.read(cx).value().trim().is_empty()) {
+            _ if terminal => "Open terminal",
             (Step::NewWorkspace, true) => "Make workspace",
             _ => "Create",
         };
+        let hint = match terminal {
+            true => "Enter opens it · Esc closes",
+            false => "Enter creates · Shift+Enter for a new line · Esc closes",
+        };
         let tall = window.viewport_size().height * 0.72;
-        let lane = self.lane_section(cx);
+        let agent = (!terminal).then(|| {
+            [
+                self.agent_section(cx),
+                self.lane_section(cx),
+                self.message_section(cx),
+            ]
+        });
         attachments::drop_area(div(), cx.entity().downgrade())
-            .key_context("NewAgent")
+            .track_focus(&self.focus)
+            .key_context(if terminal {
+                "NewAgent NewTerminal"
+            } else {
+                "NewAgent"
+            })
             .on_action(cx.listener(|this, _: &CreateAgent, window, cx| this.create(window, cx)))
             .flex()
             .flex_col()
@@ -1206,10 +1392,9 @@ impl Render for NewAgent {
                     .flex_col()
                     .gap(px(16.))
                     .pr(px(4.))
+                    .child(self.kind_switch(cx))
                     .child(self.where_section(cx))
-                    .child(self.agent_section(cx))
-                    .child(lane)
-                    .child(self.message_section(cx)),
+                    .children(agent.into_iter().flatten()),
             )
             .when_some(error, |d, error| {
                 d.child(
@@ -1229,7 +1414,7 @@ impl Render for NewAgent {
                             .flex_1()
                             .text_size(size::sm())
                             .text_color(p.extra_muted)
-                            .child("Enter creates · Shift+Enter for a new line · Esc closes"),
+                            .child(hint),
                     )
                     .child(
                         Button::new("new-agent-cancel")

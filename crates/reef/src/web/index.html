@@ -449,7 +449,8 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
   display: grid; place-items: center; background: rgba(0,0,0,.6); color: #fff; border: none; line-height: 0; }
 
 /* Overlays */
-.toasts { position: fixed; top: calc(env(safe-area-inset-top) + 8px); left: 8px; right: 8px; z-index: 10;
+/* At the top of the app, under the bars, so they never cover what is in them. */
+.toasts { position: absolute; top: 8px; left: 8px; right: 8px; z-index: 10;
   display: flex; flex-direction: column; gap: 6px; align-items: center; pointer-events: none; }
 /* A notification card: tap to open its agent; pin keeps it; x or a
    sideways swipe dismisses it. The line along its top drains as its time
@@ -663,8 +664,8 @@ button.primary.danger { background: var(--bad); border-color: var(--bad); color:
     <button class="resort idle" id="resort" aria-label="Sort now"><i></i></button>
     <div class="scroll" id="recentscroll"><div id="recentbody"></div></div>
   </section>
+  <div class="toasts" id="toasts"></div>
 </div>
-<div class="toasts" id="toasts"></div>
 <div class="status" id="status" hidden></div>
 <script>
 "use strict";
@@ -3037,6 +3038,25 @@ function panelShows(wrap) {
     .map((f) => "\u0000" + f.value + (f.checked ? "\u0001" : "")).join("");
 }
 
+// Brings `old` to show what `fresh` does, changing only what differs: built
+// anew, a sheet blinks at every tick of a timer in it, and a running dot's
+// pulse starts over. An element with a handler is taken whole from `fresh`,
+// as its handler may read the element it was made for. Panels set handlers
+// only as these properties, and their root's reads its event instead.
+const HANDLERS = ["onclick", "onchange", "oninput", "onkeydown"];
+function morph(old, fresh, root) {
+  if (old.nodeType !== fresh.nodeType || old.nodeName !== fresh.nodeName) { old.replaceWith(fresh); return; }
+  if (old.nodeType === Node.TEXT_NODE) { if (old.nodeValue !== fresh.nodeValue) old.nodeValue = fresh.nodeValue; return; }
+  if (old.nodeType !== Node.ELEMENT_NODE) { old.replaceWith(fresh); return; }
+  if (!root && HANDLERS.some((h) => old[h] || fresh[h])) { old.replaceWith(fresh); return; }
+  for (const { name } of [...old.attributes]) if (!fresh.hasAttribute(name)) old.removeAttribute(name);
+  for (const { name, value } of [...fresh.attributes]) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+  if (root) for (const h of HANDLERS) old[h] = fresh[h];
+  const a = [...old.childNodes], b = [...fresh.childNodes];
+  b.forEach((node, i) => { if (i < a.length) morph(a[i], node); else old.append(node); });
+  for (const node of a.slice(b.length)) node.remove();
+}
+
 function drawPanel() {
   panelOwed = false;
   const old = document.querySelector(".panel");
@@ -3047,7 +3067,9 @@ function drawPanel() {
   try { if (focused) start = active.selectionStart, end = active.selectionEnd; } catch (e) {}
   const scroll = old ? old.querySelector(".pbody").scrollTop : 0;
   const wrap = el("div", "panel" + (panel.kind === "confirm" ? " small" : ""));
-  wrap.onclick = (e) => { if (e.target === wrap && !busy[panel.key]) closePanel(); };
+  // The same sheet for the same thing is changed in place; another one is new.
+  wrap.dataset.of = [panel.kind, panel.host || "", panel.id || ""].join("\u0000");
+  wrap.onclick = (e) => { if (e.target === e.currentTarget && !busy[panel.key]) closePanel(); };
   const box = el("div", "box");
   box.setAttribute("role", "dialog");
   const head = el("div", "phead"), body = el("div", "pbody"), foot = el("div", "pfoot");
@@ -3066,6 +3088,7 @@ function drawPanel() {
   box.append(head, body, foot);
   wrap.append(box);
   if (old && panelShows(old) === panelShows(wrap)) return;
+  if (old && old.dataset.of === wrap.dataset.of) { morph(old, wrap, true); return; }
   if (old) old.replaceWith(wrap); else document.body.append(wrap);
   body.scrollTop = scroll;
   const again = focused && wrap.querySelector('[data-f="' + focused + '"]');
