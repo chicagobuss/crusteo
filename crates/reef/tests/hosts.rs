@@ -142,40 +142,6 @@ async fn an_ssh_address_is_kept_as_given_and_a_malformed_one_refused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-async fn http_json(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&Value>,
-) -> (String, Value) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let payload = body.map(|b| b.to_string()).unwrap_or_default();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    for (name, value) in headers {
-        req.push_str(&format!("{name}: {value}\r\n"));
-    }
-    if body.is_some() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-    req.push_str(&payload);
-    stream.write_all(req.as_bytes()).await.unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
-    let end = response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("http response head");
-    let head = String::from_utf8_lossy(&response[..end]).into_owned();
-    let json = serde_json::from_slice(&response[end + 4..]).unwrap_or(Value::Null);
-    (head, json)
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn desktop_api_hosts_can_add_update_pause_resume_and_remove() {
     let a = FakeDaemon::start("srv_a").await.unwrap();

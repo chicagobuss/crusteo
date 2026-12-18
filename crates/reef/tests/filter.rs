@@ -9,7 +9,6 @@ use std::time::Duration;
 use fleet::filter::Filter;
 use reef::extension::Extension;
 use reef::fake::{self, FakeDaemon};
-use reef::search::http::{self, Url};
 use serde_json::{Value, json};
 use support::*;
 
@@ -51,18 +50,11 @@ async fn call(
     path: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
-    let base = Url::parse(&format!("http://{addr}")).unwrap();
-    let headers = [
-        ("Authorization".to_string(), format!("Bearer {token}")),
-        ("Content-Type".to_string(), "application/json".to_string()),
-    ];
-    let body = body.map(|body| body.to_string()).unwrap_or_default();
-    let mut response = http::request(&base, method, path, &headers, body.as_bytes())
-        .await
-        .unwrap();
-    let bytes = response.all(1 << 20).await.unwrap();
-    let answer = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (response.status, answer)
+    let bearer = format!("Bearer {token}");
+    let headers = [("Authorization", bearer.as_str())];
+    let (head, answer) = http_json(addr, method, path, &headers, body.as_ref()).await;
+    let status = head.split(' ').nth(1).and_then(|code| code.parse().ok());
+    (status.unwrap_or_else(|| panic!("{head}")), answer)
 }
 
 fn linked(phone: &Phone, view: &str) -> Vec<String> {
