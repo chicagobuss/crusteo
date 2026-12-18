@@ -293,6 +293,8 @@ pub struct Nav {
     /// The t1 values the Board shows, as [`fleet::lanes::t1_keys`] names
     /// them; empty shows every card. Not kept, as Lanes' filter is not.
     pub board_t1: BTreeSet<String>,
+    /// The Board split into one row per lane, as Lanes groups them.
+    pub board_rows: bool,
     /// Workspaces pinned to the top of their lane, as [`workspace_key`]s.
     pub pinned_workspaces: BTreeSet<String>,
     /// The card order the user gave inside a workspace's box.
@@ -436,6 +438,7 @@ impl Nav {
             // time hides agents with nothing on screen to say why.
             lane_filter: LaneFilter::default(),
             board_t1: BTreeSet::new(),
+            board_rows: ui.board_rows,
             pinned_workspaces: ui.pinned_workspaces.into_iter().collect(),
             card_order: ui.card_order,
             ordering_revision: 0,
@@ -576,6 +579,7 @@ impl Nav {
             workspace_choices: self.workspace_choices.clone(),
             add_project_host: self.add_project_host.clone(),
             agent_choices: self.agent_choices.clone(),
+            board_rows: self.board_rows,
         };
         config::save_ui(&ui);
     }
@@ -1156,6 +1160,14 @@ impl Nav {
     pub fn set_board_t1(&mut self, t1: BTreeSet<String>, cx: &mut Context<Self>) {
         if self.board_t1 != t1 {
             self.board_t1 = t1;
+            cx.notify();
+        }
+    }
+
+    pub fn set_board_rows(&mut self, rows: bool, cx: &mut Context<Self>) {
+        if self.board_rows != rows {
+            self.board_rows = rows;
+            self.save();
             cx.notify();
         }
     }

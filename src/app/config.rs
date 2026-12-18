@@ -273,6 +273,8 @@ pub struct UiState {
     pub add_project_host: Option<fleet::HostId>,
     /// What the last new agent on each host was made with, by host id.
     pub agent_choices: std::collections::BTreeMap<String, fleet::creation::AgentChoice>,
+    /// The Board split into one row per Lanes lane.
+    pub board_rows: bool,
 }
 
 pub fn load_ui() -> UiState {

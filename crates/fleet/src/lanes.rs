@@ -9,7 +9,9 @@ use std::rc::Rc;
 use paseo_client::proto::{Agent, Bucket, Workspace};
 
 use crate::directory::{DirChange, label_key};
-use crate::sidebar::natural;
+use crate::sidebar::{
+    Filters, Grouping, SidebarRow, SidebarView, most_urgent, natural, status_order,
+};
 use crate::tiers::Path;
 use crate::{Fleet, Host, HostId};
 
@@ -387,6 +389,92 @@ impl LaneView {
             .collect();
         sort_lanes(fleet, &mut lanes, state, grouping);
         lanes
+    }
+}
+
+/// A row of the Board split by lane: one lane, as Lanes groups and orders
+/// them, with a card for each workspace in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardRow {
+    pub key: String,
+    pub kind: LaneKind,
+    pub title: String,
+    /// As [`Lane::color`].
+    pub color: Option<String>,
+    /// Every bucket of [`Bucket::GROUP_ORDER`], in that order, with its
+    /// cards. A card's `bucket` is the lane's own: that of the workspace's
+    /// agents in this lane alone, so a workspace split across lanes can sit
+    /// under a different status in each row.
+    pub columns: Vec<(Bucket, Vec<SidebarRow>)>,
+}
+
+impl BoardRow {
+    pub fn is_empty(&self) -> bool {
+        self.columns.iter().all(|(_, cards)| cards.is_empty())
+    }
+}
+
+pub struct BoardRows;
+
+impl BoardRows {
+    /// Rows without a card are left out. Built whole each call, from
+    /// [`LaneView::build`] and [`SidebarView::build`].
+    pub fn build(fleet: &Fleet, grouping: LaneGrouping, state: &LaneState) -> Vec<BoardRow> {
+        let lanes = LaneView::build(fleet, grouping, state);
+        let filters = Filters {
+            hide_background: state.hide_background,
+            ..Filters::default()
+        };
+        let view = SidebarView::build(fleet, Grouping::Project, &filters);
+        let rows: HashMap<(&HostId, &str), &SidebarRow> = (view.pinned.iter())
+            .chain(view.projects.iter().flat_map(|project| &project.rows))
+            .map(|row| ((&row.host, row.workspace_id.as_str()), row))
+            .collect();
+        let mut lanes_of: HashMap<(&HostId, &str), usize> = HashMap::new();
+        for workspace in lanes.iter().flat_map(|lane| &lane.workspaces) {
+            *(lanes_of.entry((&workspace.host, workspace.workspace_id.as_str()))).or_default() += 1;
+        }
+        let mut out = Vec::new();
+        for lane in &lanes {
+            let mut agents: HashMap<(&HostId, &str), Vec<Bucket>> = HashMap::new();
+            for card in &lane.cards {
+                if let Some(workspace) = card.workspace_id.as_deref() {
+                    (agents.entry((&card.host, workspace)).or_default()).push(card.bucket);
+                }
+            }
+            let mut columns: Vec<(Bucket, Vec<SidebarRow>)> =
+                Vec::from(Bucket::GROUP_ORDER.map(|bucket| (bucket, Vec::new())));
+            for workspace in &lane.workspaces {
+                let key = (&workspace.host, workspace.workspace_id.as_str());
+                let Some(row) = rows.get(&key) else {
+                    continue;
+                };
+                let mut card = (*row).clone();
+                // A workspace in this lane only keeps the status it has
+                // everywhere else, which the daemon reports and the
+                // sidebar corrects; only a split one needs its own.
+                if lanes_of.get(&key).is_some_and(|count| *count > 1) {
+                    card.bucket = most_urgent(agents.get(&key).into_iter().flatten().copied());
+                }
+                if let Some((_, cards)) = columns.iter_mut().find(|(b, _)| *b == card.bucket) {
+                    cards.push(card);
+                }
+            }
+            for (_, cards) in &mut columns {
+                cards.sort_by(status_order);
+            }
+            let row = BoardRow {
+                key: lane.key.clone(),
+                kind: lane.kind,
+                title: lane.title.clone(),
+                color: lane.color.clone(),
+                columns,
+            };
+            if !row.is_empty() {
+                out.push(row);
+            }
+        }
+        out
     }
 }
 
@@ -2235,6 +2323,64 @@ mod tests {
             );
             assert_eq!((lane.color, lane.others), (None, 0));
         }
+    }
+
+    #[test]
+    fn a_board_row_per_lane_shows_a_split_workspace_in_each_under_that_lane_s_status() {
+        let (fleet, h) = card_fixture();
+        let state = LaneState::default();
+        let rows = BoardRows::build(&fleet, LaneGrouping::Label, &state);
+        let h = &h;
+        let cards = |title: &str| -> Vec<(String, Bucket)> {
+            let row = (rows.iter().find(|row| row.title == title))
+                .unwrap_or_else(|| panic!("no row {title}"));
+            (row.columns.iter())
+                .flat_map(|(bucket, cards)| {
+                    cards.iter().map(move |card| {
+                        assert_eq!((&card.host, card.bucket), (h, *bucket));
+                        (card.workspace_id.clone(), *bucket)
+                    })
+                })
+                .collect()
+        };
+        let titles: Vec<&str> = rows.iter().map(|row| row.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "– › search",
+                "home › search",
+                "work › billing",
+                "unplaced",
+                "Background"
+            ]
+        );
+        // `w` in each of its three lanes, as asking, running and idle.
+        assert_eq!(
+            cards("home › search"),
+            [("w".to_string(), Bucket::NeedsInput)]
+        );
+        assert_eq!(cards("work › billing"), [("w".into(), Bucket::Running)]);
+        assert_eq!(
+            cards("unplaced"),
+            [("empty".into(), Bucket::Done), ("w".into(), Bucket::Done)]
+        );
+        // One lane's workspace keeps the status the sidebar gives it, here
+        // its running agent's though the daemon says done.
+        assert_eq!(cards("Background"), [("bg".into(), Bucket::Running)]);
+        assert_eq!(cards("– › search"), [("solo".into(), Bucket::Done)]);
+
+        let hide = LaneState {
+            hide_background: true,
+            ..LaneState::default()
+        };
+        let rows = BoardRows::build(&fleet, LaneGrouping::Label, &hide);
+        assert!(rows.iter().all(|row| row.kind != LaneKind::Background));
+        // Every workspace in one project's row.
+        let rows = BoardRows::build(&fleet, LaneGrouping::Project, &state);
+        let counts: Vec<usize> = (rows.iter())
+            .map(|row| row.columns.iter().map(|(_, cards)| cards.len()).sum())
+            .collect();
+        assert_eq!(counts, [4]);
     }
 
     #[test]

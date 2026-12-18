@@ -1509,21 +1509,23 @@ pub fn seed_many(daemon: &FakeDaemon, prefix: &str, count: usize) {
             extra = json!({"requiresAttention": true, "attentionReason": "permission",
                 "pendingPermissions": [shell_permission(&format!("perm_{prefix}_m{i}"), "make deploy-preview")]});
         }
-        // Its tiers ([`fleet::tiers`]): two t1s, t2s under them, one t2
-        // with a t3 lane, and every tenth agent unplaced.
-        const TIERS: [&[&str]; 9] = [
-            &["work", "billing"],
-            &["work", "search"],
-            &["work", "search", "perf"],
-            &["home", "docs"],
-            &["work", "infra"],
-            &["home"],
-            &["work", "billing"],
-            &["home", "garden"],
-            &["work", "search"],
-        ];
-        if i % 10 != 9 {
-            let tiers: serde_json::Map<String, Value> = (TIERS[(i + shift) % TIERS.len()].iter())
+        // Its tiers ([`fleet::tiers`]) follow its workspace, as people file
+        // them, so a Board card's lane says what the workspace is about.
+        // Search's agents are split between a t2 and the t3 under it, and
+        // billing-svc's have none, for a card with lanes besides its own
+        // and one with no t1.
+        let w = i % PROJECTS.len();
+        let tiers: &[&str] = match w {
+            0 => &["work", "billing"],
+            1 if (i / PROJECTS.len()) % 2 == 1 => &["work", "search", "perf"],
+            1 => &["work", "search"],
+            2 => &["home", "docs"],
+            3 => &["work", "infra"],
+            4 => &["home"],
+            _ => &[],
+        };
+        if !tiers.is_empty() {
+            let tiers: serde_json::Map<String, Value> = (tiers.iter())
                 .enumerate()
                 .map(|(tier, value)| (fleet::tiers::key(tier + 1), json!(value)))
                 .collect();
@@ -1536,7 +1538,7 @@ pub fn seed_many(daemon: &FakeDaemon, prefix: &str, count: usize) {
         });
         daemon.upsert_agent(agent(
             &id,
-            &format!("wks_{prefix}_m{}", i % PROJECTS.len()),
+            &format!("wks_{prefix}_m{w}"),
             TASKS[(i * 5 + shift) % TASKS.len()],
             &at(age),
             extra,
@@ -1903,6 +1905,27 @@ pub fn seed(daemon: &FakeDaemon, prefix: &str) {
     }
 }
 
+/// Files [`seed`]'s agents in lanes by their workspace, as [`seed_many`]
+/// does its own. Only the demo: tests of [`seed`] see agents without tiers.
+pub fn seed_tiers(daemon: &FakeDaemon, prefix: &str) {
+    for (agent, tiers) in [
+        ("asks", &["work", "billing"][..]),
+        ("orch", &["work", "billing"]),
+        ("sub", &["work", "billing"]),
+        ("perm", &["work", "search"]),
+        ("run", &["home", "docs"]),
+        ("failed", &["work", "infra"]),
+    ] {
+        let labels: serde_json::Map<String, Value> = (tiers.iter().enumerate())
+            .map(|(tier, value)| (fleet::tiers::key(tier + 1), json!(value)))
+            .collect();
+        daemon.patch_agent(
+            &format!("agt_{prefix}_{agent}"),
+            json!({ "labels": labels }),
+        );
+    }
+}
+
 /// A conversation with images kept as files, as a Burrow keeps a prompt's
 /// (a phone screenshot sent from another client) and Paseo saves an
 /// agent's image output and names it in the reply.
@@ -2021,4 +2044,76 @@ pub fn seed_agent_messages(daemon: &FakeDaemon, prefix: &str) {
             "Hold the rounding fix until the release branch is cut.",
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use fleet::lanes::{CardIndex, LaneKind, UNPLACED};
+    use fleet::{Fleet, Host, HostConfig};
+
+    use super::*;
+
+    /// The demo fleet as the desktop app reads it.
+    fn demo_fleet(daemon: &FakeDaemon) -> Fleet {
+        let mut host = Host::new(HostConfig {
+            id: crate::config::host_id("demo-a"),
+            name: "demo-a".into(),
+            endpoint: None,
+            password: None,
+            disabled: false,
+        });
+        host.connection = fleet::Connection::Online;
+        host.directory.projects_from_workspaces = true;
+        let state = daemon.lock();
+        let workspaces: Vec<&Value> = state.workspaces.values().collect();
+        (host.directory).apply_workspaces_reply(&json!({ "entries": workspaces }), true);
+        let agents: Vec<Value> = (state.agents.values())
+            .map(|a| json!({ "agent": a }))
+            .collect();
+        (host.directory).apply_agents_reply(&json!({ "entries": agents }), true);
+        Fleet {
+            labels: None,
+            hosts: vec![host],
+        }
+    }
+
+    // The demo is where the Board's lane line and t1 filter get shown and
+    // screenshotted, so it must keep having something to show.
+    #[tokio::test]
+    async fn the_demo_boards_cards_name_their_workspaces_lanes() {
+        let daemon = FakeDaemon::start("srv_demo").await.unwrap();
+        seed(&daemon, "a");
+        seed_tiers(&daemon, "a");
+        seed_many(&daemon, "a", 30);
+        let fleet = demo_fleet(&daemon);
+        let index = CardIndex::build(&fleet);
+        let host = crate::config::host_id("demo-a");
+        let lane = |workspace: &str| {
+            let card = index.card(&host, workspace).expect(workspace);
+            (card.lane.kind, card.lane.title.clone(), card.lane.others)
+        };
+        assert_eq!(
+            lane("wks_a_m0"),
+            (LaneKind::Label, "work › billing".into(), 0)
+        );
+        assert_eq!(lane("wks_a_m2"), (LaneKind::Label, "home › docs".into(), 0));
+        let (kind, _, others) = lane("wks_a_m1");
+        assert_eq!((kind, others), (LaneKind::Label, 1));
+        assert_eq!(lane("wks_a_m5"), (LaneKind::Unplaced, "unplaced".into(), 0));
+        for (workspace, title) in [
+            ("wks_a_1", "work › billing"),
+            ("wks_a_2", "work › search"),
+            ("wks_a_3", "home › docs"),
+            ("wks_a_4", "work › infra"),
+        ] {
+            assert_eq!(lane(workspace), (LaneKind::Label, title.into(), 0));
+        }
+        let t1s: Vec<&str> = (index.t1_choices.iter())
+            .map(|(_, name)| name.as_str())
+            .collect();
+        assert_eq!(t1s.len(), 2, "{t1s:?}");
+        assert!(t1s.contains(&"work") && t1s.contains(&"home"), "{t1s:?}");
+        let card = index.card(&host, "wks_a_m5").unwrap();
+        assert!(card.t1.contains(UNPLACED));
+    }
 }

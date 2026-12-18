@@ -7,6 +7,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `reef --demo` files each workspace's agents in one lane, so the Board's cards name a lane that
+  fits the workspace; one workspace spans two lanes and one has no t1.
+
 ## [0.3.3] - 2026-12-18
 
 0.3.3 names each Board card's lane and filters the Board by t1, and makes terminals easier to

@@ -48,12 +48,23 @@ pub struct SidebarProject {
 impl SidebarProject {
     /// Collapsed projects show the most urgent bucket among their rows.
     pub fn aggregate(&self) -> Bucket {
-        self.rows
-            .iter()
-            .map(|row| row.bucket)
-            .min()
-            .unwrap_or(Bucket::Done)
+        most_urgent(self.rows.iter().map(|row| row.bucket))
     }
+}
+
+/// The bucket of several agents or workspaces together, as a daemon
+/// reports a workspace's from its agents': the most urgent, or Done for
+/// none.
+pub fn most_urgent(buckets: impl IntoIterator<Item = Bucket>) -> Bucket {
+    buckets.into_iter().min().unwrap_or(Bucket::Done)
+}
+
+/// The order of a status group's rows: newest in its status first.
+pub(crate) fn status_order(a: &SidebarRow, b: &SidebarRow) -> std::cmp::Ordering {
+    b.status_entered_at
+        .cmp(&a.status_entered_at)
+        .then(natural(&a.project_name, &b.project_name))
+        .then(natural(&a.title, &b.title))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -178,12 +189,7 @@ impl SidebarView {
                         .filter(|row| row.bucket == *bucket && row.pinned_at.is_none())
                         .cloned()
                         .collect();
-                    rows.sort_by(|a, b| {
-                        b.status_entered_at
-                            .cmp(&a.status_entered_at)
-                            .then(natural(&a.project_name, &b.project_name))
-                            .then(natural(&a.title, &b.title))
-                    });
+                    rows.sort_by(status_order);
                     (!rows.is_empty()).then_some((*bucket, rows))
                 })
                 .collect()

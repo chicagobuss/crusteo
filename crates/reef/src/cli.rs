@@ -250,6 +250,7 @@ async fn demo_fleet() -> Result<Vec<HostConfig>, String> {
             // A Paseo 0.12 host, with a background workspace.
             daemon.set_background_workspaces(true);
             fake::seed(&daemon, prefix);
+            fake::seed_tiers(&daemon, prefix);
             fake::seed_agent_messages(&daemon, prefix);
             fake::seed_images(&daemon, "agt_a_orch");
             // It waits on the subagent it asked.
