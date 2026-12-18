@@ -1079,6 +1079,11 @@ impl State {
         }
         let host = text("host").ok_or_else(|| bad("no host"))?;
         let agent = text("agent").ok_or_else(|| bad("no agent"))?;
+        // As for opening it: a phone that knew its id from before it was
+        // hidden must not act on it either.
+        if !self.shows(&host, &agent) {
+            return Err((code::NOT_SHOWN, "not shown".into()));
+        }
         if self.up.fleet.agent(&host_id(&host), &agent).is_none() {
             return Err((code::NOT_FOUND, "no such agent".into()));
         }
@@ -1244,6 +1249,13 @@ impl State {
                 }
                 let labels = labels(&body["labels"]).map_err(bad)?;
                 self.up.relabel(&host, &agent, labels, reply);
+            }
+            "set_workspace_labels" => {
+                if !body["labels"].is_array() {
+                    return Err(bad("labels is a list of label names"));
+                }
+                let labels = labels(&body["labels"]).map_err(bad)?;
+                self.up.relabel_workspace(&host, &agent, labels, reply);
             }
             "set_tiers" => {
                 let tiers = tiers(&body["tiers"]).map_err(bad)?;

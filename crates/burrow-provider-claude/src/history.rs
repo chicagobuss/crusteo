@@ -195,15 +195,19 @@ struct Seen {
 
 impl Seen {
     /// Takes in one line, by Paseo's rules for a session's description:
-    /// sidechains, and user lines that are synthetic (meta lines and tool
-    /// results), say nothing. The last name wins; so does the last prompt.
+    /// sidechains, and user lines that are synthetic (meta lines, tool
+    /// results, and the notices Claude writes when background work ends),
+    /// say nothing. The last name wins; so does the last prompt.
     fn take(&mut self, entry: &Value) {
         let user = entry["type"] == "user";
         if truthy(&entry["isSidechain"])
             || (user
                 && (entry["isSynthetic"] == true
                     || entry["isMeta"] == true
-                    || truthy(&entry["toolUseResult"])))
+                    || truthy(&entry["toolUseResult"])
+                    // Its origin, not its text: a prompt may quote the
+                    // notice's XML.
+                    || entry["origin"]["kind"] == "task-notification"))
         {
             return;
         }
@@ -660,6 +664,34 @@ mod tests {
         assert_eq!(
             described(&config, None)[0].title.as_deref(),
             Some("Claude session 01234567")
+        );
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn a_background_task_notice_is_no_prompt_but_a_prompt_quoting_one_is() {
+        let config = config("notices");
+        let notice = |cwd: &str| {
+            json!({"type": "user", "cwd": cwd, "origin": {"kind": "task-notification"},
+                   "message": {"content": "<task-notification><status>completed</status></task-notification>"}})
+            .to_string()
+        };
+        let lines = [
+            notice("/work/app"),
+            user("/work/app", json!("Watch the build")),
+            user(
+                "/work/app",
+                json!("Why does <task-notification> show twice?"),
+            ),
+            notice("/work/app"),
+        ];
+        write(&config, "-work-app", "0123456789abcdef", &lines);
+        let session = &described(&config, None)[0];
+        assert_eq!(session.title.as_deref(), Some("Watch the build"));
+        assert_eq!(session.first_prompt.as_deref(), Some("Watch the build"));
+        assert_eq!(
+            session.last_prompt.as_deref(),
+            Some("Why does <task-notification> show twice?")
         );
         let _ = std::fs::remove_dir_all(&config);
     }

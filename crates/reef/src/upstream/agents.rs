@@ -583,7 +583,13 @@ impl Upstream {
 
     /// Gives an agent's workspace exactly `labels`: what is missing is
     /// assigned and what is extra taken off, one request each.
-    fn relabel_workspace(&mut self, host: &str, agent: &str, labels: Vec<String>, reply: Reply) {
+    pub fn relabel_workspace(
+        &mut self,
+        host: &str,
+        agent: &str,
+        labels: Vec<String>,
+        reply: Reply,
+    ) {
         let found = (self.fleet.agent(&host_id(host), agent))
             .and_then(|a| a.workspace_id.clone())
             .and_then(|w| {

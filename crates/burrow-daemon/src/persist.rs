@@ -622,6 +622,24 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Option<T>>
     }
 }
 
+/// The label catalog. A colour this Burrow does not know, written by hand
+/// or by a later version, reads as violet, as in Paseo 0.21.6, rather than
+/// keeping the daemon from starting.
+fn read_labels(path: &Path) -> io::Result<Vec<LabelDefinition>> {
+    let Some(mut list) = read_json::<Vec<Value>>(path)? else {
+        return Ok(Vec::new());
+    };
+    for label in list.iter_mut().filter_map(Value::as_object_mut) {
+        let known = (label.get("color").and_then(Value::as_str))
+            .is_some_and(|color| burrow_protocol::labels::COLORS.contains(&color));
+        if !known {
+            label.insert("color".into(), "violet".into());
+        }
+    }
+    serde_json::from_value(Value::Array(list))
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
 /// Reads what is saved in `home` without creating or changing anything. A
 /// home that does not exist yet reads as empty.
 pub fn read(home: &Path) -> io::Result<Loaded> {
@@ -631,7 +649,7 @@ pub fn read(home: &Path) -> io::Result<Loaded> {
 fn load(home: &Path) -> io::Result<Loaded> {
     let projects = read_json(&home.join("projects.json"))?.unwrap_or_default();
     let workspaces = read_json(&home.join("workspaces.json"))?.unwrap_or_default();
-    let labels = read_json(&home.join(LABELS_FILE))?.unwrap_or_default();
+    let labels = read_labels(&home.join(LABELS_FILE))?;
     let queues = load_queues(home)?;
     let mut agents = Vec::new();
     let entries = match fs::read_dir(home.join("agents")) {
@@ -1442,6 +1460,28 @@ mod tests {
 
     fn saved_labels(home: &Path) -> Vec<LabelDefinition> {
         load(home).unwrap().labels
+    }
+
+    #[test]
+    fn a_label_colour_this_version_does_not_know_reads_as_violet() {
+        let home = scratch();
+        fs::create_dir_all(&home).unwrap();
+        let saved = json!([{"name": "infra", "color": "teal"},
+                           {"name": "ops", "color": "chartreuse"},
+                           {"name": "docs"}]);
+        fs::write(home.join(LABELS_FILE), saved.to_string()).unwrap();
+        let colours: Vec<(String, String)> = (saved_labels(&home).into_iter())
+            .map(|l| (l.name, l.color.as_str().to_string()))
+            .collect();
+        assert_eq!(
+            colours,
+            [
+                ("infra".to_string(), "teal".to_string()),
+                ("ops".to_string(), "violet".to_string()),
+                ("docs".to_string(), "violet".to_string()),
+            ]
+        );
+        fs::remove_dir_all(&home).unwrap();
     }
 
     /// A daemon that closed keeps its store, and tasks it started can still

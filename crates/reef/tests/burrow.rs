@@ -140,6 +140,43 @@ async fn create_place_and_delete_work_on_burrow() {
         })
         .await;
 
+    // Its workspace's labels: given, shown in its details, then one taken
+    // off. Burrow's own, whether or not Reef keeps a catalog.
+    phone
+        .send(
+            json!({"type": "subscribe", "id": "conv", "view": "conversation",
+                     "host": HOST, "agent": agent}),
+        )
+        .await;
+    for (labels, want) in [
+        (json!(["Billing", "ci"]), json!(["Billing", "ci"])),
+        (json!(["ci"]), json!(["ci"])),
+    ] {
+        let set = act(
+            &mut phone,
+            json!({"action": "set_workspace_labels", "host": HOST, "agent": agent,
+                   "labels": labels}),
+        )
+        .await;
+        assert_eq!(set["ok"], true, "{set}");
+        assert_eq!(json!(workspace_labels(&daemon, &agent)), want);
+        phone
+            .until("the details' labels", |p| {
+                let details = (p.views.get("conv")).and_then(|v| v.fields.get("details"));
+                details.is_some_and(|d| {
+                    d["workspace_labels"] == want && d["workspace_labels_editable"] == true
+                })
+            })
+            .await;
+    }
+    let refused = act(
+        &mut phone,
+        json!({"action": "set_workspace_labels", "host": HOST, "agent": agent,
+               "labels": "ci"}),
+    )
+    .await;
+    assert_eq!(refused["ok"], false, "{refused}");
+
     // Delete: gone from burrow, and from the phone's list.
     let deleted = act(
         &mut phone,

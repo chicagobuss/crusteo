@@ -7,6 +7,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-17
+
+0.3.2 follows Paseo 0.21.6, and puts a workspace's labels in an agent's details, to see and edit,
+in crusteo and Skiff.
+
+### Changed
+
+- **An agent's details show its workspace's labels, and edit them, in crusteo and Skiff.** They have
+  their own row under its workspace, with a button that opens their editor; crusteo's Labels row
+  further down is the agent's own. They were mixed into that row, marked "(workspace)", changing
+  them meant finding the workspace's box in Lanes, and Skiff did not show them at all. Reef takes
+  the change as a new action, `set_workspace_labels`.
+
+### Fixed
+
+- **A phone cannot act on an agent an extension keeps off its screen.** Reef checked that the
+  agent existed, not that the phone was shown it, so one whose id a phone knew from before could
+  still be renamed, archived or stopped from it.
+
+From Paseo 0.21.6:
+
+- **Codex's web searches show what they found.** Burrow passed on only the query; the pages Codex
+  found now come with it, each linked once.
+- **A background task's notice is no longer an imported Claude session's name.** Claude writes
+  the notice as a user line, so the import sheet could show it as the session's title or prompt.
+- **A worktree that archiving left behind is no longer suggested as a project.** Its sessions
+  count toward the repository it came from, and any other such folder among the worktrees is left
+  out.
+- **Burrow starts when a saved label has a colour it does not know.** It reads as violet; one such
+  label used to keep Burrow from starting.
+
 ## [0.3.1] - 2026-12-17
 
 0.3.1 follows Paseo 0.21.5: the Waiting state, Paseo 0.21's archive lists, and its fixes to finish

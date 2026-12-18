@@ -559,18 +559,42 @@ fn edit_detail(input: &Value, output: &Value, cwd: Option<&str>) -> Option<Value
     Some(detail)
 }
 
-fn search_detail(input: &Value, tool_name: &str) -> Option<Value> {
-    if input.is_null() {
-        return None;
-    }
-    let query = ["query", "q", "pattern"]
+fn search_query(input: &Value) -> Option<&str> {
+    ["query", "q", "pattern"]
         .iter()
         .find_map(|k| input.get(*k))?
-        .as_str()?;
-    if query.is_empty() {
-        return None;
-    }
+        .as_str()
+        .filter(|query| !query.is_empty())
+}
+
+fn search_detail(input: &Value, tool_name: &str) -> Option<Value> {
+    let query = search_query(input)?;
     Some(json!({"type": "search", "query": query, "toolName": tool_name}))
+}
+
+/// `toCodexWebSearchDetail` (Paseo 0.21.6): Codex passes its hits on as it
+/// gets them, so new kinds need no Codex release; those that link to a web
+/// page are kept, once each.
+fn web_search_detail(input: &Value, output: &Value) -> Option<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let hits: Vec<Value> = (output["results"].as_array().into_iter().flatten())
+        .filter_map(|hit| {
+            let url = hit["url"].as_str().filter(|url| is_web_url(url))?;
+            seen.insert(url).then_some(())?;
+            let title = (hit["title"].as_str().map(str::trim)).filter(|t| !t.is_empty());
+            Some(json!({"title": title.unwrap_or(url), "url": url}))
+        })
+        .collect();
+    if hits.is_empty() {
+        return search_detail(input, "web_search");
+    }
+    let query = search_query(input).unwrap_or_default();
+    Some(json!({"type": "search", "query": query, "toolName": "web_search", "webResults": hits}))
+}
+
+fn is_web_url(text: &str) -> bool {
+    let lower = |n: usize| text.get(..n).map(str::to_ascii_lowercase);
+    lower(7).as_deref() == Some("http://") || lower(8).as_deref() == Some("https://")
 }
 
 /// `deriveCodexToolDetail`.
@@ -580,7 +604,8 @@ pub fn detail(name: &str, input: &Value, output: &Value, cwd: Option<&str>) -> V
             shell_detail(input, output)
         }
         "edit" | "apply_patch" | "apply_diff" => edit_detail(input, output, cwd),
-        "search" | "web_search" => search_detail(input, name),
+        "search" => search_detail(input, name),
+        "web_search" => web_search_detail(input, output),
         _ => None,
     };
     parsed.unwrap_or_else(|| json!({"type": "unknown", "input": input, "output": output}))
@@ -1027,9 +1052,14 @@ fn web_search(item: &Value) -> Option<Value> {
     let raw_status = opt_string(item, "status").ok()?;
     let query = opt_string(item, "query").ok()?;
     let input = query.map_or(Value::Null, |q| json!({"query": q}));
-    let output = present(item, "action");
+    let action = present(item, "action");
     let error = present(item, "error");
-    let status = status(Some(raw_status.unwrap_or("completed")), &error, &output);
+    let status = status(Some(raw_status.unwrap_or("completed")), &error, &action);
+    // A standalone search reports its hits beside the action, not in it.
+    let output = match item.get("results").filter(|r| r.is_array()) {
+        Some(results) => json!({"action": action, "results": results}),
+        None => action,
+    };
     Some(tool_call(
         id,
         "web_search",
@@ -1457,6 +1487,42 @@ mod tests {
         assert_eq!(
             apply_patch_to_diff(patch),
             "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@\n-old\n+new"
+        );
+    }
+
+    #[test]
+    fn a_web_search_brings_its_hits_that_link_to_pages() {
+        let web = json!({"type": "webSearch", "id": "w1", "query": "rust async", "status": "completed",
+        "action": {"type": "search"},
+        "results": [
+            {"title": " Async book ", "url": "https://rust-lang.github.io/async-book/", "snippet": "x"},
+            {"title": "Again", "url": "https://rust-lang.github.io/async-book/"},
+            {"url": "HTTP://example.com/tokio"},
+            {"title": "Local", "url": "file:///etc/passwd"},
+            {"title": "No link"},
+        ]});
+        let call = thread_item(&web, false, None).unwrap();
+        assert_eq!(call["status"], "completed");
+        assert_eq!(
+            call["detail"],
+            json!({"type": "search", "query": "rust async", "toolName": "web_search", "webResults": [
+                {"title": "Async book", "url": "https://rust-lang.github.io/async-book/"},
+                {"title": "HTTP://example.com/tokio", "url": "HTTP://example.com/tokio"},
+            ]})
+        );
+        // Hits only, with no query to show.
+        let bare = json!({"type": "webSearch", "id": "w2", "action": null,
+            "results": [{"title": "Docs", "url": "https://docs.rs"}]});
+        assert_eq!(
+            thread_item(&bare, false, None).unwrap()["detail"]["webResults"],
+            json!([{"title": "Docs", "url": "https://docs.rs"}])
+        );
+        // No hits that link anywhere: the query alone, as before.
+        let none = json!({"type": "webSearch", "id": "w3", "query": "rust", "action": null,
+            "results": [{"title": "x", "url": "ftp://x"}]});
+        assert_eq!(
+            thread_item(&none, false, None).unwrap()["detail"],
+            json!({"type": "search", "query": "rust", "toolName": "web_search"})
         );
     }
 

@@ -245,6 +245,7 @@ pub const ACTIONS: &[&str] = &[
     "archive",
     "delete",
     "relabel",
+    "set_workspace_labels",
     "set_tiers",
     "rename",
     "set_model",

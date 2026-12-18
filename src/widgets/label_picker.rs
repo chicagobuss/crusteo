@@ -205,6 +205,9 @@ pub struct LabelPicker {
     scroll: ScrollHandle,
     /// The note on what workspace labels are here, shown from its (?).
     explained: bool,
+    /// Drawn inside something that already names what it edits, as wide as
+    /// its bounds.
+    embedded: bool,
 }
 impl EventEmitter<ApplyLabels> for LabelPicker {}
 impl EventEmitter<ApplyTiers> for LabelPicker {}
@@ -271,7 +274,15 @@ impl LabelPicker {
             open: false,
             scroll: ScrollHandle::new(),
             explained: false,
+            embedded: false,
         }
+    }
+
+    /// For inside something that already says these are a workspace's
+    /// labels: no heading of its own, and its bounds' full width.
+    pub fn embedded(mut self) -> Self {
+        self.embedded = true;
+        self
     }
 
     fn edits_tiers(&self) -> bool {
@@ -511,7 +522,10 @@ impl Render for LabelPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let bounds = self.bounds;
-        let width = (bounds.size.width - px(4.)).max(px(1.)).min(px(320.));
+        let width = match self.embedded {
+            true => bounds.size.width.max(px(1.)),
+            false => (bounds.size.width - px(4.)).max(px(1.)).min(px(320.)),
+        };
         let height = (bounds.size.height - px(4.))
             .max(px(1.))
             .min(px(360.))
@@ -584,38 +598,48 @@ impl Render for LabelPicker {
             .on_action(cx.listener(|this, _: &AddLabel, window, cx| this.add_query(window, cx)))
             // What these are, on a click or tap of its (?), so a touch
             // screen without hover shows it too.
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(size::sm())
-                    .text_color(p.muted)
-                    .child("Workspace labels")
-                    .child(
-                        div()
-                            .id("workspace-labels-help")
-                            .flex()
-                            .items_center()
-                            .rounded(px(3.))
-                            .cursor_pointer()
-                            .hover(|help| help.bg(p.surface3))
-                            .child(ui::icon(
-                                "circle-question-mark",
-                                12.,
-                                if self.explained {
-                                    p.foreground
-                                } else {
-                                    p.muted
-                                },
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.explained = !this.explained;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .when(!self.embedded, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(size::sm())
+                        .text_color(p.muted)
+                        .child("Workspace labels")
+                        .child(
+                            div()
+                                .id("workspace-labels-help")
+                                .flex()
+                                .items_center()
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .hover(|help| help.bg(p.surface3))
+                                .child(ui::icon(
+                                    "circle-question-mark",
+                                    12.,
+                                    if self.explained {
+                                        p.foreground
+                                    } else {
+                                        p.muted
+                                    },
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.explained = !this.explained;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Inside another popover, Escape closes only this.
+            .when(self.embedded, |d| {
+                d.on_action(
+                    cx.listener(|this, _: &gpui_kit::base::actions::Cancel, window, cx| {
+                        this.set_open(false, window, cx)
+                    }),
+                )
+            })
             .when(self.explained, |d| {
                 d.child(
                     div()

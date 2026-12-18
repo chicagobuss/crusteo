@@ -142,6 +142,21 @@ async fn a_filter_keeps_agents_off_phones_and_gives_them_back() {
         .await;
     phone.until("the refusal", |p| !p.errors.is_empty()).await;
     assert_eq!(phone.errors[0]["code"], "not_shown");
+    // Nor to act on, by an id known from before.
+    for action in [
+        json!({"action": "rename", "name": "Seen after all"}),
+        json!({"action": "set_workspace_labels", "labels": ["x"]}),
+    ] {
+        let mut action = action;
+        action["type"] = json!("action");
+        action["host"] = json!("example-a");
+        action["agent"] = json!("agt_a_sub");
+        let req = phone.ask(action).await;
+        phone
+            .until("the action's answer", |p| p.results.contains_key(&req))
+            .await;
+        assert_eq!(phone.results[&req]["error"]["code"], "not_shown");
+    }
     a.start_turn("agt_a_sub", "2026-10-17T10:00:00.000Z");
     a.finish_turn("agt_a_sub", "2026-10-17T10:00:05.000Z", "Totals match.");
     a.finish_turn("agt_a_run", "2026-10-17T10:00:06.000Z", "Guide done.");

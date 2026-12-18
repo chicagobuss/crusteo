@@ -192,8 +192,8 @@ pub fn agent_row(host: &Host, agent: &Agent, cx: &Context) -> Value {
 }
 
 /// What an open agent's details show besides its row: its id, when it was
-/// made, where it runs, its mode, its last error, and the subagents it
-/// made, newest activity first.
+/// made, where it runs, its mode, its last error, the subagents it made,
+/// newest activity first, and its workspace's labels.
 pub fn agent_details(host: &Host, agent: &Agent) -> Value {
     let mut children: Vec<&Agent> = (host.directory.agents.values())
         .filter(|a| {
@@ -216,6 +216,11 @@ pub fn agent_details(host: &Host, agent: &Agent) -> Value {
             child
         })
         .collect();
+    let workspace = workspace_of(host, agent);
+    let workspace_labels: Vec<&str> = (workspace.into_iter())
+        .flat_map(|w| w.labels.iter().map(|l| l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
     json!({
         "id": agent.id,
         "created_at": agent.created_at,
@@ -223,7 +228,29 @@ pub fn agent_details(host: &Host, agent: &Agent) -> Value {
         "mode": agent.raw["currentModeId"].as_str(),
         "last_error": agent.raw["lastError"].as_str(),
         "children": children,
+        "workspace_labels": workspace_labels,
+        "workspace_labels_editable": workspace.is_some() && host.has("workspaceLabels"),
     })
+}
+
+/// Every label `host` has, by name, each once as labels are matched: those
+/// it defines, then those in use without a definition, as fake and old
+/// daemons have them.
+fn label_names(host: &Host) -> Vec<&str> {
+    let defined = host
+        .directory
+        .labels
+        .iter()
+        .map(|label| label.name.as_str());
+    let used =
+        (host.directory.workspaces.values()).flat_map(|w| w.labels.iter().map(String::as_str));
+    let mut seen = std::collections::HashSet::new();
+    let mut labels: Vec<&str> = (defined.chain(used))
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && seen.insert(fleet::directory::label_key(name)))
+        .collect();
+    labels.sort_unstable_by_key(|l| l.to_lowercase());
+    labels
 }
 
 /// Agents waiting on a person on online hosts: questions and permissions
@@ -797,22 +824,7 @@ pub fn hosts(
                 fleet::Connection::Offline(reason) => ("offline", Some(reason.clone())),
                 fleet::Connection::Refused(reason) => ("refused", Some(reason.clone())),
             };
-            let mut labels: Vec<&str> = host
-                .directory
-                .labels
-                .iter()
-                .map(|label| label.name.as_str())
-                .collect();
-            // Labels in use but without a definition, as fake and old
-            // daemons have them, count too.
-            for workspace in host.directory.workspaces.values() {
-                for label in &workspace.labels {
-                    if !labels.iter().any(|l| l.eq_ignore_ascii_case(label)) {
-                        labels.push(label);
-                    }
-                }
-            }
-            labels.sort_unstable_by_key(|l| l.to_lowercase());
+            let labels = label_names(host);
             let mut entry = json!({
                 "name": host.name(),
                 "state": state,

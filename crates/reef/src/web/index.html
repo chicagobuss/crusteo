@@ -415,6 +415,11 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .card .q { margin: 10px 0 4px; font-weight: 600; }
 .card label { display: flex; gap: 8px; align-items: flex-start; padding: 5px 0; }
 .card label input { margin-top: 3px; }
+.wslabels label { display: flex; gap: 10px; align-items: center; padding: 6px 0; cursor: pointer; }
+.wslabels label input { width: auto; flex: 0 0 auto; margin: 0; }
+.wslabels label .chip { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wslabels .pair { margin-top: 10px; }
+.wslabels .pair button { flex: 0 0 auto; }
 .card .other { width: 100%; margin-top: 4px; }
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 10px; }
 
@@ -986,7 +991,7 @@ function openAgent(agent) {
   // A selection in the last conversation would hold this one's first draw.
   try { if (selectingIn($("convbody"))) window.getSelection().removeAllRanges(); } catch (e) {}
   // The details are the last agent's.
-  if (panel && panel.kind === "details") panel = null, drawPanel();
+  if (panel && (panel.kind === "details" || panel.kind === "wslabels")) panel = null, drawPanel();
   if (open) { subscribeConv(); markSeen(open); } else send({ type: "unsubscribe", id: "conv" });
   drawAll();
 }
@@ -3048,6 +3053,7 @@ function drawPanel() {
   const head = el("div", "phead"), body = el("div", "pbody"), foot = el("div", "pfoot");
   if (panel.kind === "create") drawCreate(head, body, foot);
   else if (panel.kind === "tiers") drawTiers(head, body, foot);
+  else if (panel.kind === "wslabels") drawWorkspaceLabels(head, body, foot);
   else if (panel.kind === "details") drawDetails(head, body, foot);
   else if (panel.kind === "about") drawAbout(head, body, foot);
   else drawConfirm(head, body, foot);
@@ -3326,6 +3332,82 @@ function drawTiers(head, body, foot) {
   const target = panel;
   foot.append(button("Move", "primary", "set_tiers", () => {
     act("set_tiers", { action: "set_tiers", host: target.host, agent: target.id, tiers: tierPath(target.tiers) }, (r) => {
+      if (panel !== target) return;
+      if (r.ok) closePanel(); else drawPanel();
+    });
+    drawPanel();
+  }));
+}
+
+// The open agent's workspace's labels, Paseo's, which other agents there
+// share. Offered: the host's labels, and any typed.
+function workspaceLabels() { return ((views.conv && views.conv.fields.details) || {}).workspace_labels || []; }
+function openWorkspaceLabels() {
+  if (!open) return;
+  const had = workspaceLabels();
+  const host = hosts.find((h) => h.name === open.host) || {};
+  const choices = [];
+  for (const name of [...(host.labels || []), ...had]) {
+    if (labelKey(name) && !choices.some((c) => labelKey(c) === labelKey(name))) choices.push(name);
+  }
+  // Its own key, so a change still landing for one agent holds up no other.
+  const key = "set_workspace_labels:" + open.host + "/" + open.id;
+  delete failed[key];
+  showPanel({ kind: "wslabels", key, host: open.host, id: open.id, choices, had, chosen: had.slice(), adding: "" });
+}
+
+// What was ticked and unticked here, onto the labels the workspace has now:
+// a change made elsewhere while this was open stays.
+function workspaceLabelsWanted(p) {
+  const has = (list, name) => list.some((l) => labelKey(l) === labelKey(name));
+  const added = p.chosen.filter((name) => !has(p.had, name));
+  const removed = p.had.filter((name) => !has(p.chosen, name));
+  const now = p.id === (open && open.id) && p.host === open.host ? workspaceLabels() : p.had;
+  return [...now.filter((name) => !has(removed, name)), ...added.filter((name) => !has(now, name))];
+}
+
+function drawWorkspaceLabels(head, body, foot) {
+  head.append(el("h3", "", "Workspace labels"));
+  body.classList.add("form", "wslabels");
+  body.append(el("div", "lead small", "The labels Paseo’s app shows on this agent’s workspace, shared by every agent in it. They don’t decide lanes: each agent’s tiers do."));
+  const has = (name) => panel.chosen.some((c) => labelKey(c) === labelKey(name));
+  for (const name of panel.choices) {
+    const label = el("label");
+    const input = el("input"); input.type = "checkbox"; input.checked = has(name);
+    input.onchange = () => {
+      panel.chosen = panel.chosen.filter((c) => labelKey(c) !== labelKey(name));
+      if (input.checked) panel.chosen.push(name);
+    };
+    const chip = el("span", "chip", name);
+    const color = labelColor(name);
+    if (color) chip.style.setProperty("--c", color);
+    label.append(input, chip);
+    body.append(label);
+  }
+  // Typed and not added yet counts too, on Apply.
+  const take = () => {
+    const name = panel.adding.trim();
+    if (!labelKey(name)) return;
+    if (!panel.choices.some((c) => labelKey(c) === labelKey(name))) panel.choices.push(name);
+    if (!has(name)) panel.chosen.push(name);
+    panel.adding = "";
+  };
+  const addLabel = () => { take(); drawPanel(); };
+  const adding = textField("input", "newlabel", panel.adding, "A new label", (v) => { panel.adding = v; });
+  adding.setAttribute("aria-label", "A new label");
+  adding.maxLength = 64;
+  adding.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addLabel(); } };
+  const add = el("button", "small", "Add");
+  add.onclick = addLabel;
+  const row = el("div", "pair");
+  row.append(adding, add);
+  body.append(row);
+  panelError(foot, panel.key);
+  const target = panel;
+  foot.append(button("Apply", "primary", target.key, () => {
+    take();
+    const labels = workspaceLabelsWanted(target);
+    act(target.key, { action: "set_workspace_labels", host: target.host, agent: target.id, labels }, (r) => {
       if (panel !== target) return;
       if (r.ok) closePanel(); else drawPanel();
     });
@@ -3652,6 +3734,22 @@ function drawDetails(head, body) {
   const where = section(body, "Where");
   fact(where, "Host", agent.host || open.host);
   fact(where, "Workspace", agent.workspace);
+  const wsLabels = d.workspace_labels || [];
+  if (d.workspace_labels_editable || wsLabels.length) {
+    const shown = chips(wsLabels);
+    if (!wsLabels.length) shown.append(el("span", "small", "None"));
+    const line = el("div", "fact");
+    line.append(el("span", "k", "Workspace labels"));
+    const lv = el("span", "v");
+    lv.append(shown);
+    if (d.workspace_labels_editable) {
+      const edit = el("button", "small", "Edit");
+      edit.onclick = () => { closePanel(); openWorkspaceLabels(); };
+      lv.append(edit);
+    }
+    line.append(lv);
+    where.append(line);
+  }
   if (agent.project && agent.project !== agent.workspace) fact(where, "Project", agent.project);
   if (d.cwd) fact(where, "Directory", copyable(d.cwd));
 

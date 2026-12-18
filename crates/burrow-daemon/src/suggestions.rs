@@ -6,7 +6,8 @@
 //! subdirectory toward the checkout), only those in the window (30 days
 //! unless `since` says), not projects already added, the home directory or
 //! the filesystem root, and not the sessions that only made an agent's
-//! title. The most recently used come first.
+//! title. The most recently used come first. A worktree that archiving left
+//! behind counts toward its repository (Paseo 0.21.6).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -68,6 +69,7 @@ pub fn handle(daemon: &Arc<Daemon>, message: &Value, late: &Late) {
             .collect()
     });
     let late = late.clone();
+    let worktrees = daemon.config.worktrees_root();
     tokio::task::spawn_blocking(move || {
         let mut sessions = Vec::new();
         let mut errors = Vec::new();
@@ -77,7 +79,9 @@ pub fn handle(daemon: &Arc<Daemon>, message: &Value, late: &Late) {
                 Err(message) => errors.push(json!({"provider": id, "message": message})),
             }
         }
-        let suggestions = suggest(sessions, since, limit, &added, &|cwd| root_of(cwd));
+        let suggestions = suggest(sessions, since, limit, &added, &|cwd| {
+            root_of(cwd, &worktrees)
+        });
         let payload = json!({"requestId": request_id, "suggestions": suggestions,
                              "providerErrors": errors});
         let _ = late.send(burrow_protocol::envelope::session(RESPONSE, payload));
@@ -94,16 +98,47 @@ fn rpc_error(request_id: &str, code: &str, error: &str) -> Value {
 /// Where a project for `cwd` would be added: its repository's main
 /// checkout, else its work tree, else the folder itself; none when it is
 /// gone.
-fn root_of(cwd: &str) -> Option<String> {
+fn root_of(cwd: &str, worktrees: &Path) -> Option<String> {
     let path = Path::new(cwd);
     if !path.is_dir() {
         return None;
     }
     let root = match crate::git::probe(path) {
         Some(facts) => facts.main_repo_root.unwrap_or(facts.worktree_root),
-        None => cwd.to_string(),
+        None => return leftover(path, worktrees),
     };
     Path::new(&root).is_dir().then_some(root)
+}
+
+/// A folder git no longer takes for a checkout. Archiving keeps a worktree
+/// that still holds files, and git may have pruned it since; its `.git`
+/// still names its repository. Any other such folder among the worktrees is
+/// no project.
+fn leftover(path: &Path, worktrees: &Path) -> Option<String> {
+    let pointer = std::fs::read_to_string(path.join(".git")).ok();
+    let main = (pointer.as_deref().and_then(pruned_main))
+        .map(|main| crate::git::resolve_against(path, &crate::git::native(main)))
+        .filter(|main| main.is_dir());
+    if let Some(main) = main {
+        return Some(main.to_string_lossy().into_owned());
+    }
+    if crate::git::relative_inside(worktrees, path).is_some() {
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// The main checkout a linked worktree's `.git` names:
+/// `gitdir: <main>/.git/worktrees/<name>`.
+fn pruned_main(pointer: &str) -> Option<&str> {
+    let dir = pointer
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?;
+    let dir = dir.trim().trim_end_matches(['/', '\\']);
+    let mut parts = dir.rsplitn(4, ['/', '\\']);
+    let (name, list, git, main) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let linked = !name.is_empty() && list == "worktrees" && git == ".git";
+    (linked && !main.is_empty()).then_some(main)
 }
 
 /// The key two paths that name one folder share.
@@ -268,5 +303,50 @@ mod tests {
         );
         assert_eq!(one.len(), 1);
         assert_eq!(one[0]["rootPath"], "/work/b");
+    }
+
+    #[test]
+    fn a_pointer_names_its_main_checkout_only_when_it_is_a_linked_worktree() {
+        assert_eq!(
+            pruned_main("gitdir: /work/app/.git/worktrees/fix-1\n"),
+            Some("/work/app")
+        );
+        assert_eq!(
+            pruned_main("gitdir: C:\\work\\app\\.git\\worktrees\\fix\\"),
+            Some("C:\\work\\app")
+        );
+        assert_eq!(pruned_main("gitdir: /work/app/.git/modules/lib"), None);
+        assert_eq!(pruned_main("gitdir: .git/worktrees/x"), None);
+        assert_eq!(pruned_main(""), None);
+    }
+
+    /// A worktree archiving left behind, which git has pruned.
+    #[test]
+    fn a_leftover_worktree_counts_toward_its_repository_and_no_other_folder_there_is_a_project() {
+        let scratch =
+            std::env::temp_dir().join(format!("burrow-leftover-{}", crate::ids::agent_id()));
+        let (main, worktrees) = (scratch.join("app"), scratch.join("worktrees"));
+        let (kept, stray, plain) = (
+            worktrees.join("abc").join("fix"),
+            worktrees.join("abc").join("stray"),
+            scratch.join("notes"),
+        );
+        for dir in [&main, &kept, &stray, &plain] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pointer = main.join(".git").join("worktrees").join("fix");
+        std::fs::write(
+            kept.join(".git"),
+            format!("gitdir: {}\n", pointer.display()),
+        )
+        .unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(root_of(&text(&kept), &worktrees), Some(text(&main)));
+        assert_eq!(root_of(&text(&stray), &worktrees), None);
+        assert_eq!(root_of(&text(&plain), &worktrees), Some(text(&plain)));
+        // Its repository gone too: nothing to count it toward.
+        std::fs::remove_dir_all(&main).unwrap();
+        assert_eq!(root_of(&text(&kept), &worktrees), None);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

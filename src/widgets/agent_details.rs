@@ -4,19 +4,23 @@
 //! how full its context, each value with a button that copies it.
 
 use fleet::{Bucket, HostId};
+use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
     popover::Popover,
 };
 use gpui_kit::gpui::{
-    Anchor, AnyElement, App, ClipboardItem, ElementId, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, ElementId, Entity,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, point, px, rgb, size as extent,
 };
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::Core;
+use crate::app::store::LabelChange;
 use crate::theme::{palette, size};
+use crate::widgets::label_picker::{ApplyLabels, LabelPicker};
 
 /// The popover's width.
 pub const WIDTH: f32 = 380.;
@@ -50,7 +54,12 @@ pub struct Details {
     pub updated_at: Option<String>,
     pub turn_started_at: Option<String>,
     pub last_error: Option<String>,
+    /// Its own labels, tiers first.
     pub labels: Vec<String>,
+    /// Its workspace's Paseo labels.
+    pub workspace_labels: Vec<String>,
+    /// Whether its host takes changes to them.
+    pub workspace_labels_editable: bool,
     /// The agent that started it, as (id, title).
     pub parent: Option<(String, String)>,
     pub others: Vec<Other>,
@@ -129,14 +138,15 @@ pub fn gather(fleet: &fleet::Fleet, host: &HostId, agent: &str) -> Option<Detail
             version
         }
     });
-    // Its own labels, tiers first, then its workspace's, marked as such.
-    let own = (fleet::tiers::shown(&record.labels).into_iter())
-        .map(|(key, value)| format!("{key}={value}"));
-    let shared = (workspace.into_iter())
+    let labels = (fleet::tiers::shown(&record.labels).into_iter())
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let workspace_labels = (workspace.into_iter())
         .flat_map(|w| &w.labels)
-        .filter(|name| !name.trim().is_empty())
-        .map(|name| format!("{} (workspace)", name.trim()));
-    let labels = own.chain(shared).collect();
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
     let parent = record.parent_agent_id.clone().map(|id| {
         let title = fleet
             .agent(host, &id)
@@ -188,6 +198,8 @@ pub fn gather(fleet: &fleet::Fleet, host: &HostId, agent: &str) -> Option<Detail
         turn_started_at: text(&raw["activeTurn"]["startedAt"]),
         last_error: text(&raw["lastError"]),
         labels,
+        workspace_labels,
+        workspace_labels_editable: (fleet.host(host)).is_some_and(|h| h.has("workspaceLabels")),
         parent,
         others,
         resume: record.resume_command(),
@@ -208,6 +220,11 @@ pub fn as_text(details: &Details) -> String {
         }
     };
     add("Paseo workspace", details.workspace.as_deref());
+    let workspace_labels = details.workspace_labels.join(", ");
+    add(
+        "Workspace labels",
+        Some(workspace_labels.as_str()).filter(|labels| !labels.is_empty()),
+    );
     add("Working directory", details.directory.as_deref());
     add("Branch", details.branch.as_deref());
     add("Model", Some(&details.model));
@@ -255,7 +272,8 @@ pub fn popover(
         .anchor(anchor)
         .p(px(0.))
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |state, window, cx| {
+            let focus = state.focus_handle(cx);
             let popup = cx.entity().downgrade();
             let dismiss = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
                 if let Some(popup) = popup.upgrade() {
@@ -264,7 +282,7 @@ pub fn popover(
             });
             let details = gather(&core.store.read(cx).fleet, &host, &agent);
             match details {
-                Some(details) => body(&core, &host, details, dismiss),
+                Some(details) => body(&core, &host, details, dismiss, &focus, window, cx),
                 None => div()
                     .w(px(WIDTH))
                     .p(px(12.))
@@ -278,7 +296,15 @@ pub fn popover(
 
 type Dismiss = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
-fn body(core: &Core, host: &HostId, details: Details, dismiss: Dismiss) -> AnyElement {
+fn body(
+    core: &Core,
+    host: &HostId,
+    details: Details,
+    dismiss: Dismiss,
+    popover: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let p = palette();
     let header = div()
         .flex()
@@ -319,6 +345,10 @@ fn body(core: &Core, host: &HostId, details: Details, dismiss: Dismiss) -> AnyEl
             Some(workspace),
             false,
         ));
+    }
+    if let (Some(_), Some(id)) = (&details.workspace, &details.workspace_id) {
+        let labels = workspace_labels(core, host, id, &details, popover, window, cx);
+        where_ = where_.children(labels);
     }
     if let Some(directory) = &details.directory {
         let shown = crate::layouts::lanes::tilde(directory);
@@ -419,6 +449,9 @@ fn body(core: &Core, host: &HostId, details: Details, dismiss: Dismiss) -> AnyEl
     div()
         .id("agent-details")
         .w(px(WIDTH))
+        // The label editor open in it can make it taller than the window.
+        .max_h(window.viewport_size().height - px(48.))
+        .overflow_y_scroll()
         .flex()
         .flex_col()
         .text_size(size::base())
@@ -429,6 +462,182 @@ fn body(core: &Core, host: &HostId, details: Details, dismiss: Dismiss) -> AnyEl
         .child(timeline)
         .child(footer)
         .into_any_element()
+}
+
+/// The workspace's labels, and where its host takes changes, a button that
+/// opens their editor under them. On a host that takes none, nothing when
+/// there are none.
+fn workspace_labels(
+    core: &Core,
+    host: &HostId,
+    workspace: &str,
+    details: &Details,
+    popover: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let p = palette();
+    let none = details.workspace_labels.is_empty();
+    if none && !details.workspace_labels_editable {
+        return None;
+    }
+    let shown = div()
+        .flex_1()
+        .min_w(px(0.))
+        .text_color(if none { p.muted } else { p.foreground })
+        .child(if none {
+            "None".to_string()
+        } else {
+            details.workspace_labels.join(", ")
+        });
+    if !details.workspace_labels_editable {
+        return Some(row("Workspace labels", shown.into_any_element()));
+    }
+    let key = SharedString::from(format!(
+        "agent-details-workspace-labels-{}-{workspace}",
+        host.as_str()
+    ));
+    let editor = window.use_keyed_state(key, cx, |_, cx| {
+        WorkspaceLabels::new(core, host, workspace, popover.clone(), cx)
+    });
+    let (picker, writing) = {
+        let editor = editor.read(cx);
+        (editor.picker.clone(), editor.writing)
+    };
+    let open = picker.as_ref().is_some_and(|p| p.read(cx).is_open());
+    let edit = Button::new("agent-details-edit-workspace-labels")
+        .icon(Icon::empty().path("icons/tag.svg"))
+        .ghost()
+        .xsmall()
+        .selected(open)
+        .disabled(writing)
+        .tooltip("Edit the workspace's labels")
+        .accessibility_label("Edit the workspace's labels")
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            editor.update(cx, |editor, cx| editor.toggle(window, cx));
+        });
+    let line = row(
+        "Workspace labels",
+        div()
+            .flex()
+            .items_start()
+            .gap(px(4.))
+            .child(shown)
+            .child(edit)
+            .into_any_element(),
+    );
+    let Some(picker) = picker.filter(|_| open) else {
+        return Some(line);
+    };
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(line)
+            // Boxed, so where the editor ends is plain among the rows.
+            .child(
+                div()
+                    .mt(px(2.))
+                    .mb(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.surface4)
+                    .child(picker),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The editor of a workspace's labels in the popover, kept while it shows.
+/// Its picker is made the first time it opens.
+struct WorkspaceLabels {
+    core: Core,
+    host: HostId,
+    workspace: String,
+    picker: Option<Entity<LabelPicker>>,
+    /// A change sent and not yet answered: the picker would offer the
+    /// labels from before it.
+    writing: bool,
+    /// The popover's, which focus goes back to once the editor closes, so
+    /// Escape still reaches it.
+    popover: FocusHandle,
+    _watching: Vec<Subscription>,
+}
+
+impl WorkspaceLabels {
+    fn new(
+        core: &Core,
+        host: &HostId,
+        workspace: &str,
+        popover: FocusHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            core: core.clone(),
+            host: host.clone(),
+            workspace: workspace.to_string(),
+            picker: None,
+            writing: false,
+            popover,
+            // So the row shows the labels once the host has them.
+            _watching: vec![cx.observe(&core.store, |_, _, cx| cx.notify())],
+        }
+    }
+
+    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = match &self.picker {
+            Some(picker) => picker.clone(),
+            None => self.make_picker(window, cx),
+        };
+        let open = !picker.read(cx).is_open();
+        picker.update(cx, |picker, cx| picker.set_open(open, window, cx));
+    }
+
+    fn make_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<LabelPicker> {
+        let (core, host, workspace) =
+            (self.core.clone(), self.host.clone(), self.workspace.clone());
+        let picker = cx
+            .new(|cx| LabelPicker::new(core, &host, &workspace, Vec::new(), window, cx).embedded());
+        picker.update(cx, |picker, cx| {
+            // The section's padding and the box's border.
+            let room = extent(px(WIDTH - 26.), px(360.));
+            picker.set_bounds(Bounds::new(point(px(0.), px(0.)), room), cx)
+        });
+        let mut was_open = false;
+        let closed = cx.observe_in(&picker, window, move |this, picker, window, cx| {
+            let open = picker.read(cx).is_open();
+            if was_open && !open {
+                window.focus(&this.popover, cx);
+            }
+            was_open = open;
+            cx.notify();
+        });
+        let applied = cx.subscribe(&picker, |this, _, event: &ApplyLabels, cx| {
+            this.apply(event.0.clone(), cx)
+        });
+        self._watching.extend([closed, applied]);
+        self.picker = Some(picker.clone());
+        picker
+    }
+
+    fn apply(&mut self, changes: Vec<LabelChange>, cx: &mut Context<Self>) {
+        let store = self.core.store.clone();
+        let task = (store.read(cx)).set_workspace_labels(&self.host, &self.workspace, changes, cx);
+        self.writing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let batch = task.await;
+            if let Some(error) = batch.error {
+                store.update(cx, |store, cx| store.toast(error, cx));
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.writing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 /// The other agents in its workspace, each a link to it, in a list that
@@ -776,11 +985,9 @@ mod tests {
         assert_eq!(details.mode.as_deref(), Some("Accept edits"));
         assert_eq!(details.effort.as_deref(), Some("high"));
         assert_eq!(details.context.map(|full| full.round()), Some(62.));
-        // Its own, tiers first, then its workspace's, marked.
-        assert_eq!(
-            details.labels,
-            ["crusteo_t1=work", "role=fixer", "payments (workspace)"]
-        );
+        // Its own, tiers first; its workspace's apart.
+        assert_eq!(details.labels, ["crusteo_t1=work", "role=fixer"]);
+        assert_eq!(details.workspace_labels, ["payments"]);
         // Not itself, nor another workspace's, nor an archived one; the
         // working one first, and its own subagent marked as one.
         let others: Vec<(&str, bool)> = details
@@ -790,7 +997,7 @@ mod tests {
             .collect();
         assert_eq!(others, vec![("c", true), ("b", false)]);
         let text = as_text(&details);
-        assert!(text.contains("Paseo workspace: shop-checkout\n"));
+        assert!(text.contains("Paseo workspace: shop-checkout\nWorkspace labels: payments\n"));
         assert!(text.contains("Working directory: /home/sam/code/shop/fix\n"));
         assert!(text.contains("Agent id: a\n"));
         assert!(text.contains("Context: 62% full\n"));

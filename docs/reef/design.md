@@ -525,6 +525,7 @@ with the view's `id` when they concern one.
 | `delete` | | `delete_agent_request`: the agent is removed from the host with its history, which archiving keeps. The page asks first. The agent leaves the lists when the daemon answers. |
 | `set_tiers` | `tiers` (t1 first, each a value or `null`, at most 9) | One `update_agent_request` carrying only the agent's tier labels: each one set, the others it had cleared (3.9.3) |
 | `relabel` | `labels` (every label the agent should have, by name) | One `update_agent_request` carrying only the agent's `crusteo.labels` (3.9.2); Skiff no longer sends it |
+| `set_workspace_labels` | `labels` (every label the agent's workspace should have, by name) | One `workspace.label.assignment.set.request` per label added or taken off, stopping at the first that fails; refused on a host without `workspaceLabels`. The conversation's `details` carry `workspace_labels` and `workspace_labels_editable`; the labels to offer are the host's, in `hosts` |
 | `rename` | `name` (trimmed; not empty, at most 200 characters) | One `update_agent_request` carrying only the new `name`, as crusteo's rename; shown at once, the host's update confirms it |
 | `create` | `host`, `provider`, `model`, `mode`, `thinking`, `workspace` or `cwd`, `tiers` or `labels` (optional), `text`, `message_id`; no `agent` | `agent.create.request`, carrying the new agent's tiers or labels (3.9.1) |
 | `notify` | `on` (`true`, `false`, or `null` to follow the default) | Sets whether this agent's finished turns notify (3.10) |

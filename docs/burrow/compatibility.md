@@ -676,15 +676,19 @@ work, each needing the process to stop between two writes. A clean stop (SIGTERM
 - **A switch's history handoff** is cleared by an agent save that is not awaited once the new
   provider takes its first turn; killed in between, the next prompt carries the history again.
 
-## Paseo 0.21.x (followed to 0.21.5)
+## Paseo 0.21.x (followed to 0.21.6)
 
 What of it Burrow has, from Paseo's source: the Waiting state, finish notices
 ([agent tools](#agent-tools-mcp)), the archive and unarchiving
 ([below](#projects-and-workspaces)), and these fixes: history keeps a streamed reply whole across a
 notice, Codex's sleeps and all its models, Pi's turns when an extension speaks first, top-level
 clients that queue, `supportsActiveTurnSteering`, and a Stop that ends a CLI which ignores it.
+From 0.21.6: Codex's web search hits (#12246), Claude's import previews without background-task
+notices (#13425), a worktree archiving left behind counted toward its repository in project
+suggestions (#13330), and a saved label colour Burrow does not know read as violet (#13573).
+0.21.6's protocol changed only for plugins, which Burrow does not have.
 
-How it was checked: read from Paseo's source at `v0.21.5`, cited by file and line, and covered by
+How it was checked: read from Paseo's source at `v0.21.6`, cited by file and line, and covered by
 `burrow-daemon` and `reef` tests. Paseo's 0.21 app was used against Burrow by hand, but not walked
 through the table [above](#paseos-app-against-burrow), and crusteo's clients were last run against
 a real Paseo daemon at 0.20.3 ([below](#crusteos-clients-against-a-real-0203)).
@@ -698,7 +702,11 @@ Differences:
 - **Nothing to port:** Claude's system prompt on resume (#13170, Burrow never asks for a new one),
   Claude's tools in-process (#13427, Burrow passes them in a file every version reads), replayed
   Claude subagents (#12802, Burrow has no provider subagents), and a keyed create cut off by a
-  restart (#13262, Burrow keeps no journal of them).
+  restart (#13262, Burrow keeps no journal of them). From 0.21.6: Codex steers shown twice
+  (#13571, Burrow records a prompt itself and drops Codex's echo of it) and Pi's import titles
+  (#13577, Burrow has no Pi import).
+- **Importing Paseo's state** still leaves out a label whose colour it does not know, where Paseo
+  0.21.6 keeps it as violet.
 
 ## Paseo 0.20.x (checked against 0.20.3)
 
