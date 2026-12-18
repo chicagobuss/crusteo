@@ -413,7 +413,7 @@ impl HostColumn {
             .fleet
             .agent(&self.host, &card.id)
             .and_then(|agent| {
-                crate::widgets::agent_controls::controls(&self.core, &self.host, agent, "fleet")
+                crate::widgets::agent_controls::controls(&self.core, &self.host, agent, "fleet", cx)
             });
         let open = {
             let id = card.id.clone();
@@ -509,7 +509,7 @@ impl Render for HostColumn {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         self.keep_ages_current(cx);
-        let mut counts = [0usize; 5];
+        let mut counts = [0usize; Bucket::GROUP_ORDER.len()];
         for (slot, bucket) in counts.iter_mut().zip(Bucket::GROUP_ORDER) {
             *slot = self
                 .cards

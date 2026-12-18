@@ -485,6 +485,32 @@ async fn the_cli_can_start_a_turn_by_itself() {
     assert_eq!(played.resumes, [Some("sess-1".to_string())]);
 }
 
+/// The CLI sends its whole set at each change. A subagent in it has rows of
+/// its own, and is not counted; but it, like each task, wakes the CLI until
+/// its notification is in, which may come after the set no longer has it.
+#[tokio::test]
+async fn background_commands_are_counted_and_subagents_are_not() {
+    let script = [
+        r#"{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}"#,
+        r#"{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent"}]}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent"},{"task_id":"b","task_type":"local_bash","description":"npm run build"},{"task_id":"c","task_type":"local_bash"}]}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b","task_type":"local_bash"},{"task_id":"c","task_type":"local_bash"}]}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[]}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"task_notification","task_id":"a","status":"completed"}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"task_notification","task_id":"b","status":"completed"}}"#,
+        r#"{"dir":"out","frame":{"type":"system","subtype":"task_notification","task_id":"c","status":"completed"}}"#,
+    ];
+    let played = play(&script.join("\n"), Some("sess-1"), None).await;
+    let counts: Vec<(u64, bool)> = (played.events.iter())
+        .filter_map(|e| match e {
+            ProviderEvent::BackgroundWork { running, wakes } => Some((*running, *wakes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, [(0, true), (2, true), (0, true), (0, false)]);
+}
+
 /// The handshake, and the CLI waking itself: `init` with no prompt.
 const WOKEN: &str = r#"
 {"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
@@ -1075,4 +1101,98 @@ async fn a_steer_meant_for_another_turn_is_not_written() {
         steer_answers(&played.events),
         vec![("m-x".into(), SteerAnswer::TurnChanged)]
     );
+}
+
+/// The frames of a turn whose command runs as a steer comes.
+const STEERED: &str = r#"{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Build"}}}
+{"dir":"in","frame":{"type":"user"}}
+{"dir":"out","frame":{"type":"system","subtype":"init","session_id":"sess-1"}}
+{"cmd":{"steer":"look"}}
+{"dir":"in","frame":{"type":"user","priority":"next"}}
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"background_tasks"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"dir":"out","frame":{"type":"command_lifecycle","command_uuid":"11111111-2222-3333-4444-555555555555","state":"queued"}}
+"#;
+
+/// Recorded from Claude Code 2.1.347: in a command's first seconds the CLI
+/// answers `background_tasks` with success and moves nothing.
+#[tokio::test]
+async fn a_steer_before_the_command_can_be_moved_asks_again_once_it_can() {
+    let fixture = format!(
+        "{STEERED}{}",
+        r#"{"dir":"out","frame":{"type":"system","subtype":"task_started","task_id":"b1"}}
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"background_tasks"}}}
+"#
+    );
+    play(&fixture, None, None).await;
+}
+
+#[tokio::test]
+async fn a_steer_claude_has_read_moves_no_later_command() {
+    let read = r#"{"dir":"out","frame":{"type":"command_lifecycle","command_uuid":"11111111-2222-3333-4444-555555555555","state":"started"}}"#;
+    let over = r#"{"dir":"out","frame":{"type":"result","subtype":"success"}}"#;
+    for (why, first) in [("read", read), ("its turn over", over)] {
+        let fixture = format!(
+            "{STEERED}{first}\n{}",
+            r#"{"dir":"out","frame":{"type":"system","subtype":"task_started","task_id":"b2"}}
+{"quiet":true}
+"#
+        );
+        println!("{why}");
+        play(&fixture, None, None).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cli_that_stopped_reading_can_still_be_shut_down() {
+    let (launches_tx, mut launches) = mpsc::unbounded_channel();
+    let launcher = FakeLauncher {
+        launches: launches_tx,
+        resumes: Arc::default(),
+    };
+    let (events, _events) = mpsc::unbounded_channel();
+    let session = Session::new(launcher, Settings::default(), None, events);
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(session.run(command_rx));
+    let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
+    let initialize = accepted(timeout(WAIT, launch.written.recv()).await.unwrap().unwrap());
+    let ready = json!({"type": "control_response", "response": {"subtype": "success",
+        "request_id": initialize["request_id"], "response": {}}});
+    launch.cli.send(Output::Message(ready)).unwrap();
+
+    commands
+        .send(command(
+            &json!({"prompt": {"turn": "t1", "text": "A long one"}}),
+        ))
+        .unwrap();
+    // Its write is never answered: the pipe is full, and nobody reads it.
+    let stuck = timeout(WAIT, launch.written.recv()).await.unwrap().unwrap();
+    assert_eq!(stuck.frame["type"], "user");
+    commands.send(command(&json!({"interrupt": null}))).unwrap();
+    commands.send(Command::Shutdown).unwrap();
+    timeout(WAIT, task).await.expect("it ends").unwrap();
+    assert!(launch.cli.is_closed(), "which ends the CLI");
+    drop(stuck);
+}
+
+#[tokio::test]
+async fn a_steer_into_a_turn_claude_began_goes_with_that_turn() {
+    play(
+        r#"{"dir":"in","frame":{"type":"control_request","request":{"subtype":"initialize"}}}
+{"dir":"out","frame":{"type":"control_response","response":{"subtype":"success","request_id":"$REQ","response":{}}}}
+{"dir":"out","frame":{"type":"system","subtype":"init","session_id":"sess-1"}}
+{"cmd":{"steer":"look"}}
+{"dir":"in","frame":{"type":"user","priority":"next"}}
+{"dir":"in","frame":{"type":"control_request","request":{"subtype":"background_tasks"}}}
+{"dir":"out","frame":{"type":"command_lifecycle","command_uuid":"11111111-2222-3333-4444-555555555555","state":"queued"}}
+{"dir":"out","frame":{"type":"system","subtype":"session_state_changed","state":"idle"}}
+{"dir":"out","frame":{"type":"system","subtype":"task_started","task_id":"b1"}}
+{"quiet":true}
+"#,
+        None,
+        None,
+    )
+    .await;
 }

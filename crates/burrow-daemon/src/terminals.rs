@@ -581,11 +581,14 @@ fn create(daemon: &Arc<Daemon>, message: &Value) -> Result<Arc<Pty>, String> {
         .as_u64()
         .map_or(DEFAULT_COLS, |c| clamp_size(c as u32));
     let id = uuid::Uuid::new_v4().to_string();
-    let name = {
-        let same = (daemon.terminals.lock().terminals.iter())
-            .filter(|t| t.cwd == cwd)
-            .count();
-        format!("Terminal {}", same + 1)
+    let name = match message["name"].as_str().filter(|n| !n.trim().is_empty()) {
+        Some(name) => name.to_string(),
+        None => {
+            let same = (daemon.terminals.lock().terminals.iter())
+                .filter(|t| t.cwd == cwd)
+                .count();
+            format!("Terminal {}", same + 1)
+        }
     };
 
     let mut command = match message["command"].as_str().filter(|c| !c.trim().is_empty()) {

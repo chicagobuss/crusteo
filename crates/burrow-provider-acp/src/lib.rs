@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
+pub mod dialect;
 pub mod probe;
 pub mod process;
 pub mod session;
@@ -203,8 +204,8 @@ pub fn gemini(binary: Option<&Path>) -> AgentConfig {
     }
 }
 
-/// What Paseo's ACP agents can do (`DEFAULT_ACP_CAPABILITIES`). Nothing
-/// steers a running ACP turn.
+/// What Paseo's ACP agents can do (`DEFAULT_ACP_CAPABILITIES`). None of
+/// these steers: Cursor's agent runs a prompt sent during a turn after it.
 pub const CAPABILITIES: Capabilities = Capabilities {
     streaming: true,
     session_persistence: true,
@@ -256,7 +257,7 @@ impl AcpProvider {
     /// Runs `<program> --version`. `None` when the program cannot be run.
     pub fn detect(config: AgentConfig) -> Option<Self> {
         let program = config.command.first()?;
-        let output = std::process::Command::new(program)
+        let output = burrow_provider::withhold_password(&mut std::process::Command::new(program))
             .arg("--version")
             .envs(config.env.iter().map(|(k, v)| (k, v)))
             .output()
@@ -408,6 +409,7 @@ impl Provider for AcpProvider {
             resume: spec.resume,
             capability_meta: self.config.capability_meta.clone(),
             env: spec.env,
+            unset: spec.unset,
             mcp_servers: spec.mcp_servers,
         };
         tokio::spawn(Session::new(launcher, settings, events).run(command_rx));

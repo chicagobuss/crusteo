@@ -89,6 +89,21 @@ fn card() -> gpui_kit::gpui::Div {
 /// host's name and state beside its buttons.
 pub const HOSTS_WIDTH: f32 = 600.;
 
+/// Where a host action's error should appear.
+#[derive(Clone, PartialEq, Eq)]
+enum HostErrorAt {
+    List,
+    Edit(String),
+    Add,
+}
+
+/// Inline edit state for one Reef host.
+struct EditingHost {
+    name: String,
+    has_password: bool,
+    clear_password: bool,
+}
+
 /// The fleet's hosts, sliding in over any layout as Settings does.
 pub struct HostsPane {
     core: Core,
@@ -96,11 +111,19 @@ pub struct HostsPane {
     endpoint: Entity<InputState>,
     /// The daemon's password, for one that has one; shown as dots.
     password: Entity<InputState>,
-    /// Why the last address could not be added.
-    error: Option<String>,
+    edit_endpoint: Entity<InputState>,
+    edit_password: Entity<InputState>,
+    editing: Option<EditingHost>,
+    /// Why the last host change could not be saved.
+    error: Option<(HostErrorAt, String)>,
+    /// A Reef host edit is in flight.
+    busy: bool,
     /// The host whose Restart was clicked while agents run on it: it asks
     /// once more, saying how many it interrupts.
     confirming: Option<HostId>,
+    /// The Reef host whose Remove was clicked: asks once more before
+    /// deleting it from Reef's `hosts.json`.
+    confirming_remove: Option<String>,
     /// A redraw is already waiting, so the link line keeps up while this
     /// pane is on screen.
     link_tick: bool,
@@ -119,8 +142,18 @@ impl HostsPane {
                     .placeholder("Password, if it has one")
                     .masked(true)
             }),
+            edit_endpoint: cx
+                .new(|cx| InputState::new(window, cx).placeholder("host:port, or ssh://user@host")),
+            edit_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("New password")
+                    .masked(true)
+            }),
+            editing: None,
             error: None,
+            busy: false,
             confirming: None,
+            confirming_remove: None,
             link_tick: false,
         }
     }
@@ -150,6 +183,7 @@ impl HostsPane {
         let running = self.core.store.read(cx).running_on(host);
         if running > 0 && !confirmed {
             self.confirming = Some(host.clone());
+            self.confirming_remove = None;
         } else {
             self.confirming = None;
             self.core
@@ -159,24 +193,243 @@ impl HostsPane {
         cx.notify();
     }
 
+    fn start_edit(
+        &mut self,
+        host: &crate::app::reef::ReefHost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming = None;
+        self.confirming_remove = None;
+        self.error = None;
+        let endpoint = host.endpoint.clone().unwrap_or_default();
+        self.edit_endpoint
+            .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+        self.edit_password
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        self.editing = Some(EditingHost {
+            name: host.name.clone(),
+            has_password: host.has_password,
+            clear_password: false,
+        });
+        cx.notify();
+    }
+
+    fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(editing) = self.editing.as_ref() else {
+            return;
+        };
+        let name = editing.name.clone();
+        let clear_password = editing.clear_password;
+        let endpoint = self.edit_endpoint.read(cx).value().trim().to_string();
+        let password = self.edit_password.read(cx).value().trim().to_string();
+        if endpoint.is_empty() {
+            self.error = Some((
+                HostErrorAt::Edit(name),
+                "A host needs an address, like host:port or ssh://user@host.".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        if let Some(Err(err)) = paseo_client::ssh::Target::parse(&endpoint) {
+            self.error = Some((
+                HostErrorAt::Edit(name),
+                format!(
+                    "{err}. An SSH address is ssh://[user@]host[:port], with ?daemonPort=N when the daemon is not on 6767."
+                ),
+            ));
+            cx.notify();
+            return;
+        }
+        let mut body = json!({
+            "op": "update",
+            "name": name,
+            "endpoint": endpoint,
+        });
+        if clear_password {
+            body["clear_password"] = json!(true);
+        } else if !password.is_empty() {
+            body["password"] = json!(password);
+        }
+        let Some(task) = self
+            .core
+            .store
+            .update(cx, |store, cx| store.edit_reef_hosts(body, cx))
+        else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        this.editing = None;
+                        this.edit_endpoint
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                        this.edit_password
+                            .update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                    Err(err) => {
+                        this.error = Some((HostErrorAt::Edit(name), err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_reef_disabled(&mut self, name: String, disabled: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let body = json!({
+            "op": "update",
+            "name": name,
+            "disabled": disabled,
+        });
+        let Some(task) = self
+            .core
+            .store
+            .update(cx, |store, cx| store.edit_reef_hosts(body, cx))
+        else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        self.confirming = None;
+        self.confirming_remove = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                if let Err(err) = result {
+                    this.error = Some((HostErrorAt::List, err));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_reef_host(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let body = json!({
+            "op": "remove",
+            "name": name,
+        });
+        let Some(task) = self
+            .core
+            .store
+            .update(cx, |store, cx| store.edit_reef_hosts(body, cx))
+        else {
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        self.confirming_remove = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        if this.editing.as_ref().is_some_and(|e| e.name == name) {
+                            this.editing = None;
+                        }
+                    }
+                    Err(err) => {
+                        this.error = Some((HostErrorAt::List, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let name = self.name.read(cx).value().trim().to_string();
         let endpoint = self.endpoint.read(cx).value().trim().to_string();
         // Sent in the hello, as Paseo's app sends a host's password.
         let password = Some(self.password.read(cx).value().trim().to_string())
             .filter(|password| !password.is_empty());
+        let reef_mode = self.core.store.read(cx).reef.is_some();
         if name.is_empty() || endpoint.is_empty() {
+            if reef_mode {
+                self.error = Some((
+                    HostErrorAt::Add,
+                    "Enter both a host name and an address.".into(),
+                ));
+                cx.notify();
+            }
             return;
         }
-        // Through this desktop's ssh, with its keys and ~/.ssh/config.
         if let Some(Err(err)) = paseo_client::ssh::Target::parse(&endpoint) {
-            self.error = Some(format!(
-                "{err}. An SSH address is ssh://[user@]host[:port], with ?daemonPort=N when the daemon is not on 6767."
+            self.error = Some((
+                HostErrorAt::Add,
+                format!(
+                    "{err}. An SSH address is ssh://[user@]host[:port], with ?daemonPort=N when the daemon is not on 6767."
+                ),
             ));
             cx.notify();
             return;
         }
         self.error = None;
+        if reef_mode {
+            let mut body = json!({
+                "op": "add",
+                "name": name,
+                "endpoint": endpoint,
+            });
+            if let Some(password) = password {
+                body["password"] = json!(password);
+            }
+            let Some(task) = self
+                .core
+                .store
+                .update(cx, |store, cx| store.edit_reef_hosts(body, cx))
+            else {
+                return;
+            };
+            self.busy = true;
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.busy = false;
+                    match result {
+                        Ok(()) => {
+                            this.name.update(cx, |i, cx| i.set_value("", window, cx));
+                            this.endpoint
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            this.password
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        Err(err) => {
+                            this.error = Some((HostErrorAt::Add, err));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let mut hosts: Vec<HostConfig> = self
             .core
             .store
@@ -196,6 +449,7 @@ impl HostsPane {
             name,
             endpoint: Some(endpoint),
             password,
+            disabled: false,
         });
         self.core
             .store
@@ -212,243 +466,711 @@ impl Render for HostsPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let reef = self.core.store.read(cx).reef.clone();
-        let hosts = &self.core.store.read(cx).fleet.hosts;
+        let can_edit_reef = reef.as_ref().is_some_and(|r| !r.link.url.trim().is_empty());
+        let use_reef_list = reef
+            .as_ref()
+            .is_some_and(|r| !r.hosts.is_empty() || r.synced_at.is_some());
         let mut list = card();
-        for (i, host) in hosts.iter().enumerate() {
-            let name = host.id().clone();
-            let core = self.core.clone();
-            let core_remove = self.core.clone();
-            let online = matches!(host.connection, Connection::Online);
-            let restart_id = host.id().clone();
-            let asking = (self.confirming.as_ref() == Some(host.id()))
-                .then(|| self.core.store.read(cx).running_on(host.id()))
-                .filter(|running| *running > 0);
-            let detail = match &host.connection {
-                Connection::Online => host
-                    .server
-                    .as_ref()
-                    .map(|s| {
-                        format!(
-                            "{} · v{} · {} workspaces · {} agents",
-                            s.hostname,
-                            s.version,
-                            host.directory.workspaces.len(),
-                            host.directory.agents.len()
-                        )
-                    })
-                    .unwrap_or_default(),
-                Connection::Offline(reason) | Connection::Refused(reason) => reason.clone(),
-                other => other.label().to_string(),
-            };
-            // The coding-agent CLIs the host runs; one behind the fleet's
-            // newest version is marked.
-            let clis = self.core.store.read(cx).cli_rows(host.id());
-            let link_line = self
-                .core
-                .store
-                .read(cx)
-                .link_health(host.id())
-                .map(|health| health.summary(crate::app::store::now_millis()));
-            let row = div()
-                .flex()
-                .items_start()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .pt(px(5.))
-                        .child(ui::host_status_dot(&host.connection)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(p.foreground)
-                                        .child(host.config.name.clone()),
+        if use_reef_list {
+            let reef_hosts = reef.as_ref().map(|r| r.hosts.clone()).unwrap_or_default();
+            for (i, reef_host) in reef_hosts.iter().enumerate() {
+                let host_id = reef_host.id.clone();
+                let host_name = reef_host.name.clone();
+                let paused = reef_host.disabled;
+                let store = self.core.store.read(cx);
+                let live = (!paused).then(|| store.fleet.host(&host_id)).flatten();
+                let connection = live
+                    .map(|h| h.connection.clone())
+                    .unwrap_or(Connection::Idle);
+                let online = matches!(connection, Connection::Online);
+                let detail = if paused {
+                    "Paused · Reef is not connecting to this host".to_string()
+                } else if let Some(host) = live {
+                    match &host.connection {
+                        Connection::Online => host
+                            .server
+                            .as_ref()
+                            .map(|s| {
+                                format!(
+                                    "{} · v{} · {} workspaces · {} agents",
+                                    s.hostname,
+                                    s.version,
+                                    host.directory.workspaces.len(),
+                                    host.directory.agents.len()
                                 )
-                                .child(
-                                    div()
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .text_size(size::sm())
-                                        .text_color(p.muted)
-                                        .child(match &host.config.endpoint {
-                                            // Its pass-through address says
-                                            // nothing the reader can use.
-                                            Some(endpoint)
-                                                if (reef.as_ref())
-                                                    .is_some_and(|r| r.link.passes(endpoint)) =>
-                                            {
-                                                "through Reef".to_string()
-                                            }
-                                            Some(endpoint) => endpoint.clone(),
-                                            None => "no address".into(),
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(size::sm())
-                                .text_color(p.muted)
-                                .truncate()
-                                .child(detail),
-                        )
-                        .when_some(link_line, |col, (text, warn)| {
-                            col.child(
-                                div()
-                                    .text_size(size::sm())
-                                    .text_color(if warn { p.status_warning } else { p.muted })
-                                    .truncate()
-                                    .child(text),
-                            )
-                        })
-                        .when(!clis.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(12.))
-                                    .text_size(size::sm())
-                                    .children(clis.iter().map(|row| {
-                                        let mut text = format!(
-                                            "{} {}",
-                                            row.label,
-                                            row.version.as_deref().unwrap_or("?")
-                                        );
-                                        if let Some(kind) =
-                                            row.install_kind.as_deref().filter(|k| *k != "unknown")
-                                        {
-                                            text.push_str(&format!(" \u{b7} {kind}"));
-                                        }
-                                        if row.behind {
-                                            text.push_str(" \u{b7} behind");
-                                        }
-                                        div()
-                                            .text_color(if row.behind {
-                                                p.status_warning
-                                            } else {
-                                                p.muted
-                                            })
-                                            .child(text)
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .gap(px(2.))
-                        .child(
-                            Button::new(SharedString::from(format!("reconnect-{i}")))
-                                .label("Reconnect")
-                                .ghost()
-                                .xsmall()
-                                .on_click(move |_, _, cx| {
-                                    core.store.update(cx, |store, _| store.reconnect(&name));
-                                }),
-                        )
-                        .child({
-                            let restart_id = restart_id.clone();
-                            Button::new(SharedString::from(format!("restart-{i}")))
-                                .label("Restart")
-                                .ghost()
-                                .xsmall()
-                                .disabled(!online)
-                                .tooltip(if online {
-                                    "Restart its daemon: running turns are interrupted"
-                                } else {
-                                    "Not connected"
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.restart(&restart_id, false, cx)
-                                }))
-                        })
-                        .when(reef.is_none(), |row| {
-                            row.child({
-                                let remove = host.id().clone();
-                                Button::new(SharedString::from(format!("remove-{i}")))
-                                    .label("Remove")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(move |_, _, cx| {
-                                        let hosts: Vec<HostConfig> = core_remove
-                                            .store
-                                            .read(cx)
-                                            .fleet
-                                            .hosts
-                                            .iter()
-                                            .map(|h| h.config.clone())
-                                            .filter(|h| h.id != remove)
-                                            .collect();
-                                        core_remove
-                                            .store
-                                            .update(cx, |store, cx| store.set_hosts(hosts, cx));
-                                    })
                             })
-                        }),
-                );
-            // Restart while agents run: say what it interrupts, and ask.
-            let confirm = asking.map(|running| {
-                let agents = if running == 1 { "agent" } else { "agents" };
-                div()
-                    .ml(px(18.))
-                    .mt(px(8.))
-                    .p(px(8.))
-                    .rounded(px(6.))
-                    .bg(p.surface0)
+                            .unwrap_or_default(),
+                        Connection::Offline(reason) | Connection::Refused(reason) => reason.clone(),
+                        other => other.label().to_string(),
+                    }
+                } else {
+                    "Connecting".to_string()
+                };
+                let clis = if paused {
+                    Vec::new()
+                } else {
+                    store.cli_rows(&host_id)
+                };
+                let link_line = (!paused)
+                    .then(|| store.link_health(&host_id))
+                    .flatten()
+                    .map(|health| health.summary(crate::app::store::now_millis()));
+                let asking = (!paused && self.confirming.as_ref() == Some(&host_id))
+                    .then(|| store.running_on(&host_id))
+                    .filter(|running| *running > 0);
+                let asking_remove = self.confirming_remove.as_deref() == Some(host_name.as_str());
+                let editing_this = self
+                    .editing
+                    .as_ref()
+                    .filter(|e| e.name == host_name)
+                    .map(|e| (e.has_password, e.clear_password));
+                let address = reef_host
+                    .endpoint
+                    .clone()
+                    .unwrap_or_else(|| "no address".into());
+                let core = self.core.clone();
+                let reconnect_id = host_id.clone();
+                let restart_id = host_id.clone();
+                let toggle_name = host_name.clone();
+                let edit_host = reef_host.clone();
+                let remove_ask_name = host_name.clone();
+                let remove_do_name = host_name.clone();
+                let busy = self.busy;
+
+                let row = div()
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .items_start()
+                    .gap(px(10.))
+                    .child(div().pt(px(5.)).child(ui::host_status_dot(&connection)))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .text_size(size::sm())
-                            .text_color(p.status_warning)
-                            .child(format!(
-                                "{running} {agents} mid-turn here. Restarting interrupts them; they stay, and pick up when sent a prompt."
-                            )),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(if paused {
+                                                p.muted
+                                            } else {
+                                                p.foreground
+                                            })
+                                            .child(host_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(size::sm())
+                                            .text_color(p.muted)
+                                            .child(address),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(size::sm())
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(detail),
+                            )
+                            .when_some(link_line, |col, (text, warn)| {
+                                col.child(
+                                    div()
+                                        .text_size(size::sm())
+                                        .text_color(if warn { p.status_warning } else { p.muted })
+                                        .truncate()
+                                        .child(text),
+                                )
+                            })
+                            .when(!clis.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(12.))
+                                        .text_size(size::sm())
+                                        .children(clis.iter().map(|row| {
+                                            let mut text = format!(
+                                                "{} {}",
+                                                row.label,
+                                                row.version.as_deref().unwrap_or("?")
+                                            );
+                                            if let Some(kind) = row
+                                                .install_kind
+                                                .as_deref()
+                                                .filter(|k| *k != "unknown")
+                                            {
+                                                text.push_str(&format!(" \u{b7} {kind}"));
+                                            }
+                                            if row.behind {
+                                                text.push_str(" \u{b7} behind");
+                                            }
+                                            div()
+                                                .text_color(if row.behind {
+                                                    p.status_warning
+                                                } else {
+                                                    p.muted
+                                                })
+                                                .child(text)
+                                        })),
+                                )
+                            }),
                     )
-                    .child({
-                        let id = restart_id.clone();
-                        Button::new(SharedString::from(format!("restart-anyway-{i}")))
-                            .label("Restart")
-                            .danger()
-                            .xsmall()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.restart(&id, true, cx)
-                            }))
-                    })
                     .child(
-                        Button::new(SharedString::from(format!("restart-cancel-{i}")))
-                            .label("Cancel")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming = None;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(2.))
+                            .when(!paused, |col| {
+                                let restart_id = restart_id.clone();
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "reconnect-{i}"
+                                            )))
+                                            .label("Reconnect")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(move |_, _, cx| {
+                                                core.store.update(cx, |store, _| {
+                                                    store.reconnect(&reconnect_id)
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("restart-{i}")))
+                                                .label("Restart")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(!online)
+                                                .tooltip(if online {
+                                                    "Restart its daemon: running turns are interrupted"
+                                                } else {
+                                                    "Not connected"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.restart(&restart_id, false, cx)
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(can_edit_reef, |col| {
+                                let pause_btn = if paused {
+                                    Button::new(SharedString::from(format!("toggle-host-{i}")))
+                                        .label("Enable")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .tooltip("Let Reef connect to this host again")
+                                } else {
+                                    Button::new(SharedString::from(format!("toggle-host-{i}")))
+                                        .label("Pause")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(busy)
+                                        .tooltip(
+                                            "Stop Reef from connecting to this host (keeps its config)",
+                                        )
+                                }
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_reef_disabled(toggle_name.clone(), !paused, cx)
+                                }));
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .gap(px(2.))
+                                        .child(pause_btn)
+                                        .child(
+                                            Button::new(SharedString::from(format!("edit-{i}")))
+                                                .label("Edit")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .tooltip("Edit address or password in Reef")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.start_edit(&edit_host, window, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!("remove-{i}")))
+                                                .label("Remove")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(busy)
+                                                .tooltip("Remove this host from Reef")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirming = None;
+                                                    this.confirming_remove =
+                                                        Some(remove_ask_name.clone());
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            }),
+                    );
+
+                let confirm_restart = asking.map(|running| {
+                    let agents = if running == 1 { "agent" } else { "agents" };
+                    div()
+                        .ml(px(18.))
+                        .mt(px(8.))
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.surface0)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(size::sm())
+                                .text_color(p.status_warning)
+                                .child(format!(
+                                    "{running} {agents} mid-turn here. Restarting interrupts them; they stay, and pick up when sent a prompt."
+                                )),
+                        )
+                        .child({
+                            let id = restart_id.clone();
+                            Button::new(SharedString::from(format!("restart-anyway-{i}")))
+                                .label("Restart")
+                                .danger()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.restart(&id, true, cx)
+                                }))
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("restart-cancel-{i}")))
+                                .label("Cancel")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming = None;
+                                    cx.notify();
+                                })),
+                        )
+                });
+
+                let confirm_remove = asking_remove.then(|| {
+                    div()
+                        .ml(px(18.))
+                        .mt(px(8.))
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.surface0)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(size::sm())
+                                .text_color(p.status_warning)
+                                .child(format!(
+                                    "Remove {host_name} from Reef? Reef will stop connecting to it and delete it from hosts.json."
+                                )),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("remove-confirm-{i}")))
+                                .label("Remove")
+                                .danger()
+                                .xsmall()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_reef_host(remove_do_name.clone(), cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("remove-cancel-{i}")))
+                                .label("Cancel")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming_remove = None;
+                                    cx.notify();
+                                })),
+                        )
+                });
+
+                let edit_form =
+                    editing_this.map(|(has_password, clear_password)| {
+                        let edit_error = self
+                            .error
+                            .as_ref()
+                            .filter(|(where_, _)| *where_ == HostErrorAt::Edit(host_name.clone()))
+                            .map(|(_, msg)| msg.clone());
+                        div()
+                            .ml(px(18.))
+                            .mt(px(8.))
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(p.surface0)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.edit_endpoint).small()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(170.))
+                                            .child(Input::new(&self.edit_password).small()),
+                                    ),
+                            )
+                            .when(has_password, |form| {
+                                form.child(
+                                    div()
+                                        .text_size(size::sm())
+                                        .text_color(p.muted)
+                                        .child("Leave blank to keep the saved password on this address; changing the address clears it."),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when(has_password, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "clear-password-{i}"
+                                            )))
+                                            .label(if clear_password {
+                                                "Password will be cleared"
+                                            } else {
+                                                "Clear saved password"
+                                            })
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(clear_password)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(editing) = this.editing.as_mut() {
+                                                    editing.clear_password =
+                                                        !editing.clear_password;
+                                                    if editing.clear_password {
+                                                        this.edit_password.update(cx, |i, cx| {
+                                                            i.set_value("", window, cx)
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new(SharedString::from(format!("edit-cancel-{i}")))
+                                            .label("Cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.editing = None;
+                                                this.error = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("edit-save-{i}")))
+                                            .label("Save")
+                                            .primary()
+                                            .xsmall()
+                                            .disabled(busy)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_edit(window, cx)
+                                            })),
+                                    ),
+                            )
+                            .when_some(edit_error, |box_, error| {
+                                box_.child(
+                                    div()
+                                        .text_size(size::sm())
+                                        .text_color(p.status_warning)
+                                        .child(error),
+                                )
+                            })
+                    });
+
+                list = list.child(
+                    div()
+                        .p(px(12.))
+                        .when(i > 0, |d| d.border_t_1().border_color(p.border))
+                        .child(row)
+                        .children(confirm_restart)
+                        .children(confirm_remove)
+                        .children(edit_form),
+                );
+            }
+            if reef_hosts.is_empty() {
+                list = list.child(
+                    div()
+                        .p(px(12.))
+                        .text_size(size::sm())
+                        .text_color(p.muted)
+                        .child("No hosts configured on Reef yet."),
+                );
+            }
+        } else {
+            let hosts = &self.core.store.read(cx).fleet.hosts;
+            for (i, host) in hosts.iter().enumerate() {
+                let name = host.id().clone();
+                let core = self.core.clone();
+                let core_remove = self.core.clone();
+                let online = matches!(host.connection, Connection::Online);
+                let restart_id = host.id().clone();
+                let asking = (self.confirming.as_ref() == Some(host.id()))
+                    .then(|| self.core.store.read(cx).running_on(host.id()))
+                    .filter(|running| *running > 0);
+                let detail = match &host.connection {
+                    Connection::Online => host
+                        .server
+                        .as_ref()
+                        .map(|s| {
+                            format!(
+                                "{} · v{} · {} workspaces · {} agents",
+                                s.hostname,
+                                s.version,
+                                host.directory.workspaces.len(),
+                                host.directory.agents.len()
+                            )
+                        })
+                        .unwrap_or_default(),
+                    Connection::Offline(reason) | Connection::Refused(reason) => reason.clone(),
+                    other => other.label().to_string(),
+                };
+                // The coding-agent CLIs the host runs; one behind the fleet's
+                // newest version is marked.
+                let clis = self.core.store.read(cx).cli_rows(host.id());
+                let link_line = self
+                    .core
+                    .store
+                    .read(cx)
+                    .link_health(host.id())
+                    .map(|health| health.summary(crate::app::store::now_millis()));
+                let row = div()
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .pt(px(5.))
+                            .child(ui::host_status_dot(&host.connection)),
                     )
-            });
-            list = list.child(
-                div()
-                    .p(px(12.))
-                    .when(i > 0, |d| d.border_t_1().border_color(p.border))
-                    .child(row)
-                    .children(confirm),
-            );
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(p.foreground)
+                                            .child(host.config.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(size::sm())
+                                            .text_color(p.muted)
+                                            .child(match &host.config.endpoint {
+                                                // Its pass-through address says
+                                                // nothing the reader can use.
+                                                Some(endpoint)
+                                                    if (reef.as_ref()).is_some_and(|r| {
+                                                        r.link.passes(endpoint)
+                                                    }) =>
+                                                {
+                                                    "through Reef".to_string()
+                                                }
+                                                Some(endpoint) => endpoint.clone(),
+                                                None => "no address".into(),
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(size::sm())
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(detail),
+                            )
+                            .when_some(link_line, |col, (text, warn)| {
+                                col.child(
+                                    div()
+                                        .text_size(size::sm())
+                                        .text_color(if warn { p.status_warning } else { p.muted })
+                                        .truncate()
+                                        .child(text),
+                                )
+                            })
+                            .when(!clis.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(12.))
+                                        .text_size(size::sm())
+                                        .children(clis.iter().map(|row| {
+                                            let mut text = format!(
+                                                "{} {}",
+                                                row.label,
+                                                row.version.as_deref().unwrap_or("?")
+                                            );
+                                            if let Some(kind) = row
+                                                .install_kind
+                                                .as_deref()
+                                                .filter(|k| *k != "unknown")
+                                            {
+                                                text.push_str(&format!(" \u{b7} {kind}"));
+                                            }
+                                            if row.behind {
+                                                text.push_str(" \u{b7} behind");
+                                            }
+                                            div()
+                                                .text_color(if row.behind {
+                                                    p.status_warning
+                                                } else {
+                                                    p.muted
+                                                })
+                                                .child(text)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .gap(px(2.))
+                            .child(
+                                Button::new(SharedString::from(format!("reconnect-{i}")))
+                                    .label("Reconnect")
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        core.store.update(cx, |store, _| store.reconnect(&name));
+                                    }),
+                            )
+                            .child({
+                                let restart_id = restart_id.clone();
+                                Button::new(SharedString::from(format!("restart-{i}")))
+                                    .label("Restart")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(!online)
+                                    .tooltip(if online {
+                                        "Restart its daemon: running turns are interrupted"
+                                    } else {
+                                        "Not connected"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.restart(&restart_id, false, cx)
+                                    }))
+                            })
+                            .when(reef.is_none(), |row| {
+                                row.child({
+                                    let remove = host.id().clone();
+                                    Button::new(SharedString::from(format!("remove-{i}")))
+                                        .label("Remove")
+                                        .ghost()
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            let hosts: Vec<HostConfig> = core_remove
+                                                .store
+                                                .read(cx)
+                                                .fleet
+                                                .hosts
+                                                .iter()
+                                                .map(|h| h.config.clone())
+                                                .filter(|h| h.id != remove)
+                                                .collect();
+                                            core_remove
+                                                .store
+                                                .update(cx, |store, cx| store.set_hosts(hosts, cx));
+                                        })
+                                })
+                            }),
+                    );
+                // Restart while agents run: say what it interrupts, and ask.
+                let confirm = asking.map(|running| {
+                    let agents = if running == 1 { "agent" } else { "agents" };
+                    div()
+                        .ml(px(18.))
+                        .mt(px(8.))
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.surface0)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(size::sm())
+                                .text_color(p.status_warning)
+                                .child(format!(
+                                    "{running} {agents} mid-turn here. Restarting interrupts them; they stay, and pick up when sent a prompt."
+                                )),
+                        )
+                        .child({
+                            let id = restart_id.clone();
+                            Button::new(SharedString::from(format!("restart-anyway-{i}")))
+                                .label("Restart")
+                                .danger()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.restart(&id, true, cx)
+                                }))
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("restart-cancel-{i}")))
+                                .label("Cancel")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirming = None;
+                                    cx.notify();
+                                })),
+                        )
+                });
+                list = list.child(
+                    div()
+                        .p(px(12.))
+                        .when(i > 0, |d| d.border_t_1().border_color(p.border))
+                        .child(row)
+                        .children(confirm),
+                );
+            }
         }
         // In reef mode the list is Reef's: say whose, and how the last ask went.
         let intro = match &reef {
@@ -460,9 +1182,25 @@ impl Render for HostsPane {
                 );
                 match &reef.error {
                     Some(error) => format!("Hosts come from Reef at {}, which did not answer: {error}. These are the hosts it gave last ({synced}).", reef.url),
-                    None => format!("Hosts come from Reef at {} (last asked {synced}). Add or remove them there.", reef.url),
+                    None => format!("Hosts come from Reef at {} (last asked {synced}). Changes here update Reef's hosts.json.", reef.url),
                 }
             }
+        };
+        let list_error = self
+            .error
+            .as_ref()
+            .filter(|(where_, _)| *where_ == HostErrorAt::List)
+            .map(|(_, msg)| msg.clone());
+        let add_error = self
+            .error
+            .as_ref()
+            .filter(|(where_, _)| *where_ == HostErrorAt::Add)
+            .map(|(_, msg)| msg.clone());
+        let show_add = reef.is_none() || can_edit_reef;
+        let add_hint = if reef.is_some() {
+            "Reef connects to the host from its own machine and saves it to hosts.json."
+        } else {
+            "A name already listed is replaced, its password with it."
         };
         let header = pane_header("hosts", "server", "Hosts", &self.core);
         self.keep_link_fresh(cx);
@@ -477,17 +1215,31 @@ impl Render for HostsPane {
                 .flex_col()
                 .gap(px(12.))
                 .child(div().text_size(size::sm()).text_color(p.muted).child(intro))
+                .when_some(list_error, |page, error| {
+                    page.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(p.surface1)
+                            .border_1()
+                            .border_color(p.status_warning)
+                            .text_size(size::sm())
+                            .text_color(p.status_warning)
+                            .child(error),
+                    )
+                })
                 .child(list)
-                .when(reef.is_none(), |page| {
+                .when(show_add, |page| {
                     page.child(
                         card()
                             .p(px(16.))
                             .gap(px(8.))
                             .child(div().text_color(p.foreground).child("Add host"))
                             .child(
-                                div().text_size(size::sm()).text_color(p.muted).child(
-                                    "A name already listed is replaced, its password with it.",
-                                ),
+                                div()
+                                    .text_size(size::sm())
+                                    .text_color(p.muted)
+                                    .child(add_hint),
                             )
                             .child(
                                 div()
@@ -503,12 +1255,13 @@ impl Render for HostsPane {
                                             .label("Add")
                                             .primary()
                                             .small()
+                                            .loading(self.busy)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add(window, cx)
                                             })),
                                     ),
                             )
-                            .when_some(self.error.clone(), |card, error| {
+                            .when_some(add_error, |card, error| {
                                 card.child(
                                     div()
                                         .text_size(size::sm())
@@ -937,7 +1690,6 @@ pub struct SettingsPane {
     column_gap: Entity<SliderState>,
     /// Extension settings as last read or saved, by key, and why the last
     /// change of one was refused.
-    extension_values: std::collections::HashMap<&'static str, Option<String>>,
     extension_errors: std::collections::HashMap<&'static str, String>,
     /// The pane's scroll, to bring a section into view ([`SettingsAt`]).
     scroll: gpui_kit::gpui::ScrollHandle,
@@ -1020,7 +1772,6 @@ impl SettingsPane {
             border_color,
             notification_seconds,
             column_gap,
-            extension_values: Default::default(),
             extension_errors: Default::default(),
             scroll: Default::default(),
         }
@@ -1029,18 +1780,37 @@ impl SettingsPane {
     /// The Extensions card: each extension setting with its value and a
     /// Change button; none when no extension offers one.
     fn extensions_card(&mut self, cx: &mut Context<Self>) -> Option<gpui_kit::gpui::Div> {
-        let settings = self.core.extensions.read(cx).settings.clone();
-        if settings.is_empty() {
+        let toggles = self.core.extensions.read(cx).toggles.clone();
+        // What a filter hides, and where an extension's service is, may be
+        // among them.
+        let settings = match self.core.store.read(cx).filter() {
+            Some(_) => Vec::new(),
+            None => self.core.extensions.read(cx).settings.clone(),
+        };
+        if settings.is_empty() && toggles.is_empty() {
             return None;
         }
         let p = palette();
         let pane = cx.entity().downgrade();
         let mut extensions = card();
+        for toggle in toggles {
+            let pane = pane.clone();
+            let switch = Switch::new(toggle.id)
+                .accessibility_label(toggle.title.clone())
+                .checked((toggle.on)())
+                .on_click(move |on: &bool, _, cx| {
+                    (toggle.set)(*on, cx);
+                    let _ = pane.update(cx, |_, cx| cx.notify());
+                });
+            extensions = extensions.child(preference_row(toggle.title, toggle.description, switch));
+        }
+        // Read each time: an extension may change its own.
+        let values = crate::app::config::integrations();
         for setting in settings {
             let key = setting.key;
-            let value = (self.extension_values.entry(key))
-                .or_insert_with(|| crate::app::config::integration(key))
-                .clone();
+            let value = (values.get(key))
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             let shown = value.clone().unwrap_or_else(|| setting.empty.to_string());
             let set = value.is_some();
             let error = self.extension_errors.get(key).cloned();
@@ -1064,8 +1834,7 @@ impl SettingsPane {
                                 }
                                 let _ = pane.update(cx, |pane, cx| {
                                     match saved {
-                                        Ok(kept) => {
-                                            pane.extension_values.insert(key, kept);
+                                        Ok(_) => {
                                             pane.extension_errors.remove(key);
                                         }
                                         Err(error) => {
@@ -1476,6 +2245,19 @@ struct HistoryRow {
     host: HostId,
     agent: fleet::Agent,
     workspace_name: String,
+    project_name: String,
+}
+
+fn sort_history_rows(rows: &mut [HistoryRow], query: &str) {
+    let terms = fleet::state_list::grep_terms(query);
+    rows.sort_by(|a, b| {
+        fleet::state_list::name_match_tier(&a.agent.display_title(), &terms)
+            .cmp(&fleet::state_list::name_match_tier(
+                &b.agent.display_title(),
+                &terms,
+            ))
+            .then_with(|| b.agent.activity_at().cmp(&a.agent.activity_at()))
+    });
 }
 
 /// Every host's agent history, merged newest first. Opening an archived
@@ -1501,6 +2283,14 @@ impl HistoryScreen {
                 }
             },
         )
+        .detach();
+        let mut filtered = core.store.read(cx).filter_revision;
+        cx.observe(&core.store, move |_, store, cx| {
+            let revision = store.read(cx).filter_revision;
+            if std::mem::replace(&mut filtered, revision) != revision {
+                cx.notify();
+            }
+        })
         .detach();
         let mut this = Self {
             core,
@@ -1539,6 +2329,7 @@ impl HistoryScreen {
                 message["search"] = json!(query);
             }
             let task = self.core.store.read(cx).request(&host, message, cx);
+            let query = query.clone();
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 let result = task.await;
                 let _ = this.update(cx, |this, cx| {
@@ -1554,15 +2345,19 @@ impl HistoryScreen {
                                     .or(entry["project"]["projectName"].as_str())
                                     .unwrap_or_default()
                                     .to_string();
+                                let project_name = entry["project"]["projectName"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string();
                                 this.rows.push(HistoryRow {
                                     host: host.clone(),
                                     agent,
                                     workspace_name,
+                                    project_name,
                                 });
                             }
                         }
-                        this.rows
-                            .sort_by(|a, b| b.agent.activity_at().cmp(&a.agent.activity_at()));
+                        sort_history_rows(&mut this.rows, &query);
                     }
                     cx.notify();
                 });
@@ -1615,6 +2410,10 @@ impl Render for HistoryScreen {
             .flex()
             .flex_col();
         for (i, row) in self.rows.clone().into_iter().enumerate() {
+            let places = [row.workspace_name.as_str(), row.project_name.as_str()];
+            if !(self.core.store.read(cx)).shows(&row.host, &row.agent, &places) {
+                continue;
+            }
             let archived = row.agent.archived_at.is_some();
             let subtitle = [
                 multi.then(|| {
@@ -1724,5 +2523,43 @@ impl Render for HistoryScreen {
                     ),
             )
             .child(list)
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn row(id: &str, title: &str, updated_at: &str) -> HistoryRow {
+        let agent = fleet::Agent::from_value(json!({
+            "id": id,
+            "title": title,
+            "updatedAt": updated_at,
+        }))
+        .unwrap();
+        HistoryRow {
+            host: HostId::new("box-a"),
+            agent,
+            workspace_name: "shop".into(),
+            project_name: "shop".into(),
+        }
+    }
+
+    #[test]
+    fn history_screen_ranks_name_matches_first_and_keeps_recency_within_tiers() {
+        let mut rows = vec![
+            row("a1", "notes", "2026-10-10T00:00:00Z"),
+            row("a2", "worker-old", "2026-10-05T00:00:00Z"),
+            row("a3", "worker-new", "2026-10-08T00:00:00Z"),
+            row("a4", "other", "2026-10-07T00:00:00Z"),
+        ];
+        sort_history_rows(&mut rows, "worker");
+        let ids: Vec<&str> = rows.iter().map(|r| r.agent.id.as_str()).collect();
+        assert_eq!(ids, ["a3", "a2", "a1", "a4"]);
+
+        // Empty query keeps pure recency order.
+        sort_history_rows(&mut rows, "");
+        let ids: Vec<&str> = rows.iter().map(|r| r.agent.id.as_str()).collect();
+        assert_eq!(ids, ["a1", "a3", "a4", "a2"]);
     }
 }

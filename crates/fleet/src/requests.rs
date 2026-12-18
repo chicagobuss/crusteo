@@ -122,8 +122,10 @@ pub fn rename_workspace(workspace_id: &str, title: Option<&str>) -> Value {
     json!({ "type": "workspace.title.set.request", "workspaceId": workspace_id, "title": title })
 }
 
-pub fn archive_workspace(workspace_id: &str) -> Value {
-    json!({ "type": "archive_workspace_request", "workspaceId": workspace_id })
+/// `force`: even if its worktree has uncommitted changes, which go with it. A
+/// host otherwise keeps the worktree and says so (`directoryLeftBehind`).
+pub fn archive_workspace(workspace_id: &str, force: bool) -> Value {
+    json!({ "type": "archive_workspace_request", "workspaceId": workspace_id, "force": force })
 }
 
 pub fn clear_attention(workspace_id: &str) -> Value {

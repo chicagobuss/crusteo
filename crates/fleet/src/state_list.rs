@@ -124,6 +124,38 @@ pub fn grep_matches(text: &str, terms: &[String]) -> bool {
     terms.iter().all(|term| text.contains(term.as_str()))
 }
 
+/// How closely an agent's name matches lowercased grep `terms`:
+/// `0` when every term appears in `title`, `1` when at least one does (e.g.
+/// `host name`), and `2` when none do.
+pub fn name_match_tier(title: &str, terms: &[String]) -> u8 {
+    if terms.is_empty() {
+        return 2;
+    }
+    let lower = title.to_lowercase();
+    let hits = terms
+        .iter()
+        .filter(|term| lower.contains(term.as_str()))
+        .count();
+    if hits == terms.len() {
+        0
+    } else if hits > 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Orders `rows` by `order`, then lifts agent-name matches ahead of other
+/// matches while preserving `order` within each tier.
+pub fn sort_for_grep(rows: &mut [StateRow], order: Sort, terms: &[String]) {
+    if order != Sort::Recent {
+        sort(rows, order);
+    }
+    if !terms.is_empty() {
+        rows.sort_by_key(|row| name_match_tier(&row.title, terms));
+    }
+}
+
 impl StateRow {
     /// What a grep looks through, beside the host's name and a reply read
     /// later: its name, place, tool and model, state, labels, what it waits
@@ -595,5 +627,100 @@ mod tests {
         asking.pending_permissions.clear();
         assert_eq!(ask(&asking), "Needs permission");
         assert_eq!(error(&asking), None);
+    }
+
+    #[test]
+    fn grep_ranks_agent_names_first_and_keeps_active_sort_within_each_tier() {
+        let mut a = Fleet::new([
+            HostConfig {
+                id: HostId::new("box-a"),
+                name: "box-a".into(),
+                endpoint: None,
+                password: None,
+                disabled: false,
+            },
+            HostConfig {
+                id: HostId::new("box-b"),
+                name: "box-b".into(),
+                endpoint: None,
+                password: None,
+                disabled: false,
+            },
+        ]);
+        let insert = |fleet: &mut Fleet, host: &str, value: serde_json::Value| {
+            let ag = Agent::from_value(value).unwrap();
+            let dir = &mut fleet.host_mut(&HostId::new(host)).unwrap().directory;
+            dir.agents.insert(ag.id.clone(), ag);
+        };
+        // Body-only match, most recently active.
+        insert(
+            &mut a,
+            "box-a",
+            agent(
+                "unrelated",
+                "2026-10-10T00:00:00Z",
+                json!({"lastReplyPreview": "discussed worker on box-b"}),
+            ),
+        );
+        // Full-name matches, older than the body-only match.
+        insert(
+            &mut a,
+            "box-a",
+            agent(
+                "zeta-worker",
+                "2026-10-08T00:00:00Z",
+                json!({"status": "idle"}),
+            ),
+        );
+        insert(
+            &mut a,
+            "box-b",
+            agent(
+                "alpha-worker",
+                "2026-10-06T00:00:00Z",
+                json!({"status": "error"}),
+            ),
+        );
+        // Another body-only match, even older.
+        insert(
+            &mut a,
+            "box-b",
+            agent(
+                "other",
+                "2026-10-05T00:00:00Z",
+                json!({"lastReplyPreview": "mentioned worker"}),
+            ),
+        );
+
+        // Single-word query: name matches ahead of fresher reply matches,
+        // preserving Recent within each tier.
+        let terms = grep_terms("worker");
+        let mut recent = rows(&a, None, false);
+        recent.retain(|r| grep_matches(&format!("{}\n{}", r.grep_text(), r.host), &terms));
+        sort_for_grep(&mut recent, Sort::Recent, &terms);
+        let ids: Vec<&str> = recent.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids, ["zeta-worker", "alpha-worker", "unrelated", "other"]);
+
+        // Name A-Z sort is kept inside each tier.
+        let mut by_name = rows(&a, None, false);
+        by_name.retain(|r| grep_matches(&format!("{}\n{}", r.grep_text(), r.host), &terms));
+        sort_for_grep(&mut by_name, Sort::Name, &terms);
+        let ids: Vec<&str> = by_name.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids, ["alpha-worker", "zeta-worker", "other", "unrelated"]);
+
+        // NeedsYou sort is kept inside the name tier (error beats idle).
+        let mut by_needs = rows(&a, None, false);
+        by_needs.retain(|r| grep_matches(&format!("{}\n{}", r.grep_text(), r.host), &terms));
+        sort_for_grep(&mut by_needs, Sort::NeedsYou, &terms);
+        let ids: Vec<&str> = by_needs.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids, ["alpha-worker", "zeta-worker", "unrelated", "other"]);
+
+        // Multi-word host + name: partial-name match beats body-only match.
+        let multi = grep_terms("box-b worker");
+        let mut host_and_name = rows(&a, None, false);
+        host_and_name.retain(|r| grep_matches(&format!("{}\n{}", r.grep_text(), r.host), &multi));
+        sort_for_grep(&mut host_and_name, Sort::Recent, &multi);
+        let ids: Vec<&str> = host_and_name.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids, ["alpha-worker", "unrelated", "other"]);
     }
 }

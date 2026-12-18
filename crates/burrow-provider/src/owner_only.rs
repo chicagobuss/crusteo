@@ -102,6 +102,30 @@ pub fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
     result
 }
 
+/// Makes the folder `path`, or makes one that is there, its owner's alone
+/// (mode 700 on Unix): for what agents and people wrote, whatever wrote it.
+pub fn folder(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// `name` in the system's temporary folder, its owner's alone, and no other
+/// user's: that folder is shared on Unix.
+pub fn temp_folder(name: &str) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(unix)]
+    let name = &format!("{name}-{}", current_uid().unwrap_or_default());
+    let path = std::env::temp_dir().join(name);
+    folder(&path)?;
+    Ok(path)
+}
+
 /// Whether two environment variable names are one variable: the same, and
 /// on Windows, where names are not case-sensitive, the same in any case.
 pub fn same_env_key(a: &str, b: &str) -> bool {
@@ -139,6 +163,20 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
             assert!(read(&file).unwrap_err().contains("chmod 600"));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_others_could_read_is_closed_to_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = std::env::temp_dir().join(format!("burrow-folder-{}", std::process::id()));
+        folder(&dir.join("new")).unwrap();
+        assert_eq!(mode(&dir.join("new")), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        folder(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

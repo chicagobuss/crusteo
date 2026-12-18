@@ -77,6 +77,9 @@ impl ReefLink {
         })?;
         let mut hosts = Vec::new();
         for entry in list {
+            if entry["disabled"].as_bool() == Some(true) {
+                continue;
+            }
             let (Some(id), Some(name)) = (entry["id"].as_str(), entry["name"].as_str()) else {
                 continue;
             };
@@ -86,15 +89,59 @@ impl ReefLink {
                 endpoint: Some(format!("{base}{relay}{}/ws", encode(id))),
                 // Reef adds the daemon's password; the desktop sends its token.
                 password: None,
+                disabled: false,
             });
         }
         Ok(hosts)
     }
+
+    /// Every host in Reef's `/api/hosts` answer, including paused ones, with
+    /// the upstream address Reef dials.
+    pub fn reef_hosts(&self, answer: &Value) -> Vec<ReefHost> {
+        answer["hosts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let (Some(id), Some(name)) = (entry["id"].as_str(), entry["name"].as_str()) else {
+                    return None;
+                };
+                Some(ReefHost {
+                    id: HostId::new(id),
+                    name: name.to_string(),
+                    endpoint: entry["endpoint"].as_str().map(str::to_string),
+                    has_password: entry["password"].as_bool().unwrap_or(false),
+                    disabled: entry["disabled"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect()
+    }
+}
+
+/// One host as Reef keeps it in `hosts.json`, including paused hosts that
+/// Reef does not connect to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReefHost {
+    pub id: HostId,
+    pub name: String,
+    /// The address Reef dials (`host:port` or `ssh://...`), not the relay URL.
+    pub endpoint: Option<String>,
+    pub has_password: bool,
+    pub disabled: bool,
+}
+
+/// Active relay hosts, Reef's full configured host list, and link health.
+#[derive(Debug)]
+pub struct HostList {
+    pub hosts: Vec<HostConfig>,
+    pub reef_hosts: Vec<ReefHost>,
+    pub links: HashMap<HostId, LinkHealth>,
 }
 
 /// Hosts, the link health Reef reported for them, and the label catalog.
 pub struct Fetched {
     pub hosts: Vec<HostConfig>,
+    pub reef_hosts: Vec<ReefHost>,
     pub links: HashMap<HostId, LinkHealth>,
     pub labels: Catalog,
 }
@@ -105,12 +152,42 @@ impl ReefLink {
     pub fn fetch(&self) -> Result<Fetched, String> {
         let answer = self.call("hosts", None)?;
         let hosts = self.hosts(&answer)?;
+        let reef_hosts = self.reef_hosts(&answer);
         let links = host_links(&answer);
         let labels = catalog(&self.call("labels", None)?)?;
         Ok(Fetched {
             hosts,
+            reef_hosts,
             links,
             labels,
+        })
+    }
+
+    /// Adds, updates or removes a host at Reef (`POST /api/hosts`), and
+    /// answers the updated host list and link health. Blocks.
+    pub fn edit_hosts(&self, edit: &Value) -> Result<HostList, String> {
+        let (status, text) = self.call_raw("hosts", Some(edit))?;
+        if status == 404 {
+            return Err("This Reef is too old to edit hosts from here: upgrade it".into());
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Reef at {} answered {status}", self.url));
+        }
+        let answer: Value =
+            serde_json::from_str(&text).map_err(|error| format!("Reef's hosts: {error}"))?;
+        if answer["ok"] != true {
+            let error = answer["error"]
+                .as_str()
+                .unwrap_or("Reef refused the host change");
+            return Err(error.to_string());
+        }
+        let hosts = self.hosts(&answer)?;
+        let reef_hosts = self.reef_hosts(&answer);
+        let links = host_links(&answer);
+        Ok(HostList {
+            hosts,
+            reef_hosts,
+            links,
         })
     }
 
@@ -134,10 +211,28 @@ impl ReefLink {
         self.call("settings", edit)
     }
 
-    /// `GET /api/<path>`, or a POST of `body`, as JSON. The token goes in an
-    /// `Authorization: Bearer` header, where a log of requests does not keep
-    /// it.
-    fn call(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    /// What an agent no host lists any more was called, by its id or the
+    /// start of it; none for one Reef has no record of. Blocks.
+    pub fn recorded_name(&self, key: &str) -> Result<Option<String>, String> {
+        let path = format!("agents/{}", encode(key));
+        match self.call_raw(&path, None)? {
+            (404, _) => Ok(None),
+            (200, text) => {
+                let found: Value = serde_json::from_str(&text)
+                    .map_err(|error| format!("Reef's {path}: {error}"))?;
+                Ok(found["title"].as_str().map(str::to_string))
+            }
+            (status, _) => Err(format!("Reef at {} answered {status}", self.url)),
+        }
+    }
+
+    /// What an extension of Reef's called `name` answers
+    /// (`/api/extensions/<name>`), after `edit` if one is given. Blocks.
+    pub fn extension(&self, name: &str, edit: Option<&Value>) -> Result<Value, String> {
+        self.call(&format!("extensions/{name}"), edit)
+    }
+
+    fn call_raw(&self, path: &str, body: Option<&Value>) -> Result<(u16, String), String> {
         let url = format!("{}/api/{path}", self.url.trim_end_matches('/'));
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(8)))
@@ -150,6 +245,14 @@ impl ReefLink {
         let status = response.status().as_u16();
         let text = (response.body_mut().read_to_string())
             .map_err(|error| format!("Reef at {}: {error}", self.url))?;
+        Ok((status, text))
+    }
+
+    /// `GET /api/<path>`, or a POST of `body`, as JSON. The token goes in an
+    /// `Authorization: Bearer` header, where a log of requests does not keep
+    /// it.
+    fn call(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let (status, text) = self.call_raw(path, body)?;
         if !(200..300).contains(&status) {
             return Err(format!("Reef at {} answered {status}", self.url));
         }
@@ -425,5 +528,77 @@ mod tests {
             ..Default::default()
         };
         assert!(broken.call("hosts", None).unwrap_err().contains("500"));
+    }
+
+    #[test]
+    fn disabled_hosts_are_kept_for_the_hosts_pane_and_skipped_for_relay() {
+        let answer = json!({"reef": "0.3.1", "relay": "/daemon/", "hosts": [
+            {"id": "devbox", "name": "devbox", "endpoint": "192.0.2.20:6767", "password": true},
+            {"id": "sleepy", "name": "sleepy", "endpoint": "ssh://dev@sleepy", "password": false, "disabled": true},
+        ]});
+        let reef = link("http://192.0.2.10:6798");
+        let active = reef.hosts(&answer).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].name, "devbox");
+        let all = reef.reef_hosts(&answer);
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].disabled);
+        assert!(all[0].has_password);
+        assert_eq!(all[0].endpoint.as_deref(), Some("192.0.2.20:6767"));
+        assert!(all[1].disabled);
+        assert!(!all[1].has_password);
+        assert_eq!(all[1].endpoint.as_deref(), Some("ssh://dev@sleepy"));
+    }
+
+    #[test]
+    fn edit_hosts_posts_with_header_and_surfaces_reef_errors() {
+        let (url, seen) = reef_that(|lines| {
+            let right = lines.contains(&"authorization: bearer tok+/=".to_string());
+            match (lines[0].as_str(), right) {
+                ("post /api/hosts http/1.1", true) => (
+                    200,
+                    r#"{"ok": true, "reef": "0.3.1", "relay": "/daemon/", "hosts": [{"id": "box", "name": "box", "endpoint": "192.0.2.20:6767", "disabled": true}]}"#,
+                ),
+                _ => (401, "Unauthorized"),
+            }
+        });
+        let reef = ReefLink {
+            url,
+            token: Some("tok+/=".into()),
+        };
+        let updated = reef
+            .edit_hosts(&json!({"op": "update", "name": "box", "disabled": true}))
+            .unwrap();
+        assert!(updated.hosts.is_empty(), "paused host is not relayed");
+        assert_eq!(updated.reef_hosts.len(), 1);
+        assert!(updated.reef_hosts[0].disabled);
+        assert!(seen.lock().unwrap()[0].1.contains(r#""op":"update""#));
+
+        let (url, _) = reef_that(|_| (404, "Not found"));
+        let old = ReefLink {
+            url,
+            ..Default::default()
+        };
+        assert!(
+            old.edit_hosts(&json!({"op": "remove", "name": "box"}))
+                .unwrap_err()
+                .contains("too old")
+        );
+
+        let (url, _) = reef_that(|_| {
+            (
+                200,
+                r#"{"ok": false, "error": "A host has that name already", "reef": "0.3.1", "relay": "/daemon/", "hosts": []}"#,
+            )
+        });
+        let dup = ReefLink {
+            url,
+            ..Default::default()
+        };
+        assert_eq!(
+            dup.edit_hosts(&json!({"op": "add", "name": "box", "endpoint": "192.0.2.20"}))
+                .unwrap_err(),
+            "A host has that name already"
+        );
     }
 }

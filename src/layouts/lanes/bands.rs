@@ -324,14 +324,14 @@ impl Lanes {
                         .items_center()
                         .gap(px(4.))
                         .pl(if seen_left == band_left {
-                            px(8.)
+                            px(HEADER_PADDING)
                         } else {
                             px(2.)
                         })
                         .pr(if seen_right == band_right {
-                            px(4.)
+                            px(HEADER_PADDING)
                         } else {
-                            px(0.)
+                            px(2.)
                         })
                         .child(dot)
                         .child(

@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use fleet::filter::Filter;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,8 +28,9 @@ pub const FEED_KEY: &str = "source:0";
 
 /// A daemon's reading, keyed as crusteo's daemon extension keys it.
 pub fn host_key(host: &str) -> String {
-    format!("paseo:{host}")
+    format!("{HOST_PREFIX}{host}")
 }
+const HOST_PREFIX: &str = "paseo:";
 
 /// How often the feed is read, as crusteo polls a usage source.
 pub const FEED_EVERY: Duration = Duration::from_secs(60);
@@ -38,8 +40,19 @@ const MAX_BODY: usize = 512 * 1024;
 
 /// Every account's row, as phones get it, keyed by pool. The one that most
 /// needs watching says `tightest: true`, for the page's header gauge.
-pub fn rows(readings: &BTreeMap<String, Reading>, now: i64) -> Vec<(String, Value)> {
-    let merged = merge::merge(readings);
+/// Without what `filter` keeps off.
+pub fn rows(
+    readings: &BTreeMap<String, Reading>,
+    now: i64,
+    filter: Option<&dyn Filter>,
+) -> Vec<(String, Value)> {
+    let merged = match filter {
+        None => merge::merge(readings),
+        Some(filter) => merge::merge_without(readings, |key| {
+            (key.strip_prefix(HOST_PREFIX)).is_some_and(|host| filter.hides_host(host))
+        })
+        .without(|name| filter.hides_account(name)),
+    };
     let rows = view::rows(&merged, now);
     let tightest = view::tightest(&rows).map(|row| row.pool.id.clone());
     rows.iter()
@@ -172,13 +185,62 @@ mod tests {
         let updates: Vec<Value> = serde_json::from_str(&read("reports.json")).unwrap();
         let daemon = usage_source::reports::parse_reports("alpha", &updates, NOW).unwrap();
         readings.insert(host_key("alpha"), daemon);
-        let mut rows: Vec<Value> = rows(&readings, NOW).into_iter().map(|(_, v)| v).collect();
+        #[derive(Debug)]
+        struct HidesAlpha;
+        impl Filter for HidesAlpha {
+            fn hides_host(&self, name: &str) -> bool {
+                name == "alpha"
+            }
+            fn hides_name(&self, _: &str) -> bool {
+                false
+            }
+        }
+        let only_feed = BTreeMap::from([(FEED_KEY.to_string(), readings[FEED_KEY].clone())]);
+        assert_eq!(
+            super::rows(&readings, NOW, Some(&HidesAlpha)),
+            super::rows(&only_feed, NOW, None)
+        );
+        let mut rows: Vec<Value> = rows(&readings, NOW, None)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
         // Which is tightest is Reef's addition for its header gauge.
         let tightest: Vec<bool> = (rows.iter_mut())
             .map(|row| row.as_object_mut().unwrap().remove("tightest") == Some(json!(true)))
             .collect();
         assert_eq!(tightest.iter().filter(|t| **t).count(), 1);
         let pinned: Value = serde_json::from_str(&read("rows.json")).unwrap();
+        assert_eq!(Value::Array(rows), pinned);
+    }
+
+    #[test]
+    fn the_reef_agrees_with_crusteo_when_the_feed_serves_pace() {
+        const NOW: i64 = 1_800_000_000;
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../usage-source/tests/fixtures/agreement"
+        );
+        let read = |name: &str| std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let mut readings = BTreeMap::new();
+        let snapshot = usage_source::feed::parse_usage(&read("served_feed.json")).unwrap();
+        readings.insert(
+            FEED_KEY.to_string(),
+            Reading {
+                snapshot,
+                eligibility: Vec::new(),
+            },
+        );
+        let updates: Vec<Value> = serde_json::from_str(&read("reports.json")).unwrap();
+        let daemon = usage_source::reports::parse_reports("alpha", &updates, NOW).unwrap();
+        readings.insert(host_key("alpha"), daemon);
+        let mut rows: Vec<Value> = rows(&readings, NOW, None)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("tightest");
+        }
+        let pinned: Value = serde_json::from_str(&read("served_rows.json")).unwrap();
         assert_eq!(Value::Array(rows), pinned);
     }
 }

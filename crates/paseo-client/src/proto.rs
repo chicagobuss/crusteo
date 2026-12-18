@@ -44,6 +44,7 @@ pub fn capabilities() -> Value {
         // agent's send is not turned into a queue entry (Paseo 0.19.1's
         // COMPAT rule only applies to clients without it).
         cap::AGENT_ACTIVE_TURN_BEHAVIORS,
+        cap::WORKSPACE_WAITING_STATUS,
     ];
     Value::Object(
         advertised
@@ -385,6 +386,13 @@ impl Agent {
         self.provider.split('/').next().unwrap_or(&self.provider)
     }
 
+    /// Whether a message sent mid-turn can join the turn. Where it cannot,
+    /// steering stops the turn and starts another with the message. A daemon
+    /// from before Paseo 0.21 does not say, and is taken to steer.
+    pub fn can_steer(&self) -> bool {
+        self.raw["capabilities"]["supportsActiveTurnSteering"] != false
+    }
+
     /// The provider's own session id, which its CLI resumes from.
     pub fn session_id(&self) -> Option<&str> {
         let persistence = &self.raw["persistence"];
@@ -434,6 +442,16 @@ impl Agent {
         (max > 0.).then(|| (used / max * 100.).clamp(0., 100.))
     }
 
+    /// How many things it started and still waits to hear from: the daemon's
+    /// `waitingOn` (Paseo 0.21), or from an older one its background work.
+    pub fn waiting_on(&self) -> u64 {
+        let work = &self.raw["backgroundWork"];
+        (self.raw["waitingOn"].as_u64())
+            .or_else(|| work["runningCount"].as_u64())
+            .or_else(|| work["count"].as_u64())
+            .unwrap_or(0)
+    }
+
     pub fn bucket(&self) -> Bucket {
         let reason = self.attention_reason.as_deref();
         if !self.pending_permissions.is_empty() || reason == Some("permission") {
@@ -442,6 +460,8 @@ impl Agent {
             Bucket::Failed
         } else if self.status == "running" || self.turn_open() {
             Bucket::Running
+        } else if self.waiting_on() > 0 {
+            Bucket::Waiting
         } else if self.requires_attention {
             Bucket::Attention
         } else {
@@ -498,6 +518,16 @@ mod tests {
     }
 
     #[test]
+    fn only_an_agent_said_not_to_steer_cannot() {
+        let agent = |capabilities: Value| {
+            Agent::from_value(json!({"id": "a", "capabilities": capabilities})).unwrap()
+        };
+        assert!(!agent(json!({"supportsActiveTurnSteering": false})).can_steer());
+        assert!(agent(json!({"supportsActiveTurnSteering": true})).can_steer());
+        assert!(agent(json!({})).can_steer() && agent(Value::Null).can_steer());
+    }
+
+    #[test]
     fn advertised_capabilities_are_the_paseo_app_set() {
         let expected = json!({
             "hello_rejection": true, "owned_subscriptions": true, "all_providers": true,
@@ -509,6 +539,7 @@ mod tests {
             "timeline_notifications": true, "plugin_timeline_items": true,
             "workspace_setup_blocked": true, "explicit_event_subscriptions": true,
             "timeline_provider_switches": true, "agent_active_turn_behaviors": true,
+            "workspace_waiting_status": true,
         });
         assert_eq!(capabilities(), expected);
     }
@@ -545,6 +576,23 @@ mod tests {
         let agent =
             Agent::from_value(json!({"id":"a","status":"idle","requiresAttention":true})).unwrap();
         assert_eq!(agent.bucket(), Bucket::Attention);
+        let waits = |mut value: Value| {
+            value["id"] = "a".into();
+            value["status"] = "idle".into();
+            value["requiresAttention"] = true.into();
+            Agent::from_value(value).unwrap().bucket()
+        };
+        assert_eq!(waits(json!({"waitingOn": 2})), Bucket::Waiting);
+        // A daemon older than Paseo 0.21 says only its background work, of
+        // which heartbeats are not running.
+        assert_eq!(
+            waits(json!({"backgroundWork": {"count": 1}})),
+            Bucket::Waiting
+        );
+        let heartbeats = json!({"backgroundWork": {"count": 1, "runningCount": 0}});
+        assert_eq!(waits(heartbeats), Bucket::Attention);
+        let settled = json!({"waitingOn": 0, "backgroundWork": {"count": 1}});
+        assert_eq!(waits(settled), Bucket::Attention);
     }
 
     #[test]

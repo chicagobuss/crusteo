@@ -198,11 +198,17 @@ async fn recheck_announcing(
                     info!(provider = id, was = ?entry.stamp, now, "its CLI changed; finding it again");
                 }
                 match blocking(&entry.discovery, true).await.1 {
-                    Some(provider) => daemon.agents.register(provider),
-                    None => warn!(
-                        provider = id,
-                        "could not find it again; still offering what it had"
-                    ),
+                    Some(provider) if changed => daemon.agents.register(provider),
+                    Some(provider) => daemon.agents.refresh(provider),
+                    None => {
+                        warn!(
+                            provider = id,
+                            "could not find it again; still offering what it had"
+                        );
+                        // Its stamp stays the old one: the next check looks
+                        // again, and an upgrade is still one then.
+                        continue;
+                    }
                 }
             }
         }

@@ -44,6 +44,9 @@ pub struct ClientShape {
     /// The client reads `provider_switch` timeline items
     /// (`timeline_provider_switches`, Paseo 0.18): without it, none are sent.
     pub provider_switches: bool,
+    /// The client knows the workspace status `waiting`
+    /// (`workspace_waiting_status`, Paseo 0.21).
+    pub waiting_status: bool,
 }
 
 /// The kinds this module answers.
@@ -1246,7 +1249,7 @@ async fn create_with_git(daemon: &Arc<Daemon>, request: Create) -> Result<AgentS
         (Ok(agent), None) => Ok(agent),
         (Err(error), Some((made, _))) => {
             if let Err(cleanup) =
-                workspace_requests::archive_workspace(daemon, &made.workspace_id).await
+                workspace_requests::archive_workspace(daemon, &made.workspace_id, false).await
             {
                 warn!(%cleanup, "the worktree made for a failed agent was not cleaned up");
             }

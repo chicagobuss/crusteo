@@ -11,6 +11,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use fleet::HostId;
+use fleet::filter::Filter;
 use gpui_kit::gpui::Context;
 pub use usage_source::Reading;
 use usage_source::{Eligibility, UsageSnapshot};
@@ -30,6 +32,9 @@ pub struct Usage {
     /// By source: `"source:<n>"` for polled ones, any other key for the
     /// rest.
     readings: BTreeMap<String, Reading>,
+    /// The host each of the daemons' readings is from, by name.
+    hosts: BTreeMap<String, String>,
+    filter: Option<Arc<dyn Filter>>,
 }
 
 impl Usage {
@@ -87,10 +92,42 @@ impl Usage {
         cx.notify();
     }
 
+    /// [`Self::set_reading`] for what the host `id`, shown as `name`, reports.
+    pub fn set_host_reading(
+        &mut self,
+        id: &HostId,
+        name: String,
+        reading: Option<Reading>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("paseo:{id}");
+        self.hosts.insert(key.clone(), name);
+        self.set_reading(&key, reading, cx);
+    }
+
+    /// Leaves out the hosts and accounts `filter` hides.
+    pub fn set_filter(&mut self, filter: Option<&Arc<dyn Filter>>, cx: &mut Context<Self>) {
+        let same = match (&self.filter, filter) {
+            (Some(had), Some(filter)) => Arc::ptr_eq(had, filter),
+            (had, filter) => had.is_none() && filter.is_none(),
+        };
+        if !same {
+            self.filter = filter.cloned();
+            self.merge();
+            cx.notify();
+        }
+    }
+
     /// The readings as one snapshot, by the rules every screen shares
     /// ([`usage_source::merge`]).
     fn merge(&mut self) {
-        let merged = usage_source::merge::merge(&self.readings);
+        let merged = match &self.filter {
+            None => usage_source::merge::merge(&self.readings),
+            Some(filter) => usage_source::merge::merge_without(&self.readings, |key| {
+                (self.hosts.get(key)).is_some_and(|host| filter.hides_host(host))
+            })
+            .without(|name| filter.hides_account(name)),
+        };
         self.snapshot = merged.snapshot;
         self.eligibility = merged.eligibility;
         self.pool_served = merged.pool_served;
@@ -138,6 +175,32 @@ mod tests {
         usage.merge();
         let rows: Vec<serde_json::Value> = usage.rows(NOW).iter().map(|r| r.to_json()).collect();
         let pinned: serde_json::Value = serde_json::from_str(&read("rows.json")).unwrap();
+        assert_eq!(serde_json::Value::Array(rows), pinned);
+    }
+
+    #[test]
+    fn the_gauges_agree_with_reef_when_the_feed_serves_pace() {
+        const NOW: i64 = 1_800_000_000;
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/usage-source/tests/fixtures/agreement"
+        );
+        let read = |name: &str| std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let mut usage = Usage::default();
+        let snapshot = usage_source::feed::parse_usage(&read("served_feed.json")).unwrap();
+        usage.readings.insert(
+            "source:0".into(),
+            Reading {
+                snapshot,
+                eligibility: Vec::new(),
+            },
+        );
+        let updates: Vec<serde_json::Value> = serde_json::from_str(&read("reports.json")).unwrap();
+        let daemon = usage_source::reports::parse_reports("alpha", &updates, NOW).unwrap();
+        usage.readings.insert("paseo:alpha".into(), daemon);
+        usage.merge();
+        let rows: Vec<serde_json::Value> = usage.rows(NOW).iter().map(|r| r.to_json()).collect();
+        let pinned: serde_json::Value = serde_json::from_str(&read("served_rows.json")).unwrap();
         assert_eq!(serde_json::Value::Array(rows), pinned);
     }
 }

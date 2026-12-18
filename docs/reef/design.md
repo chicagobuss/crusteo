@@ -181,6 +181,8 @@ A phone subscribes to views by an id it picks. Each view is either a list or a c
 - `window` moves or grows a list's window and is answered with a fresh snapshot.
 - `resync` asks for a fresh snapshot of any view.
 - A view that cannot open is answered with `{"type": "error", "id": "conv", "code": "not_found"}`.
+- `not_shown` on a conversation means a filter (3.17) keeps its agent off phones, whether it was
+  just asked for or was open: the phone closes it.
 
 ### 3.4 Snapshots, deltas and sequence numbers
 
@@ -362,7 +364,12 @@ turns ends, and not again for five minutes after a read that found nothing.
   (`status`, `error` or `unavailable`, and Paseo's `problem` text) and `served_at` when the kept
   numbers were read, `use_before` a window worth using before it resets (never when stale or
   retained), and `tightest` marks the one row that most needs watching, fresh rows first. Times
-  are unix seconds; the phone counts down itself.
+  are unix seconds; the phone counts down itself. When a usage feed sends its own `pace` on a pool
+  and its windows (`window`, `known`, `time_left_percent`, `elapsed_percent`, `slack`, `ratio`,
+  `dial` in `-1..+1`, `severity` where `"onpace"` maps to `"on_pace"`, and `use_before`), both
+  crusteo and Reef draw those values while the reading is fresh and its windows are unchanged; when
+  `pace` is absent, malformed, stale, retained, or names a window that was dropped, they fall back
+  to the local calculation.
 - Rows are worked out again when a reading lands and every ten seconds, since pace and staleness
   move with the clock; only changes go out, as an ordinary list delta.
 
@@ -402,7 +409,8 @@ A conversation's snapshot:
   `agent.queue.update`, syncs again from its cursor after a missed update or a reconnect, and
   releases the subscription when no phone has the conversation open. `queue_held` says the
   queue waits for the next message after a Stop. `queues` says whether the host keeps one at
-  all; one that does not shows none.
+  all; one that does not shows none. `steers` is false for an agent that cannot take a message
+  mid-turn: sending it one now stops its turn, so the page's button says Interrupt.
 
 **Turns.** A turn starts at a message from the user, or where the agent's turn id changes, so an
 orchestrator's own turns stand apart:
@@ -493,7 +501,7 @@ A message with a `req` gets exactly one `result` with that `req`:
 {"type": "result", "req": "r3", "ok": false, "error": {"code": "not_found", "message": "no such item"}}
 ```
 
-Codes: `unauthorized`, `version`, `bad_request`, `unknown_view`, `not_found`,
+Codes: `unauthorized`, `version`, `bad_request`, `unknown_view`, `not_found`, `not_shown`,
 `too_many_subscriptions`, `upstream` (the daemon refused, failed, timed out, or its host is
 offline), and `not_yet` (reserved for actions a Reef does not serve). Problems with no `req` come as `{"type": "error", "code": ..., "message": ...}`,
 with the view's `id` when they concern one.
@@ -891,6 +899,36 @@ with routing on or off, and routing adds no reach beyond Reef's own (section 7).
 routing on an agent on one host reaches the others without knowing their passwords: turn it on
 for a fleet whose hosts trust each other.
 
+- `GET /api/agents/<id>` (a full id, or at least seven characters of one): the `host`, `id` and last
+  `title` of an agent in the search index, for one no host lists any more. `404` if it has none, the
+  start is of several, or a filter (3.17) is on.
+- A conversation row's `agent` is the one the row names by id, the start of one, or name, on the
+  conversation's host or else on any; `host` is there when it is another host.
+
+### 3.17 An extension and its filter
+
+A binary that links this crate can run Reef with an extension of its own (`reef::cli::run`,
+`reef::extension::Extension`); the `reef` binary has none.
+
+- `GET` and `POST /api/extensions/<name>` (a device token; a browser's `POST` only from Reef's own
+  origin) go to it as JSON, and its answer comes back. `404` for a name Reef does not have, `400`
+  with the reason for an edit it refuses.
+- It may give a filter (`fleet::filter::Filter`): hosts and names to keep off screens. Phones and
+  Find then leave out what it covers (a usage gauge by its account's name), and Ask is off, since its answer is free text. Recording,
+  `agent_routing` and what agents ask through Reef are as they were. `/api/hosts`, `/api/labels`
+  and the pass-through still give a desktop everything: crusteo has the same filter to set
+  (`crusteo::extensions::Extension::filter`).
+- `{"type": "search", "search": {...}}`, as the welcome has it, goes to every phone when a filter
+  comes on or off: Ask is off while one is on.
+- `{"type": "hidden", "at": <ms>}` goes to every phone when something it was shown is hidden, and
+  `welcome` carries the last `at` as `hidden` (null with no filter). A phone that sees a new one
+  drops all it holds and starts over (null only says the filter is off): it may still have rows Reef no longer sends. One that is
+  offline shows what it had until it is back.
+- A filter errs on the side of hiding. An agent whose parent is gone, a Paseo tool call that links
+  to no agent (`list_agents`, say) and queued messages that are not a person's are left out too.
+  Find gives only prompts and replies of agents shown: another agent's message is a tool call of the
+  one it went to.
+
 ## 4. The phone viewer
 
 - **First, a page served by Reef** at `/`: one HTML file with its script, styles and icons
@@ -938,8 +976,8 @@ for a fleet whose hosts trust each other.
   take off, the fleet's other labels to put on, and a new one by name. Archive and Delete ask
   first, in the page's own confirmation sheet rather than the browser's dialog. The composer is one auto-growing line with the send arrow inside it: at a desk Enter
   sends and Shift+Enter is a new line; on a phone (a coarse pointer) Enter is a new line and the
-  arrow sends. While the agent works the arrow queues and a small Steer sends now; queued
-  messages show one line each with Steer and drop. Stop sits beside the working timer.
+  arrow sends. While the agent works the arrow queues and a small Steer sends now (Interrupt,
+  for an agent that cannot be steered); queued messages show one line each with that and drop. Stop sits beside the working timer.
 - **The map**, a board of every agent you move around like a map, drawn differently at each
   distance:
   - *Far:* each lane of the current grouping is a block of small tiles, each split on the

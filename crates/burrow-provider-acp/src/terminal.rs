@@ -79,16 +79,20 @@ fn invocation(command: &str, args: &[String]) -> (String, Vec<String>, bool) {
 }
 
 impl Terminals {
-    /// Whether any terminal has not exited yet.
-    pub fn running(&self) -> bool {
-        self.entries.values().any(|entry| entry.exit.is_none())
+    /// How many terminals have not exited yet.
+    pub fn running(&self) -> u64 {
+        (self.entries.values())
+            .filter(|entry| entry.exit.is_none())
+            .count() as u64
     }
 
-    /// Starts the terminal `params` asks for. Returns its id.
+    /// Starts the terminal `params` asks for, in the agent's environment:
+    /// without `unset`, and with `env`. Returns its id.
     pub fn create(
         &mut self,
         params: &Value,
         default_cwd: &str,
+        unset: &[String],
         env: &[(String, String)],
         events: mpsc::UnboundedSender<Event>,
     ) -> std::io::Result<String> {
@@ -110,6 +114,9 @@ impl Terminals {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        for key in unset {
+            command.env_remove(key);
+        }
         for (key, value) in env {
             command.env(key, value);
         }
@@ -337,10 +344,11 @@ mod tests {
                 &json!({"command": "printf 'hello world'; exit 3", "outputByteLimit": 5}),
                 "/",
                 &[],
+                &[],
                 tx,
             )
             .unwrap();
-        assert!(terminals.running(), "running until it exits");
+        assert_eq!(terminals.running(), 1, "running until it exits");
         assert_eq!(terminals.wait(&id, json!(7)), Wait::Later);
         let answered = loop {
             let event = rx.recv().await.unwrap();
@@ -351,7 +359,7 @@ mod tests {
         };
         assert_eq!(answered[0].0, json!(7));
         assert_eq!(answered[0].1["exitCode"], 3);
-        assert!(!terminals.running());
+        assert_eq!(terminals.running(), 0);
         // The exit is reported after the output, cut to the byte limit.
         let output = terminals.output(&id).unwrap();
         assert_eq!(output["exitStatus"]["exitCode"], 3);
@@ -359,5 +367,21 @@ mod tests {
         assert_eq!(output["truncated"], true);
         assert!(terminals.release(&id));
         assert!(terminals.output(&id).is_none());
+    }
+
+    /// `HOME` stands for what Burrow keeps from agents, its password among
+    /// it: a test cannot safely set a variable of its own process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_gets_no_variable_the_agent_does_not() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut terminals = Terminals::default();
+        assert!(std::env::var_os("HOME").is_some());
+        let command = json!({"command": "printf \"[$HOME]\" $IFS"});
+        let unset = ["HOME".to_string()];
+        let id = terminals.create(&command, "/", &unset, &[], tx).unwrap();
+        terminals.wait(&id, json!(1));
+        while terminals.on_event(rx.recv().await.unwrap()).is_empty() {}
+        assert_eq!(terminals.output(&id).unwrap()["output"], "[]");
     }
 }

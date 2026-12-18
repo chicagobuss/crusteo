@@ -98,10 +98,9 @@ impl Projection {
             self.extend_span(index);
             return index;
         }
-        if let Some(previous) = self.entries.last()
-            && let Some(merged) = merge_text(previous, &entry)
+        if let Some(index) = self.continued_by(&entry)
+            && let Some(merged) = merge_text(&self.entries[index], &entry)
         {
-            let index = self.entries.len() - 1;
             self.entries[index] = merged;
             self.extend_span(index);
             return index;
@@ -128,6 +127,30 @@ impl Projection {
             }),
         }
         index
+    }
+
+    /// The entry `entry` may run on from (`assistantContinuationIndex`): the
+    /// one before it, or, for a chunk of a message with an id, the last one
+    /// before rows that came while the message was streaming: a steer, a
+    /// notice, a plugin's. Never past a tool call: what is said after it
+    /// belongs after it.
+    fn continued_by(&self, entry: &TimelineEntry) -> Option<usize> {
+        let last = self.entries.len().checked_sub(1)?;
+        let named = entry.item["type"] == "assistant_message"
+            && entry.item["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty());
+        let came_between = |entry: &&TimelineEntry| {
+            named
+                && matches!(
+                    entry.item["type"].as_str(),
+                    Some("user_message" | "notification" | "plugin")
+                )
+        };
+        let between = self.entries.iter().rev().take_while(came_between).count();
+        let index = last.checked_sub(between)?;
+        let covered = self.entries[index..].iter().map(|e| e.seq_end).max();
+        (covered? + 1 == entry.seq_start).then_some(index)
     }
 
     /// The span `entry` is in.
@@ -429,16 +452,13 @@ pub fn merge_tool_calls(existing: &Value, incoming: &Value) -> Value {
     Value::Object(merged)
 }
 
-/// `entry` run on from `previous`, the entry before it, when both are
-/// chunks of one assistant message or one reasoning block: adjacent seqs,
-/// one turn, and for an assistant message the same message id when the
-/// later chunk has one.
+/// `entry` run on from `previous` ([`Projection::continued_by`]), when both
+/// are chunks of one assistant message or one reasoning block: of one turn,
+/// and for an assistant message the same message id when the later chunk
+/// has one.
 fn merge_text(previous: &TimelineEntry, entry: &TimelineEntry) -> Option<TimelineEntry> {
     let kind = previous.item["type"].as_str()?;
-    if entry.item["type"] != kind
-        || previous.seq_end + 1 != entry.seq_start
-        || previous.turn_id != entry.turn_id
-    {
+    if entry.item["type"] != kind || previous.turn_id != entry.turn_id {
         return None;
     }
     let text = format!(
@@ -596,6 +616,44 @@ mod tests {
             .map(|e| e.item["text"].as_str().unwrap())
             .collect();
         assert_eq!(texts, ["a", "b", "cd", "e"]);
+    }
+
+    /// Paseo 0.21.5's `timeline-projection.test.ts`: a steer or a notice that
+    /// lands while a reply streams leaves the reply whole.
+    #[test]
+    fn what_lands_mid_reply_does_not_split_it() {
+        let chunk =
+            |chunk: &str| json!({"type": "assistant_message", "text": chunk, "messageId": "m1"});
+        let shown = |items: &[(Value, Option<&str>)]| -> Vec<String> {
+            let projection = Projection::new(&rows(items));
+            let all = projection.tail(1, false, items.len() as u64);
+            assert_eq!(all.entries.len(), projection.entries().len(), "one span");
+            (all.entries.iter())
+                .map(|e| e.item["text"].as_str().unwrap_or("tool").to_string())
+                .collect()
+        };
+        assert_eq!(
+            shown(&[
+                (chunk("Hel"), T),
+                (text("notification", "child finished"), None),
+                (text("user_message", "also"), T),
+                (chunk("lo"), T),
+                (chunk("!"), T),
+            ]),
+            ["Hello!", "child finished", "also"]
+        );
+        let apart = Projection::new(&rows(&[
+            (chunk("before"), T),
+            (tool("c1", "completed"), T),
+            (chunk("after"), T),
+            (text("notification", "n"), None),
+            (text("assistant_message", "no id"), T),
+        ]));
+        assert_eq!(
+            apart.entries().len(),
+            5,
+            "a tool call, or no id, parts them"
+        );
     }
 
     /// Two providers may name tool calls alike: one after a switch is its

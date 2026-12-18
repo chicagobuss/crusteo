@@ -22,6 +22,17 @@ pub struct Merged {
     pub pool_served: HashMap<String, i64>,
 }
 
+impl Merged {
+    /// Without the accounts `hides` keeps off the screen, by label or id.
+    pub fn without(mut self, hides: impl Fn(&str) -> bool) -> Self {
+        if let Some(snapshot) = &mut self.snapshot {
+            (snapshot.pools).retain(|pool| !hides(&pool.account_label) && !hides(&pool.id));
+        }
+        self.snapshot = self.snapshot.filter(|snapshot| !snapshot.pools.is_empty());
+        self
+    }
+}
+
 /// Puts `reading` under `key` in `readings`, or with None takes the
 /// key's away, saying whether that changed anything. Every screen keeps
 /// its sources' readings this way, so that, as in Paseo 0.12:
@@ -64,6 +75,11 @@ fn keep_last_good(reading: &mut Reading, previous: &Reading) {
                 .map_or(previous.snapshot.served_at_unix, |kept| kept.successful_at);
         }
         pool.windows = before.windows.clone();
+        // Kept numbers are retained from an earlier read, so clear served pace.
+        pool.pace = None;
+        for window in &mut pool.windows {
+            window.pace = None;
+        }
         pool.account_label = before.account_label.clone();
         pool.plan = before.plan.clone();
     }
@@ -73,9 +89,16 @@ fn keep_last_good(reading: &mut Reading, previous: &Reading) {
 /// freshest source reporting it, and the newest source's time. An account
 /// whose read failed with no numbers kept has no pool.
 pub fn merge(readings: &BTreeMap<String, Reading>) -> Merged {
+    merge_without(readings, |_| false)
+}
+
+/// [`merge`] without the readings whose key `hides`: an account only they
+/// report has no gauge.
+pub fn merge_without(readings: &BTreeMap<String, Reading>, hides: impl Fn(&str) -> bool) -> Merged {
     // Sources that name accounts first: theirs win when both report one.
-    let (named, rest): (Vec<_>, Vec<_>) =
-        (readings.iter()).partition(|(key, _)| key.starts_with(NAMED_PREFIX));
+    let (named, rest): (Vec<_>, Vec<_>) = (readings.iter())
+        .filter(|(key, _)| !hides(key))
+        .partition(|(key, _)| key.starts_with(NAMED_PREFIX));
     let readings: Vec<&Reading> = (named.into_iter().chain(rest))
         .map(|(_, reading)| reading)
         .collect();

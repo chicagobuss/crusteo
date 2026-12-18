@@ -127,7 +127,7 @@ pub struct Lane {
 }
 
 impl Lane {
-    pub fn bucket_counts(&self) -> [(Bucket, usize); 5] {
+    pub fn bucket_counts(&self) -> [(Bucket, usize); 6] {
         Bucket::GROUP_ORDER.map(|bucket| {
             (
                 bucket,
@@ -1478,13 +1478,13 @@ pub fn lane_path(lane: &Lane) -> Option<Path> {
 
 /// The cards of `lane` other than `open`, as the list under an open card
 /// shows them: those needing the user (a permission, a question, an error)
-/// first, then running ones, then the rest, each group in the lane's own
+/// first, then running and waiting ones, then the rest, each group in the lane's own
 /// order (most recent first).
 pub fn open_lane_order(lane: &Lane, open: &(HostId, String)) -> Vec<usize> {
     use Bucket;
     let group = |bucket: Bucket| match bucket {
         Bucket::NeedsInput | Bucket::Failed => 0,
-        Bucket::Running => 1,
+        Bucket::Running | Bucket::Waiting => 1,
         Bucket::Attention | Bucket::Done => 2,
     };
     let mut order: Vec<usize> = (0..lane.cards.len())

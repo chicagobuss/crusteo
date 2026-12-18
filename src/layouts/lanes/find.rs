@@ -325,9 +325,48 @@ pub(super) struct Indexed {
     items: Vec<(String, String)>,
 }
 
-/// What a card matched: the line to show, and the conversation item when
-/// the match is in one.
-type Found = HashMap<(HostId, String), (String, Option<String>)>;
+/// What a card matched: how well its name matched, the line to show, and the
+/// conversation item when the match is in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CardMatch {
+    /// `0` = all terms in title, `1` = some term in title, `2` = none in title.
+    name_tier: u8,
+    /// `0` = exact, prefix, or separator-boundary match in title, `1` = mid-word.
+    name_quality: u8,
+    snippet: String,
+    item: Option<String>,
+}
+
+type Found = HashMap<(HostId, String), CardMatch>;
+
+/// Within agent-name matches, prefer exact, prefix, or separator-boundary
+/// matches (e.g. `worker` in `box-worker`) over mid-word substrings.
+fn name_quality(title: &str, terms: &[String]) -> u8 {
+    let lower = title.to_lowercase();
+    let at_boundary = terms.iter().any(|term| {
+        if term.is_empty() {
+            return false;
+        }
+        let mut rest = lower.as_str();
+        let mut offset = 0;
+        while let Some(pos) = rest.find(term.as_str()) {
+            let start = offset + pos;
+            if start == 0
+                || lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric())
+            {
+                return true;
+            }
+            let step = pos + term.len();
+            offset += step;
+            rest = &rest[step..];
+        }
+        false
+    });
+    if at_boundary { 0 } else { 1 }
+}
 
 pub(super) fn message_text(kind: &fleet::timeline::ItemKind) -> Option<&str> {
     match kind {
@@ -337,66 +376,217 @@ pub(super) fn message_text(kind: &fleet::timeline::ItemKind) -> Option<&str> {
     }
 }
 
-/// Where a card matches: in its loaded conversation first, which says where
-/// to scroll, else in its title, workspace, host, tool or model.
+/// Pure card matching across multi-word `terms` (lowercased): checks the
+/// card's title, workspace, host name/id, provider, model, and loaded
+/// conversation messages. Every term must appear in metadata or in a loaded
+/// message; agent-name matches are tagged so they rank ahead of other hits.
+fn match_card_terms<'a>(
+    card: &fleet::lanes::LaneCard,
+    host_name: &str,
+    terms: &[String],
+    conversation: Option<&[(String, String)]>,
+    original_text: impl Fn(&str) -> Option<&'a str>,
+) -> Option<CardMatch> {
+    if terms.is_empty() {
+        return None;
+    }
+    let meta = [
+        card.title.as_str(),
+        card.workspace_name.as_str(),
+        host_name,
+        card.host.as_str(),
+        card.provider.as_str(),
+        card.model.as_deref().unwrap_or_default(),
+    ];
+    let meta_lower = meta.join("\n").to_lowercase();
+    let missing_in_meta: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| !meta_lower.contains(term))
+        .collect();
+    let conv_terms: Vec<&str> = if missing_in_meta.is_empty() {
+        terms.iter().map(String::as_str).collect()
+    } else {
+        missing_in_meta.clone()
+    };
+    let in_conversation = conversation.and_then(|items| {
+        let (id, _) = items
+            .iter()
+            .find(|(_, lower)| conv_terms.iter().all(|term| lower.contains(term)))?;
+        let text = original_text(id)?;
+        let at = find_ci(text, conv_terms[0]).unwrap_or(0);
+        Some((snippet(text, at), Some(id.clone())))
+    });
+    if !missing_in_meta.is_empty() && in_conversation.is_none() {
+        return None;
+    }
+    let name_tier = fleet::state_list::name_match_tier(&card.title, terms);
+    let name_quality = if name_tier < 2 {
+        name_quality(&card.title, terms)
+    } else {
+        1
+    };
+    let (snippet, item) = if let Some((line, id)) = in_conversation {
+        // A full name match opens the chat where it is rather than jumping
+        // back to the oldest loaded mention of the agent's own name.
+        (line, if name_tier == 0 { None } else { id })
+    } else if name_tier < 2 {
+        let context: Vec<&str> = [host_name, card.workspace_name.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect();
+        let line = if context.is_empty() {
+            card.title.clone()
+        } else {
+            context.join(" · ")
+        };
+        (line, None)
+    } else {
+        let line = meta
+            .into_iter()
+            .find(|field| {
+                let lower = field.to_lowercase();
+                terms.iter().any(|term| lower.contains(term.as_str()))
+            })
+            .unwrap_or(card.title.as_str())
+            .to_string();
+        (line, None)
+    };
+    Some(CardMatch {
+        name_tier,
+        name_quality,
+        snippet,
+        item,
+    })
+}
+
+/// Where a card matches across its loaded conversation and metadata fields.
 fn card_match(
     card: &fleet::lanes::LaneCard,
-    query: &str,
+    host_name: &str,
+    terms: &[String],
     store: &crate::app::FleetStore,
     index: &mut HashMap<(HostId, String), Indexed>,
     cx: &gpui_kit::gpui::App,
-) -> Option<(String, Option<String>)> {
-    let in_conversation = store
-        .session(&card.host, &card.agent_id)
-        .and_then(|session| {
-            let timeline = &session.read(cx).timeline;
-            let stamp = (
-                timeline.items().count(),
+) -> Option<CardMatch> {
+    if let Some(session) = store.session(&card.host, &card.agent_id) {
+        let timeline = &session.read(cx).timeline;
+        let stamp = (
+            timeline.items().count(),
+            timeline
+                .items()
+                .last()
+                .and_then(|item| message_text(&item.kind))
+                .map_or(0, str::len),
+        );
+        let key = (card.host.clone(), card.agent_id.clone());
+        let indexed = index.entry(key).or_insert_with(|| Indexed {
+            stamp: (usize::MAX, 0),
+            items: Vec::new(),
+        });
+        if indexed.stamp != stamp {
+            indexed.items = timeline
+                .items()
+                .filter_map(|item| {
+                    Some((item.id.clone(), message_text(&item.kind)?.to_lowercase()))
+                })
+                .collect();
+            indexed.stamp = stamp;
+        }
+        match_card_terms(
+            card,
+            host_name,
+            terms,
+            Some(indexed.items.as_slice()),
+            |id| {
                 timeline
                     .items()
-                    .last()
+                    .find(|item| item.id == id)
                     .and_then(|item| message_text(&item.kind))
-                    .map_or(0, str::len),
-            );
-            let key = (card.host.clone(), card.agent_id.clone());
-            let indexed = index.entry(key).or_insert_with(|| Indexed {
-                stamp: (usize::MAX, 0),
-                items: Vec::new(),
-            });
-            if indexed.stamp != stamp {
-                indexed.items = timeline
-                    .items()
-                    .filter_map(|item| {
-                        Some((item.id.clone(), message_text(&item.kind)?.to_lowercase()))
-                    })
-                    .collect();
-                indexed.stamp = stamp;
+            },
+        )
+    } else {
+        match_card_terms(card, host_name, terms, None, |_| None)
+    }
+}
+
+/// Assembles Find's immediate results in priority order:
+/// 1. Agent-name matches (visible and collapsed lanes), ranked by full-name
+///    over partial-name, word-boundary over mid-word, then most recent first.
+/// 2. Named board items (collapsed lanes, labels, hosts, workspaces).
+/// 3. Remaining visible card matches (conversation, workspace, host, model) in
+///    board lane order.
+fn assemble_board_hits(
+    visible: &[Rc<Lane>],
+    collapsed: &[Rc<Lane>],
+    found: &Found,
+    named: Vec<Hit>,
+) -> Vec<Hit> {
+    let mut name_hits: Vec<(u8, u8, Option<String>, usize, Hit)> = Vec::new();
+    let mut other_hits: Vec<Hit> = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut order = 0usize;
+
+    for (lanes, is_collapsed) in [(visible, false), (collapsed, true)] {
+        for lane in lanes {
+            for card in &lane.cards {
+                if !seen.insert((card.host.as_str(), card.agent_id.as_str())) {
+                    continue;
+                }
+                let key = (card.host.clone(), card.agent_id.clone());
+                let Some(matched) = found.get(&key) else {
+                    continue;
+                };
+                if is_collapsed && matched.name_tier >= 2 {
+                    continue;
+                }
+                let lane_label = if is_collapsed {
+                    format!("{} · collapsed", lane.title)
+                } else {
+                    lane.title.clone()
+                };
+                let hit = Hit {
+                    host: card.host.clone(),
+                    agent: card.agent_id.clone(),
+                    title: card.title.clone(),
+                    lane: lane_label,
+                    snippet: matched.snippet.clone(),
+                    item: matched.item.clone(),
+                    entry: None,
+                    record: None,
+                    from: None,
+                    target: Target::Card,
+                };
+                if matched.name_tier < 2 {
+                    name_hits.push((
+                        matched.name_tier,
+                        matched.name_quality,
+                        card.updated_at.clone(),
+                        order,
+                        hit,
+                    ));
+                } else {
+                    other_hits.push(hit);
+                }
+                order += 1;
             }
-            let (id, _) = indexed
-                .items
-                .iter()
-                .find(|(_, lower)| lower.contains(query))?;
-            let text = timeline
-                .items()
-                .find(|item| item.id == *id)
-                .and_then(|item| message_text(&item.kind))?;
-            Some((
-                snippet(text, find_ci(text, query).unwrap_or(0)),
-                Some(id.clone()),
-            ))
-        });
-    in_conversation.or_else(|| {
-        [
-            card.title.as_str(),
-            card.workspace_name.as_str(),
-            card.host.as_str(),
-            card.provider.as_str(),
-            card.model.as_deref().unwrap_or_default(),
-        ]
-        .into_iter()
-        .find(|field| find_ci(field, query).is_some())
-        .map(|field| (field.to_string(), None))
-    })
+        }
+    }
+
+    name_hits.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let mut hits =
+        Vec::with_capacity((name_hits.len() + named.len() + other_hits.len()).min(MAX_HITS));
+    hits.extend(name_hits.into_iter().map(|(_, _, _, _, hit)| hit));
+    hits.extend(named);
+    hits.extend(other_hits);
+    hits.truncate(MAX_HITS);
+    hits
 }
 /// A source's excerpt as an older result: on its agent's card when the
 /// board shows it (a collapsed lane included), else on the agent where it
@@ -718,23 +908,25 @@ impl Lanes {
             cx.notify();
             return;
         }
-        let found = if query.is_empty() {
+        let terms = fleet::state_list::grep_terms(&query);
+        let found = if terms.is_empty() {
             Found::new()
         } else {
-            self.match_cards(&query, cx)
+            self.match_cards(&terms, cx)
         };
-        let mut hits = self.local_hits(&found, cx);
-        let collapsed = if query.is_empty() {
+        let collapsed = if terms.is_empty() {
             HashSet::new()
         } else {
-            self.collapsed_matches(&query, &found, cx)
+            self.collapsed_matches(&terms, &found, cx)
         };
-        let last =
-            (!query.is_empty()).then(|| (query.clone(), Rc::new(found.into_keys().collect())));
-        // Matching collapsed lanes come first: on the board they are only
-        // tabs, easy to miss.
-        let lane_hits: Vec<Hit> = self
-            .current_lanes(cx)
+        let all_lanes = self.current_lanes(cx);
+        let visible = self.arranged(&self.visible_lanes(cx), cx);
+        let collapsed_lanes: Vec<Rc<Lane>> = all_lanes
+            .iter()
+            .filter(|lane| lane.collapsed)
+            .cloned()
+            .collect();
+        let lane_hits: Vec<Hit> = all_lanes
             .iter()
             .filter(|lane| collapsed.contains(&lane.key))
             .map(|lane| Hit {
@@ -753,12 +945,13 @@ impl Lanes {
                 target: Target::Lane(lane.key.clone()),
             })
             .collect();
-        // Then labels, hosts and workspaces whose names match.
         let mut named = lane_hits;
-        if !query.is_empty() {
-            named.extend(self.named_hits(&query, cx));
+        if !terms.is_empty() {
+            named.extend(self.named_hits(&terms, cx));
         }
-        hits.splice(0..0, named);
+        let hits = assemble_board_hits(&visible, &collapsed_lanes, &found, named);
+        let last =
+            (!terms.is_empty()).then(|| (query.clone(), Rc::new(found.into_keys().collect())));
         let Some(find) = &mut self.find else {
             return;
         };
@@ -915,6 +1108,9 @@ impl Lanes {
         let mut older: Vec<Hit> = Vec::new();
         for (name, found) in &find.answers {
             for excerpt in &found.excerpts {
+                if !store.shows_agent(excerpt.host.as_ref(), &excerpt.agent) {
+                    continue;
+                }
                 if older.len() >= MAX_OLDER {
                     break;
                 }
@@ -954,12 +1150,17 @@ impl Lanes {
     }
 
     /// Every card on the board, collapsed lanes too, that matches, each
-    /// checked once. A query that only adds to the last one checks just the
+    /// checked once. A query that only narrows the last one checks just the
     /// cards that matched that.
-    fn match_cards(&self, query: &str, cx: &Context<Self>) -> Found {
+    fn match_cards(&self, terms: &[String], cx: &Context<Self>) -> Found {
         let narrow = self.find.as_ref().and_then(|find| {
             let (last, found) = find.last.as_ref()?;
-            query.contains(last.as_str()).then(|| found.clone())
+            let last_terms = fleet::state_list::grep_terms(last);
+            let narrowed = !last_terms.is_empty()
+                && last_terms
+                    .iter()
+                    .all(|old| terms.iter().any(|cur| cur.contains(old.as_str())));
+            narrowed.then(|| found.clone())
         });
         let store = self.core.store.read(cx);
         let mut index = self.find_index.borrow_mut();
@@ -974,7 +1175,8 @@ impl Lanes {
             if narrow.as_ref().is_some_and(|narrow| !narrow.contains(&key)) {
                 continue;
             }
-            if let Some(matched) = card_match(card, query, store, &mut index, cx) {
+            let host_name = store.fleet.host_name(&card.host);
+            if let Some(matched) = card_match(card, host_name, terms, store, &mut index, cx) {
                 found.insert(key, matched);
             }
         }
@@ -984,12 +1186,17 @@ impl Lanes {
     }
 
     /// The collapsed lanes whose name, or any of whose cards, match.
-    fn collapsed_matches(&self, query: &str, found: &Found, cx: &Context<Self>) -> HashSet<String> {
+    fn collapsed_matches(
+        &self,
+        terms: &[String],
+        found: &Found,
+        cx: &Context<Self>,
+    ) -> HashSet<String> {
         self.current_lanes(cx)
             .iter()
             .filter(|lane| lane.collapsed)
             .filter(|lane| {
-                find_ci(&lane.title, query).is_some()
+                fleet::state_list::grep_matches(&lane.title, terms)
                     || lane
                         .cards
                         .iter()
@@ -997,39 +1204,6 @@ impl Lanes {
             })
             .map(|lane| lane.key.clone())
             .collect()
-    }
-
-    /// The matching cards on the board, one result each, first lane first.
-    fn local_hits(&self, found: &Found, cx: &Context<Self>) -> Vec<Hit> {
-        let lanes = self.arranged(&self.visible_lanes(cx), cx);
-        let mut seen: HashSet<(&str, &str)> = HashSet::new();
-        let mut hits = Vec::new();
-        for lane in lanes.iter() {
-            for card in &lane.cards {
-                if hits.len() >= MAX_HITS {
-                    return hits;
-                }
-                if !seen.insert((card.host.as_str(), card.agent_id.as_str())) {
-                    continue;
-                }
-                let key = (card.host.clone(), card.agent_id.clone());
-                if let Some((snippet, item)) = found.get(&key) {
-                    hits.push(Hit {
-                        host: card.host.clone(),
-                        agent: card.agent_id.clone(),
-                        title: card.title.clone(),
-                        lane: lane.title.clone(),
-                        snippet: snippet.clone(),
-                        item: item.clone(),
-                        entry: None,
-                        record: None,
-                        from: None,
-                        target: Target::Card,
-                    });
-                }
-            }
-        }
-        hits
     }
 
     /// Enter: open the chosen result. With none chosen, a question (after
@@ -1163,6 +1337,18 @@ impl Lanes {
                 .iter()
                 .any(|card| card.host == hit.host && card.agent_id == hit.agent)
         }) else {
+            let tab = self
+                .current_lanes(cx)
+                .iter()
+                .filter(|lane| lane.collapsed)
+                .position(|lane| {
+                    lane.cards
+                        .iter()
+                        .any(|card| card.host == hit.host && card.agent_id == hit.agent)
+                });
+            if let Some(tab) = tab {
+                self.collapsed_scroll.scroll_to_item(tab);
+            }
             cx.notify();
             return;
         };
@@ -1720,7 +1906,7 @@ fn filter_row(hits: &[Hit], cx: &mut Context<Lanes>) -> Option<AnyElement> {
 
 impl Lanes {
     /// Labels, hosts and workspaces whose names match, a few of each.
-    fn named_hits(&self, query: &str, cx: &Context<Self>) -> Vec<Hit> {
+    fn named_hits(&self, terms: &[String], cx: &Context<Self>) -> Vec<Hit> {
         let store = self.core.store.read(cx);
         let fleet = &store.fleet;
         let lanes = self.current_lanes(cx);
@@ -1735,7 +1921,7 @@ impl Lanes {
         // Every label a filter can choose: agents' own and workspaces'.
         for (key, name) in fleet::lanes::filter_choices(fleet)
             .into_iter()
-            .filter(|(_, name)| find_ci(name, query).is_some())
+            .filter(|(_, name)| fleet::state_list::grep_matches(name, terms))
             .take(MAX_NAMED)
         {
             let count = cards
@@ -1753,7 +1939,7 @@ impl Lanes {
         for host in fleet
             .hosts
             .iter()
-            .filter(|host| find_ci(host.name(), query).is_some())
+            .filter(|host| fleet::state_list::grep_matches(host.name(), terms))
             .take(MAX_NAMED)
         {
             let count = cards.iter().filter(|card| &card.host == host.id()).count();
@@ -1773,7 +1959,8 @@ impl Lanes {
         let mut workspaces: Vec<(&HostId, &str, &str)> = Vec::new();
         for ws in lanes.iter().flat_map(|lane| lane.workspaces.iter()) {
             let entry = (&ws.host, ws.workspace_id.as_str(), ws.name.as_str());
-            if !workspaces.contains(&entry) && find_ci(&ws.name, query).is_some() {
+            let haystack = format!("{} {}", ws.name, fleet.host_name(&ws.host));
+            if !workspaces.contains(&entry) && fleet::state_list::grep_matches(&haystack, terms) {
                 workspaces.push(entry);
             }
         }
@@ -2152,6 +2339,7 @@ mod tests {
             name: id.into(),
             endpoint: None,
             password: None,
+            disabled: false,
         }
     }
 
@@ -2211,5 +2399,188 @@ mod tests {
         assert!(searching_status_below(3, 3, true));
         assert!(!searching_status_below(3, 5, true));
         assert!(!searching_status_below(3, 3, false));
+    }
+
+    fn card(host: &str, id: &str, title: &str, updated_at: Option<&str>) -> LaneCard {
+        LaneCard {
+            host: HostId::new(host),
+            agent_id: id.into(),
+            workspace_id: Some("ws-1".into()),
+            workspace_name: "shop".into(),
+            title: title.into(),
+            provider: "claude".into(),
+            model: None,
+            updated_at: updated_at.map(str::to_string),
+            bucket: fleet::Bucket::Done,
+            attention_reason: None,
+            parent: None,
+        }
+    }
+
+    fn lane(key: &str, title: &str, collapsed: bool, cards: Vec<LaneCard>) -> Rc<Lane> {
+        Rc::new(Lane {
+            key: key.into(),
+            kind: LaneKind::Label,
+            title: title.into(),
+            color: None,
+            collapsed,
+            path: Vec::new(),
+            cards,
+            workspaces: Vec::new(),
+            hosts: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn find_ranks_agent_names_above_named_items_and_body_matches_including_collapsed_lanes() {
+        let body_card = card("host-a", "a-body", "helper", Some("2026-10-10T00:00:00Z"));
+        let visible_name = card(
+            "host-a",
+            "a-vis",
+            "release-worker",
+            Some("2026-10-08T00:00:00Z"),
+        );
+        let collapsed_name = card(
+            "host-b",
+            "a-col",
+            "worker-bot",
+            Some("2026-10-09T00:00:00Z"),
+        );
+        let collapsed_body = card(
+            "host-b",
+            "a-col-body",
+            "quiet",
+            Some("2026-10-11T00:00:00Z"),
+        );
+
+        let terms = fleet::state_list::grep_terms("worker");
+        let conv = vec![("item-1".to_string(), "talking about worker".to_string())];
+        let mut found = Found::new();
+        for (c, items) in [
+            (&body_card, Some(conv.as_slice())),
+            (&visible_name, None),
+            (&collapsed_name, None),
+            (&collapsed_body, Some(conv.as_slice())),
+        ] {
+            let matched = match_card_terms(c, c.host.as_str(), &terms, items, |_| {
+                Some("talking about worker")
+            })
+            .expect("should match");
+            found.insert((c.host.clone(), c.agent_id.clone()), matched);
+        }
+
+        let visible = vec![lane("l1", "Lane 1", false, vec![body_card, visible_name])];
+        let collapsed = vec![lane(
+            "l2",
+            "Lane 2",
+            true,
+            vec![collapsed_name, collapsed_body],
+        )];
+        let named = vec![
+            named_hit(
+                "Lane 2".into(),
+                "collapsed lane",
+                "2 cards".into(),
+                Target::Lane("l2".into()),
+            ),
+            named_hit(
+                "worker".into(),
+                "label",
+                "2 cards".into(),
+                Target::Label("worker".into()),
+            ),
+        ];
+
+        let hits = assemble_board_hits(&visible, &collapsed, &found, named);
+        let summary: Vec<(&str, &str)> = hits
+            .iter()
+            .map(|h| (h.title.as_str(), h.lane.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                // Tier 1: agent-name matches (newest first; collapsed lane included).
+                ("worker-bot", "Lane 2 · collapsed"),
+                ("release-worker", "Lane 1"),
+                // Tier 2: collapsed lane and label/host/workspace hits.
+                ("Lane 2", "collapsed lane"),
+                ("worker", "label"),
+                // Tier 3: visible body-only card match (collapsed body-only stays represented by its lane).
+                ("helper", "Lane 1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn find_matches_multi_word_name_and_host_above_body_only() {
+        let host_and_name = card("box-b", "a1", "deploy-bot", Some("2026-10-08T00:00:00Z"));
+        let body_only = card("box-b", "a2", "notes", Some("2026-10-10T00:00:00Z"));
+        let wrong_host = card("box-a", "a3", "deploy-bot", Some("2026-10-11T00:00:00Z"));
+
+        let terms = fleet::state_list::grep_terms("box-b deploy");
+        let conv = vec![("i1".to_string(), "deploy finished cleanly".to_string())];
+        let m1 = match_card_terms(&host_and_name, "box-b", &terms, None, |_| None)
+            .expect("host + name matches");
+        assert_eq!(m1.name_tier, 1);
+        let m2 = match_card_terms(&body_only, "box-b", &terms, Some(&conv), |_| {
+            Some("deploy finished cleanly")
+        })
+        .expect("host + conversation matches");
+        assert_eq!(m2.name_tier, 2);
+        assert!(
+            match_card_terms(&wrong_host, "box-a", &terms, None, |_| None).is_none(),
+            "missing host term must not match"
+        );
+
+        let mut found = Found::new();
+        found.insert(
+            (host_and_name.host.clone(), host_and_name.agent_id.clone()),
+            m1,
+        );
+        found.insert((body_only.host.clone(), body_only.agent_id.clone()), m2);
+
+        let visible = vec![lane("l1", "Lane 1", false, vec![body_only, host_and_name])];
+        let hits = assemble_board_hits(&visible, &[], &found, Vec::new());
+        let titles: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, ["deploy-bot", "notes"]);
+    }
+
+    #[test]
+    fn find_full_name_match_keeps_snippet_without_jumping_while_partial_and_body_jump() {
+        let agent = card("box-b", "a1", "deploy-bot", Some("2026-10-10T00:00:00Z"));
+        let conv = vec![(
+            "item-old".to_string(),
+            "deploy-bot hit an error on box-b".to_string(),
+        )];
+        let orig = |id: &str| (id == "item-old").then_some("deploy-bot hit an error on box-b");
+
+        // Full name match (name_tier 0): keeps the conversation snippet, drops item/entry jump.
+        let full_terms = fleet::state_list::grep_terms("deploy bot");
+        let full = match_card_terms(&agent, "box-b", &full_terms, Some(&conv), orig)
+            .expect("full name match");
+        assert_eq!(full.name_tier, 0);
+        assert!(full.snippet.contains("deploy-bot"));
+        assert_eq!(full.item, None);
+        let mut found = Found::new();
+        found.insert((agent.host.clone(), agent.agent_id.clone()), full);
+        let visible = vec![lane("l1", "Lane 1", false, vec![agent.clone()])];
+        let hits = assemble_board_hits(&visible, &[], &found, Vec::new());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item, None);
+        assert!(hits[0].entry.is_none());
+
+        // Partial name match (name_tier 1): title word + conversation word still jumps.
+        let partial_terms = fleet::state_list::grep_terms("deploy error");
+        let partial = match_card_terms(&agent, "box-b", &partial_terms, Some(&conv), orig)
+            .expect("partial name match");
+        assert_eq!(partial.name_tier, 1);
+        assert_eq!(partial.item.as_deref(), Some("item-old"));
+
+        // Text-only match (name_tier 2): still jumps to the matching item.
+        let body_terms = fleet::state_list::grep_terms("error");
+        let body = match_card_terms(&agent, "box-b", &body_terms, Some(&conv), orig)
+            .expect("body-only match");
+        assert_eq!(body.name_tier, 2);
+        assert_eq!(body.item.as_deref(), Some("item-old"));
     }
 }

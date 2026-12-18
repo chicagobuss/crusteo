@@ -90,7 +90,9 @@ pub async fn run(
         transport,
         next_id: 0,
     };
-    let initialized = probe.call("initialize", initialize_params(meta)).await?;
+    let initialized = probe
+        .call("initialize", initialize_params(meta, true))
+        .await?;
     let session = probe
         .call("session/new", json!({"cwd": cwd, "mcpServers": []}))
         .await?;

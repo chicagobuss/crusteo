@@ -30,7 +30,7 @@ pub enum Check {
 /// What removing `project_id` would do on `host`; None if the host does
 /// not list it.
 pub fn check(host: &Host, project_id: &str) -> Option<Check> {
-    let directory = &host.directory;
+    let directory = host.whole();
     let name = directory.projects.get(project_id)?.name();
     if !host.connection.is_online() {
         let reason = "Connect to this host first.";
@@ -46,8 +46,13 @@ pub fn check(host: &Host, project_id: &str) -> Option<Check> {
     let working: Vec<String> = (workspaces.iter())
         .flat_map(|w| directory.workspace_agents(&w.id))
         .filter(|a| a.archived_at.is_none())
-        .filter(|a| matches!(a.bucket(), Bucket::Running | Bucket::NeedsInput))
-        .map(|a| format!("\"{}\"", a.display_title()))
+        .filter(|a| {
+            matches!(
+                a.bucket(),
+                Bucket::Running | Bucket::Waiting | Bucket::NeedsInput
+            )
+        })
+        .map(|a| host.title_of(a, |title| format!("\"{title}\"")))
         .collect();
     Some(if working.is_empty() {
         Check::Ready {

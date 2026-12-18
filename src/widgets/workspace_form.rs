@@ -410,7 +410,10 @@ impl WorkspaceForm {
         input.update(cx, |input, cx| input.focus(window, cx));
         self.picker = Some(RefPicker {
             input,
-            branches: self.branches.clone(),
+            branches: (self.branches.iter())
+                .filter(|branch| !self.core.store.read(cx).hides_name(&branch.name))
+                .cloned()
+                .collect(),
             changes: Vec::new(),
             note: None,
             loading: false,
@@ -486,8 +489,12 @@ impl WorkspaceForm {
                 };
                 picker.loading = false;
                 let mut notes = Vec::new();
+                let store = this.core.store.read(cx);
                 match branches {
-                    Ok(branches) => picker.branches = branches,
+                    Ok(mut branches) => {
+                        branches.retain(|branch| !store.hides_name(&branch.name));
+                        picker.branches = branches
+                    }
                     Err(error) => {
                         picker.branches.clear();
                         notes.push(if creation::unsupported(&error) {
@@ -498,7 +505,12 @@ impl WorkspaceForm {
                     }
                 }
                 match changes {
-                    Ok(changes) => picker.changes = changes,
+                    Ok(mut changes) => {
+                        changes.retain(|change| {
+                            !store.hides_name(&change.title) && !store.hides_name(&change.head)
+                        });
+                        picker.changes = changes
+                    }
                     Err(error) => {
                         picker.changes.clear();
                         if !creation::unsupported(&error) {

@@ -66,6 +66,12 @@ pub fn bucket_color(bucket: Bucket) -> Option<Rgba> {
         Bucket::NeedsInput => Some(p.dot_warning),
         Bucket::Failed => Some(p.dot_danger),
         Bucket::Running => Some(p.dot_running),
+        // Counts show a state as a dot alone, with no ring to tell the two
+        // apart.
+        Bucket::Waiting => Some(Rgba {
+            a: 0.5,
+            ..p.dot_running
+        }),
         Bucket::Attention => Some(p.dot_success),
         Bucket::Done => None,
     }
@@ -90,6 +96,18 @@ pub fn running_ring() -> impl IntoElement {
         .child(dot(6., color))
 }
 
+/// The running ring's place, broken and empty: no turn runs, but something
+/// the agent started does.
+fn waiting_ring() -> impl IntoElement {
+    div()
+        .size(px(12.))
+        .flex_shrink_0()
+        .rounded_full()
+        .border(px(1.5))
+        .border_dashed()
+        .border_color(palette().dot_running)
+}
+
 /// Put a static running ring before a flexible tool label.
 pub fn with_running_ring(element: impl IntoElement) -> impl IntoElement {
     div()
@@ -107,6 +125,7 @@ fn bucket_glyph(bucket: Bucket) -> gpui_kit::gpui::AnyElement {
     let p = palette();
     match bucket {
         Bucket::Running => running_ring().into_any_element(),
+        Bucket::Waiting => waiting_ring().into_any_element(),
         Bucket::NeedsInput => icon("circle-alert", 12., p.dot_warning).into_any_element(),
         Bucket::Done => dot(6., crate::theme::with_alpha(p.extra_muted, 0.3)).into_any_element(),
         other => dot(6., bucket_color(other).unwrap_or(p.extra_muted)).into_any_element(),

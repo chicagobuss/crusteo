@@ -69,7 +69,7 @@ impl PiProvider {
     /// cannot be run.
     pub fn detect(binary: Option<&Path>) -> Option<Self> {
         let binary = binary.map_or_else(|| PathBuf::from("pi"), Path::to_path_buf);
-        let output = std::process::Command::new(&binary)
+        let output = burrow_provider::withhold_password(&mut std::process::Command::new(&binary))
             .arg("--version")
             .output()
             .ok()?;
@@ -123,6 +123,7 @@ impl PiProvider {
         command
             .args(["--mode", "rpc", "--no-session"])
             .current_dir(home);
+        burrow_provider::withhold_password(command.as_std_mut());
         let mut process = process::spawn(command, None).map_err(|e| e.to_string())?;
         for (id, kind) in [("models", "get_available_models"), ("state", "get_state")] {
             let _ = process.input.send(json!({"id": id, "type": kind}));

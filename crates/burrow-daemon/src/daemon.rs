@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use burrow_protocol::codes;
@@ -231,12 +231,16 @@ pub struct Daemon {
     pub mcp: crate::mcp::Mcp,
     /// Agents waiting to be told another finished.
     pub finish: crate::mcp::finish::Finish,
+    /// What agents wait on between turns.
+    pub waiting: crate::agents::waiting::Waiting,
     /// The Reef that routes to other hosts, when one does.
     pub router: crate::router::Router,
     /// Workspace terminals: their PTYs and who watches them.
     pub terminals: crate::terminals::Terminals,
     /// Working-tree diff subscriptions (`subscribe_checkout_diff_request`).
     pub diffs: crate::checkout_diff::Diffs,
+    /// One lock per checkout being archived or unarchived, by its folder.
+    checkout_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Set by `restart_server_request`: the program stops as on SIGTERM,
     /// then starts itself again.
     pub restart: tokio::sync::Notify,
@@ -308,9 +312,11 @@ impl Daemon {
             schedules,
             mcp: crate::mcp::Mcp::default(),
             finish,
+            waiting: Default::default(),
             router: crate::router::Router::default(),
             terminals: crate::terminals::Terminals::default(),
             diffs: crate::checkout_diff::Diffs::default(),
+            checkout_locks: Mutex::default(),
             restart: tokio::sync::Notify::new(),
             local_credential: crate::auth::new_credential(),
         })
@@ -372,12 +378,33 @@ impl Daemon {
     /// lock, so every reader sees events in seq order relative to snapshots.
     pub fn apply<R>(&self, f: impl FnOnce(&mut Store) -> (R, Vec<StoreEvent>)) -> R {
         let mut store = self.lock();
-        let (result, events) = f(&mut store);
+        let (result, mut events) = f(&mut store);
+        events.extend(crate::archive_lists::publish(&mut store));
         for event in events {
             // No receivers is fine: nobody is connected.
             let _ = self.events.send(Arc::new(event));
         }
         result
+    }
+
+    /// The lock of the folder a workspace's checkout is in, so that one is
+    /// not unarchived while an archive, its own or that of another workspace
+    /// there, is still deciding about or deleting the folder.
+    pub(crate) fn checkout_lock_of(&self, workspace_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let folder = self.read(|store| {
+            let workspace = store.workspace(workspace_id)?;
+            let root = workspace.git.as_ref().map(|git| &git.worktree_root);
+            Some(root.unwrap_or(&workspace.cwd).clone())
+        });
+        let mut locks = (self.checkout_locks.lock()).unwrap_or_else(|p| p.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let folder = folder.unwrap_or_default();
+        if let Some(lock) = locks.get(&folder).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::default();
+        locks.insert(folder, Arc::downgrade(&lock));
+        lock
     }
 
     /// The change feed. Subscribe before reading a snapshot.

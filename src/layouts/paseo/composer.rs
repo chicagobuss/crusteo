@@ -7,8 +7,8 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::gpui::{
-    App, AppContext, ClickEvent, Context, Entity, EntityInputHandler as _, Focusable, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    App, AppContext, ClickEvent, Context, Entity, EntityInputHandler as _, ExternalPaths,
+    Focusable, Hsla, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -272,7 +272,7 @@ impl Composer {
     }
 
     pub fn preparing_attachment(&self) -> bool {
-        self.attachments.pending
+        self.attachments.pending()
     }
 
     pub fn restore_draft(
@@ -291,7 +291,7 @@ impl Composer {
     pub fn is_blank(&self, cx: &App) -> bool {
         self.input.read(cx).value().trim().is_empty()
             && self.attachments.images.is_empty()
-            && !self.attachments.pending
+            && !self.attachments.pending()
     }
 
     pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
@@ -333,7 +333,7 @@ impl Composer {
     }
 
     fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.attachments.pending {
+        if self.attachments.pending() {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -442,6 +442,7 @@ impl Render for Composer {
         let store = self.core.store.read(cx);
         // Borrowed: an agent carries its raw JSON.
         let agent = store.fleet.agent(&self.host, &self.agent_id);
+        let cuts_in = running && agent.is_some_and(|agent| !agent.can_steer());
         let session = store.session(&self.host, &self.agent_id);
         // The host's queue: each message's id, first line, who sent it, and
         // whether it is already on its way.
@@ -449,6 +450,9 @@ impl Render for Composer {
             .as_ref()
             .map(|s| {
                 (s.read(cx).host_queue.messages().into_iter())
+                    // Who sent it is a title here, with no id to look the
+                    // agent up by.
+                    .filter(|m| store.filter().is_none() || m.sender_kind == "user")
                     .map(|m| {
                         let line = m.text.lines().find(|l| !l.trim().is_empty());
                         (
@@ -842,7 +846,13 @@ impl Render for Composer {
                                 false => row
                                     .child(
                                         Button::new(SharedString::from(format!("send-now-{id}")))
-                                            .label("Send now")
+                                            .label(if cuts_in { "Interrupt" } else { "Send now" })
+                                            .when(cuts_in, |button| {
+                                                button.tooltip(
+                                                    "Stop the running turn and start another with this: \
+                                                     this agent can't take a message mid-turn",
+                                                )
+                                            })
                                             .ghost()
                                             .xsmall()
                                             .on_click(act(true)),
@@ -919,6 +929,9 @@ impl Render for Composer {
                             .rounded(px(16.))
                             .border_1()
                             .border_color(p.border_accent)
+                            .group_drag_over::<ExternalPaths>(attachments::DROP_AREA, |s| {
+                                s.border_color(p.accent)
+                            })
                             .bg(p.surface1)
                             .p(px(12.))
                             .flex()
@@ -930,7 +943,7 @@ impl Render for Composer {
                                     cx.entity().downgrade(),
                                 ))
                             })
-                            .when(self.attachments.pending, |d| {
+                            .when(self.attachments.pending(), |d| {
                                 d.child(div().text_color(p.muted).child("Preparing image…"))
                             })
                             .when_some(self.attachments.error.clone(), |d, error| {
@@ -987,7 +1000,11 @@ impl Render for Composer {
                                             div()
                                                 .text_size(size::sm())
                                                 .text_color(p.extra_muted)
-                                                .child("Enter steers · ⌘/Ctrl+Enter queues"),
+                                                .child(if cuts_in {
+                                                    "Enter interrupts · ⌘/Ctrl+Enter queues"
+                                                } else {
+                                                    "Enter steers · ⌘/Ctrl+Enter queues"
+                                                }),
                                         )
                                     })
                                     .child(action),
@@ -1004,5 +1021,8 @@ fn self_mode_slot(button: impl IntoElement) -> impl IntoElement {
 impl attachments::HasAttachments for Composer {
     fn attachments(&mut self) -> &mut AttachmentTray {
         &mut self.attachments
+    }
+    fn focus_message(&self, window: &mut Window, cx: &mut App) {
+        self.focus(window, cx);
     }
 }

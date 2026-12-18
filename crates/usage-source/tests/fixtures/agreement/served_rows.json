@@ -1,0 +1,157 @@
+[
+  {
+    "account": "work",
+    "binding": "session",
+    "failure": null,
+    "groups": [
+      {
+        "keys": [
+          "session",
+          "weekly_all"
+        ],
+        "models": "",
+        "name": ""
+      }
+    ],
+    "key": "claude:work",
+    "label": "sam@work.example",
+    "needle": -45,
+    "plan": "team",
+    "provider": "claude",
+    "retained": false,
+    "served_at": 1799999940,
+    "severity": "on_pace",
+    "slack": "+7",
+    "stale": false,
+    "status": "ok",
+    "use_before": null,
+    "windows": [
+      {
+        "binding": true,
+        "key": "session",
+        "length": 18000,
+        "name": "session",
+        "pace": "1.8× room",
+        "period": "session",
+        "remaining": 74.0,
+        "resets_at": 1800005100,
+        "severity": "on_pace",
+        "short": "session",
+        "used": 26.0
+      },
+      {
+        "binding": false,
+        "key": "weekly_all",
+        "length": 604800,
+        "name": "weekly",
+        "pace": "2.0× too fast",
+        "period": "weekly",
+        "remaining": 61.0,
+        "resets_at": 1800258900,
+        "severity": "warn",
+        "short": "weekly",
+        "used": 39.0
+      }
+    ]
+  },
+  {
+    "account": "home",
+    "binding": "seven_day",
+    "failure": null,
+    "groups": [
+      {
+        "keys": [
+          "five_hour",
+          "seven_day"
+        ],
+        "models": "",
+        "name": ""
+      }
+    ],
+    "key": "paseo:claude:home",
+    "label": "sam@home.example",
+    "needle": -9,
+    "plan": "Max",
+    "provider": "claude",
+    "retained": false,
+    "served_at": 1799999880,
+    "severity": "on_pace",
+    "slack": "+11",
+    "stale": false,
+    "status": "ok",
+    "use_before": {
+      "remaining": 86.0,
+      "resets_at": 1800006900,
+      "window": "5h"
+    },
+    "windows": [
+      {
+        "binding": false,
+        "key": "five_hour",
+        "length": 18000,
+        "name": "5h",
+        "pace": "9.9× room",
+        "period": "5h",
+        "remaining": 86.0,
+        "resets_at": 1800006900,
+        "severity": "surplus",
+        "short": "5h",
+        "used": 14.0
+      },
+      {
+        "binding": true,
+        "key": "seven_day",
+        "length": 604800,
+        "name": "Weekly",
+        "pace": "1.6× room",
+        "period": "weekly",
+        "remaining": 41.0,
+        "resets_at": 1800183300,
+        "severity": "on_pace",
+        "short": "weekly",
+        "used": 59.0
+      }
+    ]
+  },
+  {
+    "account": null,
+    "binding": "seven_day",
+    "failure": null,
+    "groups": [
+      {
+        "keys": [
+          "seven_day"
+        ],
+        "models": "",
+        "name": ""
+      }
+    ],
+    "key": "paseo:codex:personal",
+    "label": "personal",
+    "needle": -17,
+    "plan": "Pro",
+    "provider": "codex",
+    "retained": false,
+    "served_at": 1799999880,
+    "severity": "on_pace",
+    "slack": "+14",
+    "stale": false,
+    "status": "ok",
+    "use_before": null,
+    "windows": [
+      {
+        "binding": true,
+        "key": "seven_day",
+        "length": 604800,
+        "name": "Weekly",
+        "pace": "2.4× room",
+        "period": "weekly",
+        "remaining": 29.0,
+        "resets_at": 1800088200,
+        "severity": "on_pace",
+        "short": "weekly",
+        "used": 71.0
+      }
+    ]
+  }
+]

@@ -249,6 +249,7 @@ async fn start_reef_with(
             name: b.name.into(),
             endpoint: Some(b.running.local_addr.to_string()),
             password: None,
+            disabled: false,
         })
         .collect();
     let device = Device {
@@ -1665,12 +1666,14 @@ async fn a_routed_send_names_a_disconnected_host_instead_of_not_found() {
             name: "example-a".into(),
             endpoint: Some(a.running.local_addr.to_string()),
             password: None,
+            disabled: false,
         },
         fleet::HostConfig {
             id: reef::config::host_id("halt"),
             name: "halt".into(),
             endpoint: Some(halt.endpoint()),
             password: None,
+            disabled: false,
         },
     ];
     let mut config = ReefConfig::new(
@@ -1769,12 +1772,14 @@ async fn a_full_id_missing_from_the_directory_is_asked_of_each_connected_host() 
             name: "example-a".into(),
             endpoint: Some(a.running.local_addr.to_string()),
             password: None,
+            disabled: false,
         },
         fleet::HostConfig {
             id: reef::config::host_id("halt"),
             name: "halt".into(),
             endpoint: Some(halt.endpoint()),
             password: None,
+            disabled: false,
         },
     ];
     let mut config = ReefConfig::new(

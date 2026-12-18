@@ -145,6 +145,8 @@ pub struct StateList {
     asking: Vec<Task<()>>,
     /// Grep edits so far, so a search waits for typing to pause.
     typed: u64,
+    /// The store's, when last looked at.
+    filter_revision: u64,
 }
 
 impl StateList {
@@ -316,6 +318,7 @@ impl StateList {
             matched: HashMap::new(),
             asking: Vec::new(),
             typed: 0,
+            filter_revision: 0,
         }
     }
 
@@ -414,6 +417,13 @@ impl StateList {
     /// The fleet changed: rebuild, at most every [`REBUILD_INTERVAL`].
     /// Nothing is done while the list is closed.
     fn store_changed(&mut self, cx: &mut Context<Self>) {
+        let filter = self.core.store.read(cx).filter_revision;
+        if std::mem::replace(&mut self.filter_revision, filter) != filter {
+            // Not at the next interval: a row may be one to hide now.
+            self.grep_changed(cx);
+            self.rebuild(cx);
+            return;
+        }
         if self.shown.is_none() || self.rebuild_queued {
             return;
         }
@@ -507,9 +517,7 @@ impl StateList {
                 cx.notify();
             }
             self.sorted_by = self.core.nav.read(cx).history_sort;
-            if self.sorted_by != Sort::Recent {
-                fleet::state_list::sort(&mut rows, self.sorted_by);
-            }
+            fleet::state_list::sort_for_grep(&mut rows, self.sorted_by, &terms);
             rows.extend(only_found);
             rows.extend(several.iter().map(unlinked_citation));
         }

@@ -703,6 +703,7 @@ impl Sidebar {
             Bucket::Failed => ("circle-x", p.dot_danger),
             Bucket::Attention => ("circle-check", p.dot_success),
             Bucket::Running => ("circle-dot", p.dot_running),
+            Bucket::Waiting => ("clock", p.dot_running),
             Bucket::Done => ("circle-check", p.muted),
         };
         div()
@@ -1021,7 +1022,7 @@ fn row_menu(
             store.update(cx, |store, cx| store.act(&host, message, cx));
         })
     };
-    if matches!(bucket, Bucket::Attention | Bucket::Failed) {
+    if matches!(bucket, Bucket::Attention | Bucket::Failed | Bucket::Waiting) {
         menu = menu.item(act("Mark as read", requests::clear_attention(workspace)));
     }
     if bucket == Bucket::Done {

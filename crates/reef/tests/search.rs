@@ -1216,6 +1216,7 @@ async fn the_recorder_feeds_the_built_in_index_and_a_deleted_agent_leaves_it() {
         name: "box".into(),
         endpoint: Some(daemon.endpoint()),
         password: None,
+        disabled: false,
     }];
     let dir = Dir::new("recorder");
     // No record.json: Find's index is fed all the same. Its history is read
@@ -1427,6 +1428,7 @@ async fn offline_deletions_are_detected_when_using_an_external_backend_alone() {
         name: "box".into(),
         endpoint: Some(daemon.endpoint()),
         password: None,
+        disabled: false,
     }];
     let dir = Dir::new("external-only-deletions");
     let mut cfg = with_mock(&mock, json!({}));
@@ -1612,6 +1614,7 @@ async fn restoring_an_older_index_database_fills_the_gap_without_missing_entries
         name: "box".into(),
         endpoint: Some(daemon.endpoint()),
         password: None,
+        disabled: false,
     }];
     let dir1 = Dir::new("restore-gap-1");
     let search_cfg = config(json!({ "index": { "backfill_pause_ms": 100, "backfill_page": 10 } }));

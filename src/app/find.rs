@@ -153,8 +153,13 @@ pub fn sources(core: &Core, cx: &App) -> Vec<Arc<dyn FindSource>> {
     sources
 }
 
-/// The source Ask goes to: the first that answers questions now.
+/// The source Ask goes to: the first that answers questions now. None while
+/// a filter keeps agents off: an answer is free text, and could be about
+/// them.
 pub fn asker(core: &Core, cx: &App) -> Option<Arc<dyn FindSource>> {
+    if core.store.read(cx).filter().is_some() {
+        return None;
+    }
     sources(core, cx).into_iter().find(|source| source.asks())
 }
 

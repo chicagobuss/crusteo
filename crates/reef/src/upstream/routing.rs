@@ -1426,8 +1426,7 @@ impl Upstream {
                 .is_none_or(|link| link.sync.settled())
     }
 
-    /// The agent `key` names, by id, a unique id prefix (seven or more
-    /// characters) or its name, on any host, or only on the host `server`
+    /// The agent `key` names ([`fleet::called`]), on any host, or only on the host `server`
     /// names ([`Self::hosts_named`]) when it is given.
     fn find_agent(&self, key: &str, server: Option<&str>) -> Result<(String, Agent), Refusal> {
         let hosts = match server {
@@ -1443,23 +1442,11 @@ impl Upstream {
             }
             None => self.fleet.hosts.iter().collect(),
         };
-        let all = || {
-            (hosts.iter()).flat_map(|host| {
-                (host.directory.agents.values()).map(move |agent| (host.name(), agent))
-            })
-        };
-        let exact: Vec<_> = all().filter(|(_, a)| a.id == key).collect();
-        let mut found = exact;
-        if found.is_empty() && key.len() >= 7 {
-            found = all().filter(|(_, a)| a.id.starts_with(key)).collect();
-        }
-        if found.is_empty() {
-            found = all()
-                .filter(|(_, a)| {
-                    (a.title.as_deref()).is_some_and(|t| t.trim().eq_ignore_ascii_case(key))
-                })
-                .collect();
-        }
+        let all = (hosts.iter())
+            .flat_map(|host| (host.directory.agents.values()).map(move |agent| (*host, agent)));
+        let found: Vec<_> = (fleet::called(all, key).into_iter())
+            .map(|(host, agent)| (host.name(), agent))
+            .collect();
         match found.as_slice() {
             [] => Err(Refusal::new(
                 code::NOT_FOUND,
@@ -2020,6 +2007,7 @@ mod tests {
                 name: name.to_string(),
                 endpoint: None,
                 password: None,
+                disabled: false,
             })
             .collect();
         let mut up = Upstream::new(configs, "cid_test".into(), events, apply);

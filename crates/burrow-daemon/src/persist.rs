@@ -285,9 +285,9 @@ pub struct Loaded {
 
 impl Persist {
     pub fn open(home: &Path) -> io::Result<(Persist, Writer, Loaded)> {
-        fs::create_dir_all(home.join("agents"))?;
-        fs::create_dir_all(home.join("timelines"))?;
-        fs::create_dir_all(home.join("queues"))?;
+        for folder in ["agents", "timelines", "queues"] {
+            burrow_provider::owner_only::folder(&home.join(folder))?;
+        }
         let loaded = load(home)?;
         let (tx, rx) = mpsc::channel();
         let persist = Persist {
@@ -385,22 +385,31 @@ impl Persist {
         let Some(read) = read_timeline(&path)? else {
             return Ok(None);
         };
+        let mut epoch = read.epoch;
         if !read.rest.is_empty() {
             // Rows appended behind it would be dropped at every later load.
+            // The epoch is new because the next rows take the numbers of
+            // those cut off: a reader that had got past them (Reef, an app's
+            // saved history) would skip the new ones.
             let aside = aside_path(&path, "damaged");
-            let cut = fs::write(&aside, &read.rest).and_then(|()| truncate(&path, read.good));
+            let fresh = crate::ids::generation();
+            let cut =
+                fs::write(&aside, &read.rest).and_then(|()| start_epoch(&path, &fresh, &read.kept));
             match cut {
-                Ok(()) => warn!(
-                    path = %path.display(), aside = %aside.display(),
-                    "cut off the damaged rest of a timeline and kept it aside"
-                ),
+                Ok(()) => {
+                    warn!(
+                        path = %path.display(), aside = %aside.display(),
+                        "cut off the damaged rest of a timeline and kept it aside"
+                    );
+                    epoch = fresh;
+                }
                 Err(err) => warn!(
                     path = %path.display(), %err,
                     "the damaged rest of a timeline could not be cut off"
                 ),
             }
         }
-        Ok(Some((read.epoch, read.rows)))
+        Ok(Some((epoch, read.rows)))
     }
 }
 
@@ -411,6 +420,17 @@ fn aside_path(path: &Path, why: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |now| now.as_millis());
     path.with_extension(format!("jsonl.{why}-{stamp}"))
+}
+
+/// Writes a timeline file again under `epoch`, with `rows` as they were.
+fn start_epoch(path: &Path, epoch: &str, rows: &[u8]) -> io::Result<()> {
+    let mut file = serde_json::to_vec(&TimelineHeader {
+        format: TIMELINE_FORMAT,
+        epoch: epoch.to_string(),
+    })?;
+    file.push(b'\n');
+    file.extend_from_slice(rows);
+    write_atomic(path, &file, SAVE_PATIENCE)
 }
 
 /// Through a handle of its own: one opened to append may not change a
@@ -729,10 +749,11 @@ fn last_row_time(path: &Path) -> Option<String> {
 struct ReadTimeline {
     epoch: String,
     rows: Vec<Row>,
-    /// Where the last whole row ends.
-    good: u64,
-    /// What the file holds after that: nothing, unless it is damaged.
+    /// What the file holds after the last whole row: nothing, unless it is
+    /// damaged.
     rest: Vec<u8>,
+    /// The rows as the file has them, when there is a `rest` to cut off.
+    kept: Vec<u8>,
 }
 
 /// Reads a timeline file, changing nothing. `None` if there is none, or it
@@ -768,11 +789,17 @@ fn read_timeline(path: &Path) -> io::Result<Option<ReadTimeline>> {
         }
         good += len + 1;
     }
+    let rest = bytes[good..].to_vec();
+    let kept = if rest.is_empty() {
+        Vec::new()
+    } else {
+        bytes[header + 1..good].to_vec()
+    };
     Ok(Some(ReadTimeline {
         epoch,
         rows,
-        good: good as u64,
-        rest: bytes[good..].to_vec(),
+        rest,
+        kept,
     }))
 }
 
@@ -851,7 +878,9 @@ fn run(home: PathBuf, rx: mpsc::Receiver<Op>) {
                     // a withdrawal is not answered while the file still has
                     // the message (Gemini's M5 review, finding 6).
                     unsaved.remove(&path);
-                    let removed = remove_file(&path);
+                    // Synced as a write is: a power loss would bring back
+                    // prompts whose senders heard they were lost.
+                    let removed = remove_file(&path).and_then(|()| sync_dir(&path));
                     if removed.is_err() {
                         unremoved.insert(path);
                     } else {
@@ -1078,8 +1107,10 @@ mod tests {
         append_raw(&home, b"{\"seq\":4,\"provider\":\"\xE2\x80");
         let (persist, writer, _) = Persist::open(&home).unwrap();
         let (epoch, rows) = persist.load_timeline("a1").unwrap().unwrap();
-        assert_eq!(epoch, "epoch-1");
+        assert_ne!(epoch, "epoch-1", "row 4 will be another row 4");
         assert_eq!(seqs(&rows), [1, 2, 3]);
+        let (again, rows) = persist.load_timeline("a1").unwrap().unwrap();
+        assert_eq!((again, seqs(&rows)), (epoch, vec![1, 2, 3]));
         writer.close().unwrap();
         fs::remove_dir_all(&home).unwrap();
     }

@@ -9,14 +9,17 @@
 //! pushes exact.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use burrow_protocol::directory::{AgentFilter, AgentScope, AgentSnapshot, ProjectPlacement};
 use burrow_protocol::envelope::session;
 use serde_json::{Map, Value, json};
 
+use crate::agents::is_subagent;
 use crate::ids;
 use crate::labels::LabelChange;
 use crate::store::{AgentChange, ProjectChange, StoreEvent, WorkspaceChange};
+use crate::synced::Resource;
 
 /// The event names `session.events.set_subscription.request` accepts.
 pub const SESSION_EVENTS: &[&str] = &[
@@ -46,11 +49,12 @@ pub struct AgentView {
     pub labels: Option<BTreeMap<String, String>>,
     pub project_keys: Option<Vec<String>>,
     pub requires_attention: Option<bool>,
+    pub workspace_id: Option<String>,
+    pub archived_only: bool,
+    pub exclude_subagents: bool,
 }
 
 impl AgentView {
-    /// The store holds only active agents, so `scope: "active"` and the
-    /// absent scope read the same set until archive lands (phase 1).
     pub fn new(_scope: Option<AgentScope>, filter: Option<&AgentFilter>) -> Self {
         let Some(filter) = filter else {
             return Self::default();
@@ -60,6 +64,11 @@ impl AgentView {
             labels: filter.labels.clone(),
             project_keys: filter.project_keys.clone(),
             requires_attention: filter.requires_attention,
+            workspace_id: (filter.workspace_id.as_deref().map(str::trim))
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            archived_only: filter.archived_only == Some(true),
+            exclude_subagents: filter.exclude_subagents == Some(true),
         }
     }
 
@@ -79,6 +88,9 @@ impl AgentView {
             && self
                 .requires_attention
                 .is_none_or(|wanted| agent.requires_attention == wanted)
+            && (self.workspace_id.is_none() || self.workspace_id == agent.workspace_id)
+            && (!self.archived_only || agent.archived_at.is_some())
+            && !(self.exclude_subagents && is_subagent(agent))
     }
 }
 
@@ -114,14 +126,16 @@ pub enum Subscription {
     WorkspaceSetup {
         workspace_id: String,
     },
-    /// `agent.queue.sync.request` with `subscribe` (Paseo 0.19.1): one
-    /// agent's queue, from the epoch and sequence it was read at. Each
-    /// update's `prevSeq` is the sequence this subscription last had
-    /// (`createLiveRelay`, `sync/handler.ts:105-143`).
-    Queue {
-        agent_id: String,
+    /// `<prefix>.sync.request` with `subscribe`: a synced collection, from
+    /// the epoch and sequence it was read at. Each update's `prevSeq` is the
+    /// sequence this subscription last had (`createLiveRelay`,
+    /// `sync/handler.ts:105-143`).
+    Synced {
+        resource: Resource,
         epoch: String,
         last_seq: u64,
+        /// Held, not read: while it is, the collection is watched.
+        watch: Option<Arc<()>>,
     },
 }
 
@@ -173,6 +187,14 @@ impl Subscriptions {
     pub fn open_as(&mut self, id: &str, subscription: Subscription) -> String {
         self.by_id.insert(id.to_string(), subscription);
         id.to_string()
+    }
+
+    /// Ends an older client's subscription to a collection it subscribes to
+    /// again: it has one of each (`owned-subscriptions/index.ts:294-299`).
+    pub fn release_synced(&mut self, resource: &Resource) {
+        (self.by_id).retain(
+            |_, had| !matches!(had, Subscription::Synced { resource: r, .. } if r == resource),
+        );
     }
 
     /// Releasing an unknown id is not an error: Paseo acks it too.
@@ -437,17 +459,18 @@ fn route_one(
             Some(session(kind, Value::Object(payload)))
         }
         (
-            Subscription::Queue {
-                agent_id,
+            Subscription::Synced {
+                resource,
                 epoch,
                 last_seq,
+                watch: _,
             },
-            StoreEvent::Queue {
-                agent_id: changed,
+            StoreEvent::Synced {
+                resource: changed,
                 change,
             },
-        ) if changed == agent_id && change.epoch == *epoch && change.seq > *last_seq => {
-            let update = burrow_protocol::queue::Update {
+        ) if changed == resource && change.epoch == *epoch && change.seq > *last_seq => {
+            let update = burrow_protocol::synced::Update {
                 subscription_id: id.to_string(),
                 epoch: epoch.clone(),
                 prev_seq: *last_seq,
@@ -455,7 +478,7 @@ fn route_one(
                 event: change.delta.clone(),
             };
             *last_seq = change.seq;
-            Some(session(burrow_protocol::queue::UPDATE, update))
+            Some(session(&format!("{}.update", resource.prefix()), update))
         }
         (Subscription::Events { events }, StoreEvent::Providers { plain, compact })
             if events.contains("providers_snapshot_update") =>

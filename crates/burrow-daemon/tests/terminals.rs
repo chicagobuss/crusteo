@@ -325,9 +325,11 @@ async fn a_terminal_whose_program_exits_leaves_the_list() {
     let created = a
         .request(
             json!({"type": "create_terminal_request", "cwd": text(&folder),
-                        "command": "/bin/sh", "args": ["-c", "echo done; exit 3"]}),
+                        "command": "/bin/sh", "args": ["-c", "echo done; exit 3"],
+                        "name": "build"}),
         )
         .await;
+    assert_eq!(created["terminal"]["name"], "build", "{created}");
     assert_eq!(
         created["terminal"]["workspaceId"],
         workspace.as_str(),

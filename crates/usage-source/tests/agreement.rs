@@ -50,6 +50,38 @@ fn the_fixture_makes_the_pinned_rows() {
 }
 
 #[test]
+fn served_pace_fixture_makes_the_pinned_rows() {
+    let mut readings = BTreeMap::new();
+    let snapshot = feed::parse_usage(include_str!("fixtures/agreement/served_feed.json")).unwrap();
+    readings.insert(
+        "source:0".to_string(),
+        Reading {
+            snapshot,
+            eligibility: Vec::new(),
+        },
+    );
+    let updates: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/agreement/reports.json")).unwrap();
+    let daemon = reports::parse_reports("alpha", &updates, NOW).unwrap();
+    readings.insert("paseo:alpha".to_string(), daemon);
+    let merged = merge::merge(&readings);
+    let rows: Value = view::rows(&merged, NOW)
+        .iter()
+        .map(view::Row::to_json)
+        .collect();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/agreement/served_rows.json"
+    );
+    if std::env::var_os("UPDATE_USAGE_ROWS").is_some() {
+        let text = serde_json::to_string_pretty(&rows).unwrap() + "\n";
+        std::fs::write(path, text).unwrap();
+    }
+    let pinned: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(rows, pinned);
+}
+
+#[test]
 fn the_fixture_shows_each_account_once_named_by_the_feed() {
     let rows = rows();
     let keys: Vec<&str> = (rows.as_array().unwrap().iter())
@@ -72,10 +104,14 @@ fn the_fixture_shows_each_account_once_named_by_the_feed() {
     assert_eq!(claude["account"], "work");
     assert_eq!(claude["windows"][1]["name"], "weekly Global");
     assert_eq!(rows[3]["account"], "home");
-    assert_eq!(rows[2]["use_before"]["window"], "Gemini models (5h)");
+    assert_eq!(rows[0]["use_before"]["window"], "session");
+    assert_eq!(
+        rows[2]["use_before"]["window"], "Gemini models (5h)",
+        "Argon running fast (-9) is not Gemini's headline, so it suppresses nothing"
+    );
     let gemini: Vec<&str> = (rows[2]["groups"].as_array().unwrap().iter())
         .map(|group| group["name"].as_str().unwrap())
         .collect();
     assert_eq!(gemini, ["Gemini models", "Gemini 4 Argon"]);
-    assert_eq!(rows[2]["binding"], "argon-weekly");
+    assert_eq!(rows[2]["binding"], "gemini-weekly");
 }

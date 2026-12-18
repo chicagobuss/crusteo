@@ -70,6 +70,8 @@ enum Request {
     Stats,
     SetModel,
     SetThinking,
+    /// Whether the prompt pi just took starts a run, for the turn it is of.
+    Running(TurnToken),
 }
 
 struct Turn {
@@ -83,6 +85,8 @@ struct Turn {
     completing: bool,
     /// The daemon was told it started ([`Session::accepted`]).
     told: bool,
+    /// An extension's message came before pi answered the prompt.
+    extension_spoke: bool,
 }
 
 pub struct Session<L: Launcher> {
@@ -349,6 +353,7 @@ impl<L: Launcher> Session<L> {
                     ran: false,
                     completing: false,
                     told: false,
+                    extension_spoke: false,
                 });
                 self.settled = None;
                 self.assistant_message = None;
@@ -505,6 +510,7 @@ impl<L: Launcher> Session<L> {
                             ran: true,
                             completing: false,
                             told: true,
+                            extension_spoke: false,
                         });
                         self.emit(ProviderEvent::TurnStarted {
                             turn: Some(token),
@@ -659,9 +665,14 @@ impl<L: Launcher> Session<L> {
                     let call_id = format!("pi-custom-{}", uuid::Uuid::new_v4());
                     self.item(history::custom_message(message, &text, &call_id));
                 }
-                // A message that started no run ends the turn.
-                if self.turn.as_ref().is_some_and(|t| !t.ran) {
-                    self.complete(Vec::new());
+                match &mut self.turn {
+                    // Extensions speak while pi prepares a prompt (an input
+                    // handler, a compaction's end), and a run usually follows:
+                    // pi's answer to the prompt settles it.
+                    Some(turn) if !turn.told => turn.extension_spoke = true,
+                    // A message that started no run ends the turn.
+                    Some(turn) if !turn.ran => self.complete(Vec::new()),
+                    _ => {}
                 }
             }
             _ => {}
@@ -807,9 +818,30 @@ impl<L: Launcher> Session<L> {
             }
             Request::Prompt => {
                 self.accepted();
-                // A prompt an extension command handled starts no run.
-                let ran = self.turn.as_ref().is_none_or(|t| t.ran);
-                if data["disposition"] == "handled" && !ran {
+                let Some(turn) = self.turn.as_ref().filter(|t| !t.ran) else {
+                    return;
+                };
+                // What the extension did may be all there is, or the start
+                // of a run.
+                if data["disposition"] == "handled" || turn.extension_spoke {
+                    let running = Request::Running(turn.token.clone());
+                    self.request(running, json!({"type": "get_state"}));
+                }
+            }
+            Request::Running(asked) => {
+                if !(self.turn.as_ref()).is_some_and(|t| t.token == asked && !t.ran) {
+                    return;
+                }
+                if !ok {
+                    self.interrupting = None;
+                    self.turn = None;
+                    self.emit(ProviderEvent::TurnFailed {
+                        turn: Some(asked),
+                        error,
+                        code: None,
+                        diagnostic: None,
+                    });
+                } else if data["isStreaming"] != true {
                     self.complete(Vec::new());
                 }
             }
@@ -1029,8 +1061,8 @@ fn image_hint(image: &Image) -> String {
         .decode(image.data.as_bytes())
         .map_err(|e| e.to_string())
         .and_then(|bytes| {
-            let dir = std::env::temp_dir().join("burrow-pi-images");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dir = burrow_provider::owner_only::temp_folder("burrow-pi-images")
+                .map_err(|e| e.to_string())?;
             let path = dir.join(format!("{}.{extension}", uuid::Uuid::new_v4()));
             std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
             Ok(path)

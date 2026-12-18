@@ -21,6 +21,7 @@ async fn burrow_find_through_reef_follows_routing() {
         name: "box".into(),
         endpoint: Some(running.local_addr.to_string()),
         password: None,
+        disabled: false,
     }];
     let device = Device {
         name: "test phone".into(),

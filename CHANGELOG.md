@@ -7,6 +7,178 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-17
+
+0.3.1 follows Paseo 0.21.5: the Waiting state, Paseo 0.21's archive lists, and its fixes to finish
+notices and providers, together with tighter handling of passwords, files and secrets. Highlights:
+
+- **Drop images into a message**, in the desktop app and Skiff, or paste copied image files.
+- **Waiting:** an agent between turns that still waits on a background command, or on another
+  agent, shows as Waiting instead of done.
+- **Antigravity agents take a message mid-turn**, and the button says Interrupt for agents that
+  can't.
+- **Paseo 0.21's archive works with Burrow**, and an archived workspace can be unarchived.
+- **Safer by default:** Burrow's password stays out of agents' terminals and scripts, conversations
+  on disk are readable only by their owner, and Reef scrubs more secrets from what it records.
+
+### Added
+
+- **A Waiting state, as Paseo 0.21 has it.** An agent between turns that still waits on a background
+  command, or on another agent it asked to hear from, now shows as Waiting in crusteo, Skiff and
+  `burrow ls` instead of done or ready to review. Burrow counts what each agent waits on and sends
+  it as Paseo does; a client that does not know the state is told "running", as Paseo tells it.
+- **Burrow knows what Claude runs in the background.** A command or monitor Claude left running now
+  keeps its CLI alive while the agent is idle (an idle release used to stop both), shows the agent
+  as Waiting, and makes a finish notice to another agent say there is more to come.
+- **Paseo's archive works with Burrow.** Paseo 0.21's app replaced its History page with lists of
+  archived workspaces and agents, which a Burrow host left empty. They now fill, search and stay up
+  to date, and **an archived workspace can be unarchived**, with the agents archived along with it.
+  A worktree that archiving removed is made again on the branch it was last on; changes that were
+  never committed are gone, as they were when it was archived.
+- **Manage Reef's hosts from the desktop Hosts pane.** Reef now accepts `POST /api/hosts` (`add`,
+  `update`, `remove`) with the same device-token and `Origin` checks as `/api/labels` and
+  `/api/settings`, and supports a `disabled` flag in `hosts.json` so a host can be paused without
+  losing its address or password. In reef mode, the Hosts pane shows each host's upstream address
+  and lets you add, edit, pause/enable, or remove Reef's hosts directly, with actions grouped into
+  two rows so host details stay readable.
+- **An extension can keep hosts and agents off the screen.** A crusteo or Reef built with an
+  extension of its own can give a filter by name. What it covers leaves every view, Find, History
+  and notification in crusteo and Skiff, with the agents it started; the agents carry on, and
+  archiving a workspace or restarting a host still counts them. Reef can also be run as a library
+  with an extension that answers at `/api/extensions/<name>`, and an extension can put switches of
+  its own in Settings.
+- **Drop images into a message.** Image files dropped anywhere on a conversation, or on New Agent in
+  crusteo, are attached as pasted ones are; Skiff takes them in a desktop browser too. Pasting image
+  files copied in Explorer or Finder now attaches them in crusteo, where it pasted their paths.
+
+### Changed
+
+- **Antigravity agents take a message mid-turn.** A message sent to one while it worked waited for
+  its turn to end, and steering it stopped the turn. It now joins the turn, as it does for Claude
+  and Codex: agy finishes the step it is on, reads it and carries on. Burrow runs `agy acp` for this,
+  as Paseo does, instead of agy's print mode. It **needs agy 1.5.31 or later**; existing agents
+  carry on with their conversations. Stopping an Antigravity agent no longer restarts its CLI, its
+  thinking and context use show, and Burrow removes the plugin it kept in `~/.gemini`.
+- **"Interrupt" where a message would stop the turn.** For an agent that can't take a message
+  mid-turn (Cursor, OpenCode, Gemini), "Send now" in crusteo and "Steer" in Skiff stop its turn and
+  start another. The button now says so, as does crusteo's hint beside the composer.
+- **Messages between agents name the other agent wherever it is.** crusteo and Skiff looked only on
+  the conversation's own host and only for a full id, so a message to an agent on another host, or
+  one sent by a short id or a name, showed eight characters of the id. They now find the agent as
+  Reef does when it delivers the message, and the name opens it. One that was archived since is
+  named from Reef's search index (`GET /api/agents/<id>`).
+- **Skiff's details are short boxes that scroll down, not sideways.** Opening a tool call, a thought
+  or a message between agents in Skiff shows its text wrapped in a box about six lines tall that
+  scrolls by itself and keeps its place while the conversation updates. Text in it can be selected;
+  a tap elsewhere in the conversation, or on another row, closes it, and typing a reply doesn't.
+- **Gemini's gauge shows its own weekly limit.** It showed whichever limit was being spent fastest,
+  so a little use of the Claude and GPT models Antigravity also offers, which have a small limit of
+  their own, turned the needle red while Gemini's week was on pace. Every limit is still in the
+  table. A usage feed that sends its own pace still chooses its own headline.
+- **The "use" badge only appears when the account's headline slack is above +5.** Local
+  `use_before_reset` now checks that the constraining window has a known pace with unrounded slack
+  above +5 before offering an expiring window, so an account running behind on its weekly limit no
+  longer shows "use" beside a negative headline number; a served `use_before` from a usage feed is
+  still taken as sent.
+- **Usage gauges draw the usage feed's own pace when it sends one.** When a usage feed includes
+  `pace` on a pool and its windows, crusteo's title bar and Reef's `usage` view use the feed's
+  binding window, severity, slack, dial angle, per-window table pace and `use_before` decision
+  while the reading is fresh, and fall back to local pace math when `pace` is absent, malformed,
+  stale, retained, or after merge/dedupe changes a pool's windows.
+- **Find and History rank matching agent names first.** Typing a literal query in Find (`Cmd/Ctrl+F`)
+  now puts matching agent names (including agents in collapsed lanes) above labels, hosts,
+  workspaces and body-text matches, and splits multi-word queries across name and host the way
+  History's grep does. Docked History (`Ctrl+H`) and Paseo's History screen lift agent-name matches
+  above reply/workspace/host matches while preserving the active sort within each tier; `?` Ask
+  queries are unchanged.
+
+### Fixed
+
+- **Archiving a workspace no longer throws away uncommitted work.** Burrow removed the worktree
+  whatever was in it, so an agent or a script that archived a workspace could delete changes nobody
+  had been asked about. As Paseo does since 0.19, it now keeps a worktree that has uncommitted
+  changes or new files, says where it is and why, and removes it only when the request says
+  `force`; a worktree with another one inside it is kept too. The `archive_workspace` tool agents
+  have takes `force` as well. crusteo forces only what its confirmation listed, and says so when a
+  worktree was kept.
+- **A new terminal keeps the name it was made with.** Burrow called every one "Terminal 1", "Terminal
+  2" and so on, so `paseo terminal create --name build` made one that `paseo terminal capture build`
+  could not find.
+- **Reef's record of a turn says what began it.** A turn another agent's message or notice began was
+  recorded with no prompt, and marked as begun before Reef was reading, so most turns in a fleet
+  of agents that talk to each other had none. `turn_finished` records now have the message as their
+  `prompt`, and a new `prompt_from` says whose words it is.
+- **A second Burrow on the same state is refused.** Running `burrow` with no command while it was
+  already running, on another port, started a second one that sent agents their waiting messages
+  again and mixed its own entries into their conversations, which then lost their end at the next
+  restart. It now stops at once and says which Burrow has it.
+- **Reef no longer skips an agent whose history lost its end.** After Burrow set aside the damaged end
+  of a conversation, Reef recorded nothing more of it until it had grown past where it was. Burrow
+  now marks such a history as a new one, and Reef notices one that got shorter.
+- **Archiving a workspace only deletes the worktree Burrow made.** If you had replaced its folder with
+  something else, archiving deleted that instead. Commits made on no branch, or while the workspace
+  was being archived, are kept too.
+- **Claude reads a steer while its command runs.** A steer into a Claude agent joined the turn at
+  once, but Claude read it only when the command it was running ended, minutes later for a build.
+  Burrow now has Claude Code move that command to the background, as Ctrl+B does in its terminal:
+  the command keeps running, and Claude reads the message within seconds.
+- **Stop always stops.** When an agent's CLI ignored Stop, Burrow gave up after 15 seconds and the turn
+  ran on, however often you pressed it. Now Burrow ends the CLI with the turn after 10 seconds, or at
+  once if you press Stop again after 2. Your next prompt picks the conversation up. That holds for
+  a Claude that has stopped reading what Burrow sends it, too.
+- **A reply is one message again when something lands while it streams.** A notice, or a prompt that
+  joined the turn, split the reply around it in the saved conversation, as Paseo 0.21.5 fixed too.
+- **Codex shows when it sleeps.** An agent waiting out a timer showed nothing; it now says how long.
+- **Pi's turns no longer end before they begin.** An extension that added a message while Pi prepared
+  a prompt made Burrow take the turn for finished.
+- **A CLI that answers its version check with nothing is asked again** within minutes, not once its
+  file changes.
+- **A tool client that is no agent can queue a prompt** behind a running turn (`send_agent_prompt` with
+  `activeTurnBehavior: "queue"`), as in Paseo 0.21.4.
+- **An agent that fails just as its background work ends is reported as failed.** In a narrow window
+  the agent following it was told it had finished.
+- **Removing a project also stops agents that came back while it was being removed.**
+- **All of Codex's models are offered.** Burrow asked Codex for its list once, and Codex now sends a
+  long one in pages.
+- **Burrow keeps its password to itself.** With a password set through the environment, worktree setup
+  scripts, git hooks, the terminals ACP agents open and the checks of each CLI's version could all
+  read it. Agents themselves never could.
+- **Conversations on disk are readable only by their owner.** On Linux and macOS, Burrow's folders of
+  agents, timelines, queues, schedules and images were readable by other users of the machine where
+  the home folder was. Burrow closes them when it starts, and Reef makes its log folder private.
+- **Reef scrubs more secrets from what it records.** Passwords and tokens written as JSON, or in a tool
+  call's field of that name, and those in agent and workspace titles. Long tool text is now scrubbed
+  before it is cut short, so a secret at the cut is not left half there.
+- **Idle agents keep their CLI when it was not upgraded.** Burrow looks at each CLI again every hour,
+  and took each look for an upgrade, so an idle agent's next prompt started its CLI again for nothing.
+- **A base branch that starts with `-` is refused** when making a worktree or comparing changes. Git
+  would have read it as an option.
+- **An agent hears when its queued prompt will never be delivered.** Archiving or deleting an agent
+  drops what is queued for it; an agent that sent one of those prompts and asked to hear how it went
+  was told nothing. It now gets one notice for each, naming the prompt, as in Paseo 0.21.4, and
+  still gets it if Burrow restarts in between.
+- **Deleting an agent just as it takes a prompt no longer leaves the sender waiting.** Rarely, an agent
+  that asked to hear how the prompt went was told nothing for up to a day.
+- **Two agents that wait on each other no longer keep waking each other.** Each one's finish notice
+  started a turn in the other, and that turn counted as work still to come, so both were told "not
+  done yet" again and again. A turn that only acknowledges notices, and a notice still queued, no
+  longer count, as in Paseo 0.21; a real prompt that joins such a turn makes it count again.
+- **A popped-out window's title bar buttons work on Windows.** Putting it back in its lane,
+  renaming, agent details, labels and colour all lay over the part of the bar that drags the
+  window, so Windows took the press and the click never came. When a window can't be put back, it
+  now says why; that message was set but never shown.
+- **Reef clears a host's saved password when its endpoint changes without a new password.**
+  Updating a host in Reef (`POST /api/hosts` `"update"`) no longer forwards the old address's saved
+  password to a new endpoint; re-sending the same endpoint keeps the saved password, supplying a
+  new password uses it, and the Hosts pane edit form states this explicitly.
+- **Enter on a full agent-name match in Find opens the chat without jumping.** When every query
+  term matches an agent's title and its loaded chat also mentions those words, Find now keeps the
+  snippet but opens the chat where it is instead of scrolling back to the oldest mention; partial
+  and text-only matches still jump to the matching message.
+- **Band bar buttons line up with lane headers on wide boards.** Column widths from `fit_width` are
+  now snapped to device pixels before computing band spans so cumulative rounding drift no longer
+  pushes band collapse buttons past the right edge of their band.
+
 ## [0.3.0] - 2026-12-11
 
 0.3.0 follows Paseo 0.19.1: each agent's queue lives on its host, saved across restarts, and

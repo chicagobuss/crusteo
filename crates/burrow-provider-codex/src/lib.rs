@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod background;
 pub mod blocking;
 pub mod catalog;
 pub mod history;
@@ -62,7 +63,7 @@ impl CodexProvider {
     /// for its models. `None` when it cannot be run.
     pub fn detect(binary: Option<&Path>) -> Option<Self> {
         let binary = binary.map_or_else(|| PathBuf::from("codex"), Path::to_path_buf);
-        let output = std::process::Command::new(&binary)
+        let output = burrow_provider::withhold_password(&mut std::process::Command::new(&binary))
             .arg("--version")
             .output()
             .ok()?;
@@ -213,7 +214,11 @@ fn thread_time(value: &Value) -> Option<i64> {
 
 fn probe(binary: &Path) -> Result<Catalog, String> {
     let mut client = blocking::Client::start(binary, None, PROBE_TIMEOUT)?;
-    let models = client.call("model/list", json!({}), PROBE_TIMEOUT)?;
+    let (mut pages, mut params) = (catalog::ModelPages::default(), Some(json!({})));
+    while let Some(asked) = params {
+        params = pages.add(&client.call("model/list", asked, PROBE_TIMEOUT)?);
+    }
+    let models = pages.list();
     let config = client
         .call("config/read", json!({}), PROBE_TIMEOUT)
         .unwrap_or(Value::Null);

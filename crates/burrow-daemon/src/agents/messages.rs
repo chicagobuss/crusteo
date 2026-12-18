@@ -410,6 +410,7 @@ async fn stood(
                 return Stood::Ended(match end {
                     End::Rejected { error } => error,
                     End::Undelivered { reason } => reason,
+                    End::Cleared(closure) => super::inbox::cleared(closure).into(),
                     End::Withdrawn => "The prompt was taken back before the agent got to it".into(),
                 });
             }
@@ -747,6 +748,9 @@ async fn deliver(
                     End::Rejected { error } | End::Undelivered { reason: error },
                 )) => {
                     return Err(error);
+                }
+                Some(Stand::Ended(End::Cleared(closure))) => {
+                    return Err(super::inbox::cleared(closure).into());
                 }
                 Some(Stand::Ended(End::Withdrawn)) | None => return Err(UNKNOWN.into()),
                 Some(Stand::Waiting { .. }) => {}

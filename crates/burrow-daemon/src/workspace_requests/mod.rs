@@ -11,13 +11,14 @@
 //! The work is split by seam: `projects` registers, creates, opens and
 //! removes projects, `forms` answers the reads a form makes, `worktree` cuts
 //! a worktree, `workspaces` serves `workspace.create`, `setup` runs the
-//! `paseo.json` scripts a workspace asks for, and `archive` archives a
-//! workspace and takes its worktree away.
+//! `paseo.json` scripts a workspace asks for, `archive` archives a
+//! workspace and takes its worktree away, and `restore` brings both back.
 
 mod archive;
 mod checkout;
 mod forms;
 mod projects;
+mod restore;
 mod setup;
 mod workspaces;
 mod worktree;
@@ -55,6 +56,15 @@ struct WorkspaceIdRequest {
     workspace_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveWorkspace {
+    request_id: String,
+    workspace_id: String,
+    #[serde(default)]
+    force: bool,
+}
+
 /// The kinds this module answers.
 pub const KINDS: &[&str] = &[
     "workspace.create.request",
@@ -67,6 +77,8 @@ pub const KINDS: &[&str] = &[
     "paseo_worktree_list_request",
     "workspace_setup_status_request",
     "archive_workspace_request",
+    "workspace.recovery.inspect.request",
+    "workspace.recovery.restore.request",
     "checkout_status_request",
     "project.remove.request",
 ];
@@ -152,8 +164,16 @@ pub fn handle(
             Box::pin(async move { setup_status(&daemon, request) })
         }
         "archive_workspace_request" => {
-            let request: WorkspaceIdRequest = parse(message)?;
+            let request: ArchiveWorkspace = parse(message)?;
             Box::pin(async move { archive_workspace_request(&daemon, request).await })
+        }
+        "workspace.recovery.inspect.request" => {
+            let request: WorkspaceIdRequest = parse(message)?;
+            Box::pin(async move { restore::inspect(&daemon, request).await })
+        }
+        "workspace.recovery.restore.request" => {
+            let request: WorkspaceIdRequest = parse(message)?;
+            Box::pin(async move { restore::restore_request(&daemon, request).await })
         }
         "checkout_status_request" => {
             let request: checkout::CheckoutStatus = parse(message)?;

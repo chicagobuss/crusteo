@@ -1,31 +1,25 @@
-//! What Antigravity offers: its one mode, the models `agy models` lists,
-//! the supported CLI versions, and the texts Paseo 0.12's plugin shows.
+//! What Antigravity offers: its one mode, the models `agy models` lists, and
+//! the supported CLI versions.
 
 use burrow_provider::{Mode, Model};
-use serde_json::{Value, json};
 
 pub const PROVIDER_ID: &str = "antigravity";
 pub const MODE: &str = "full-access";
-/// The first `agy` with the stream-json driver mode Paseo relies on.
-pub const MIN_VERSION: [u32; 3] = [1, 1, 15];
+/// The first `agy` whose ACP server loads the session's MCP tools up front
+/// and ends every steered prompt's turn.
+pub const MIN_VERSION: [u32; 3] = [1, 5, 31];
 
-/// The CLI has no stdio permission prompt, so the only mode skips them.
-pub fn modes() -> Vec<Mode> {
-    vec![Mode {
+/// Burrow starts agy skipping its permission prompts, which holds for as
+/// long as the CLI runs, so agy's other modes are not offered.
+pub fn mode() -> Mode {
+    Mode {
         id: MODE.into(),
         label: "Full access".into(),
-        description: Some(
-            "Antigravity cannot ask for permission when another app drives it. Paseo starts it with --dangerously-skip-permissions.".into(),
-        ),
+        description: Some("Runs every tool without asking.".into()),
         icon: Some("ShieldOff".into()),
         color_tier: Some("dangerous".into()),
         unattended: true,
-    }]
-}
-
-/// A `session.notice` as Paseo's plugin bridge turns it into a timeline item.
-pub fn notification(title: &str, description: &str) -> Value {
-    json!({"type": "notification", "level": "warning", "message": format!("{title}\n{description}")})
+    }
 }
 
 /// `agy models`: one `id<TAB>label` per line. Effort is part of the id
@@ -106,12 +100,12 @@ mod tests {
     }
 
     #[test]
-    fn versions_from_1_1_15() {
+    fn versions_from_the_first_with_what_burrow_needs() {
         assert_eq!(parse_version("1.4.2\n"), Some([1, 4, 2]));
         assert_eq!(parse_version("agy 1.4.2"), None);
         assert_eq!(parse_version("1.4"), None);
-        assert!(supported([1, 1, 15]) && supported([1, 2, 0]) && supported([2, 0, 0]));
-        assert!(!supported([1, 1, 14]));
+        assert!(supported([1, 5, 31]) && supported([1, 6, 0]) && supported([2, 0, 0]));
+        assert!(!supported([1, 5, 30]));
     }
 
     #[test]

@@ -62,6 +62,7 @@ pub struct ReefConfig {
     pub search: Option<crate::search::Config>,
     /// The services `/api/proxy/<name>/` passes to (`proxy.json`).
     pub proxy: Option<crate::proxy::Config>,
+    pub extension: Option<std::sync::Arc<dyn crate::extension::Extension>>,
 }
 
 impl ReefConfig {
@@ -81,6 +82,7 @@ impl ReefConfig {
             barriers: Default::default(),
             search: None,
             proxy: None,
+            extension: None,
         }
     }
 }

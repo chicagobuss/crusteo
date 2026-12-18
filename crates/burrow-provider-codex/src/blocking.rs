@@ -23,7 +23,7 @@ impl Client {
     /// Starts `binary app-server` and initializes it.
     pub fn start(binary: &Path, cwd: Option<&Path>, timeout: Duration) -> Result<Self, String> {
         let mut command = std::process::Command::new(binary);
-        command
+        burrow_provider::withhold_password(&mut command)
             .arg("app-server")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

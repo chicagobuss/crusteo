@@ -102,6 +102,7 @@ pub async fn reef_configured(
             name: name.to_string(),
             endpoint: Some(daemon.endpoint()),
             password: None,
+            disabled: false,
         })
         .collect();
     let mut config = ReefConfig::new(
@@ -142,6 +143,10 @@ pub struct Phone {
     pub notifications: Vec<Value>,
     pub settings: Value,
     pub pongs: usize,
+    /// Each time it was told to drop all it holds.
+    pub hidden: Vec<i64>,
+    /// What Find offers, when it last changed.
+    pub search: Value,
     /// The tiers: each value's colour, and every place to filter by.
     pub tiers: Value,
 }
@@ -250,6 +255,8 @@ impl Phone {
             notifications: Vec::new(),
             settings: Value::Null,
             pongs: 0,
+            hidden: Vec::new(),
+            search: Value::Null,
             tiers: Value::Null,
         };
         phone
@@ -396,6 +403,8 @@ impl Phone {
             "settings" => self.settings = message["settings"].clone(),
             "notification" => self.notifications.push(message.clone()),
             "pong" => self.pongs += 1,
+            "search" => self.search = message["search"].clone(),
+            "hidden" => self.hidden.extend(message["at"].as_i64()),
             "error" => self.errors.push(message.clone()),
             _ => {}
         }

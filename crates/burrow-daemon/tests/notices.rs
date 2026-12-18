@@ -13,6 +13,7 @@ use std::time::Duration;
 use burrow_daemon::client::Client;
 use burrow_daemon::{Config, Daemon, Running, start};
 use burrow_protocol::barrier::{Barriers, Gate};
+use burrow_protocol::directory::AttentionReason;
 use burrow_provider::controlled::{ControlledProvider, Controller, Sessions};
 use burrow_provider::echo::EchoProvider;
 use serde_json::{Value, json};
@@ -186,14 +187,14 @@ impl Harness {
         let token = self.daemon.mcp.token(caller);
         let args = json!({"title": "Child", "provider": "controlled/test-1",
                           "initialPrompt": "go", "settings": {"modeId": "default"}});
-        let mut made = tokio::task::spawn_blocking(move || rpc(&url, &token, "create_agent", args));
-        let mut cli = tokio::select! {
-            cli = self.sessions.next() => cli,
-            made = &mut made => panic!("created no CLI: {:?}", made.unwrap()),
-        };
-        let t = cli.prompt().await.turn_id;
-        cli.started(&t);
-        let made = made.await.unwrap();
+        let made = tokio::task::spawn_blocking(move || rpc(&url, &token, "create_agent", args));
+        let (made, (cli, t)) = tokio::join!(made, async {
+            let mut cli = self.sessions.next().await;
+            let t = cli.prompt().await.turn_id;
+            cli.started(&t);
+            (cli, t)
+        });
+        let made = made.unwrap();
         let child = (made["result"]["structuredContent"]["agentId"].as_str())
             .unwrap_or_else(|| panic!("no child: {made}"))
             .to_string();
@@ -367,6 +368,27 @@ async fn a_permission_request_is_told_at_once() {
     h.stop().await;
 }
 
+/// Work that will not wake the child (a server Codex left running) is no
+/// reason to keep following it: its turn's end is its last notice, though
+/// it shows as waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn work_that_will_not_wake_the_child_ends_the_watch() {
+    let mut h = harness().await;
+    let (caller, child, cli, t) = child_running_t(&mut h).await;
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: false,
+    });
+    cli.reply(&t, "the server is up");
+    cli.complete(&t);
+    let notices = h.told(&caller, "the server is up", "the turn").await;
+    let only = notices[0].to_string();
+    assert!(!only.contains("background work"), "{only}");
+    until_waiting(&h, &caller, None).await;
+    until_waiting(&h, &child, Some(1)).await;
+    h.stop().await;
+}
+
 /// `finish-subscriptions.test.ts:611` and `:659`: a turn that ends with
 /// background work pending is told at once, naming it; the child settling
 /// sends the last `finished`.
@@ -374,7 +396,10 @@ async fn a_permission_request_is_told_at_once() {
 async fn a_child_with_work_pending_is_followed_until_it_settles() {
     let mut h = harness().await;
     let (caller, _child, cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     cli.reply(&t, "waiting for the build");
     cli.complete(&t);
     let notices = h.told(&caller, "waiting for the build", "the turn").await;
@@ -383,7 +408,10 @@ async fn a_child_with_work_pending_is_followed_until_it_settles() {
         first.contains("It still has background work that will wake it."),
         "{first}"
     );
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: false });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 0,
+        wakes: false,
+    });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let notices = loop {
         let notices = h.notices(&caller).await;
@@ -399,6 +427,428 @@ async fn a_child_with_work_pending_is_followed_until_it_settles() {
     h.stop().await;
 }
 
+/// Acknowledges every prompt `cli` gets, as an agent told something does.
+/// It takes a moment over each: two agents keep each other going only while
+/// their turns overlap.
+async fn acknowledge(mut cli: Controller) {
+    loop {
+        let turn = cli.prompt().await.turn_id;
+        cli.started(&turn);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cli.reply(&turn, "noted");
+        cli.complete(&turn);
+    }
+}
+
+/// Two agents that cannot be steered, A and B, each asked by the other to
+/// say how it finishes. B has finished, and its notice waits for A's turn,
+/// which still runs: A, B, A's CLI and turn, and B's CLI.
+async fn each_follows_the_other(
+    h: &mut Harness,
+) -> (String, String, (Controller, String), Controller) {
+    let (a, b) = (h.create("deaf").await, h.create("deaf").await);
+    h.prompt(&b, &a, "ask a", "queue").await;
+    let mut cli_a = h.deaf.next().await;
+    let turn_a = cli_a.prompt().await.turn_id;
+    cli_a.started(&turn_a);
+    h.prompt(&a, &b, "ask b", "queue").await;
+    // Work after A's message: alone, it would stand for A's report to B.
+    cli_a.emit(burrow_provider::ProviderEvent::Item {
+        turn: Some(turn_a.clone()),
+        item: json!({"type": "tool_call", "callId": "bash-1", "name": "Bash",
+                     "status": "running", "detail": {"type": "unknown"}}),
+    });
+    let mut cli_b = h.deaf.next().await;
+    let turn_b = cli_b.prompt().await.turn_id;
+    cli_b.started(&turn_b);
+    cli_b.reply(&turn_b, "did b");
+    cli_b.complete(&turn_b);
+    let sync = json!({"type": "agent.queue.sync.request", "args": {"agentId": a}});
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !h.request(sync.clone()).await.to_string().contains("did b") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "B's notice never waited for A"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (a, b, (cli_a, turn_a), cli_b)
+}
+
+/// #11969 ("reciprocal subscriptions settle cleanly when finish notices
+/// queue on non-steering providers"): each one's notice starts a turn in
+/// the other, which is no work to wait on, so both subscriptions end and
+/// the agents stop waking each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_that_follow_each_other_settle() {
+    let mut h = harness().await;
+    let (a, b, (cli_a, turn_a), cli_b) = each_follows_the_other(&mut h).await;
+    cli_a.reply(&turn_a, "did a");
+    cli_a.complete(&turn_a);
+    let acknowledging = [
+        tokio::spawn(acknowledge(cli_a)),
+        tokio::spawn(acknowledge(cli_b)),
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !h.daemon.finish.records().is_empty() {
+        let told = (h.notices(&a).await.len(), h.notices(&b).await.len());
+        assert!(
+            tokio::time::Instant::now() < deadline && told.0 <= 2 && told.1 <= 2,
+            "the agents keep waking each other: {told:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.told(&a, "did b", "B's end").await;
+    h.told(&b, "did a", "A's end").await;
+    for task in acknowledging {
+        task.abort();
+    }
+    h.stop().await;
+}
+
+/// #11969: a turn that ends with only a notice waiting behind it leaves the
+/// agent settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notice_still_queued_is_no_work_to_wait_on() {
+    // Long enough that B's notice still waits when A's end is looked at.
+    let mut config = Config::ephemeral();
+    config.timing.inbox_quiet = Duration::from_millis(800);
+    config.timing.inbox_cap = Duration::from_secs(5);
+    let mut h = harness_with(config).await;
+    let (_a, b, (cli_a, turn_a), _cli_b) = each_follows_the_other(&mut h).await;
+    cli_a.reply(&turn_a, "did a");
+    cli_a.complete(&turn_a);
+    let told = h.told(&b, "did a", "A's end").await;
+    let told = told[0].to_string();
+    assert!(!told.contains("You will be notified again"), "{told}");
+    h.stop().await;
+}
+
+/// #11969: a followed child's turn of nothing but notices is not told while
+/// its work goes on; a real prompt that joins such a turn makes it one that
+/// is ("steering a real prompt into a running notification-only turn
+/// promotes it to real work").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_childs_turn_of_notices_is_told_only_with_a_real_prompt_in_it() {
+    let mut h = harness().await;
+    let (caller, child, mut cli, t) = child_running_t(&mut h).await;
+    let helper = h.create("echo").await;
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
+    cli.reply(&t, "waiting for the build");
+    cli.complete(&t);
+    h.told(&caller, "waiting for the build", "the turn").await;
+
+    h.prompt(&child, &helper, "help", "steer").await;
+    let quiet = cli.prompt().await.turn_id;
+    cli.started(&quiet);
+    cli.reply(&quiet, "the helper is done");
+    cli.complete(&quiet);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let notices = h.notices(&caller).await;
+    assert_eq!(notices.len(), 1, "{notices:#?}");
+
+    h.prompt(&child, &helper, "help again", "steer").await;
+    let joined = cli.prompt().await.turn_id;
+    cli.started(&joined);
+    tokio::join!(
+        h.prompt_with(&helper, &child, "now do this", "steer", false),
+        async {
+            let steer = cli.steer().await;
+            cli.steered(&steer.message_id, burrow_provider::SteerAnswer::Joined);
+        }
+    );
+    cli.reply(&joined, "did this");
+    cli.complete(&joined);
+    let notices = h.told(&caller, "did this", "the turn with work").await;
+    let last = notices.last().unwrap().to_string();
+    assert!(last.contains("background work that will wake it"), "{last}");
+    h.stop().await;
+}
+
+/// #11969's `recheckOnStop`: a delegate's last notice joins the child's
+/// turn, and the turn ends before the delegate's watch does. Nothing starts
+/// the child again, so the child's own watch must look once more or its
+/// caller never hears that it settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_turn_ends_as_its_delegates_notice_joins_it_settles() {
+    let mut h = harness().await;
+    let (caller, child, mut cli, t) = child_running_t(&mut h).await;
+    let delegate = h.create("echo").await;
+    let delivered = h.barriers.arm("notice-delivered");
+    h.prompt(&child, &delegate, "subtask", "steer").await;
+    let steer = cli.steer().await;
+    cli.steered(&steer.message_id, burrow_provider::SteerAnswer::Joined);
+    reached(&delivered, "notice-delivered").await;
+    cli.reply(&t, "did it all");
+    cli.complete(&t);
+    let notices = h.told(&caller, "did it all", "the turn").await;
+    let first = notices[0].to_string();
+    assert!(first.contains("You will be notified again"), "{first}");
+    delivered.release();
+    settles(&mut h, &caller, 1).await;
+    h.stop().await;
+}
+
+/// Waits for the notice after the first `known`: the last, saying the child
+/// settled.
+async fn settles(h: &mut Harness, caller: &str, known: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let notices = h.notices(caller).await;
+        if let Some(last) = notices.get(known) {
+            let last = last.to_string();
+            assert!(last.contains("finished."), "{last}");
+            assert!(!last.contains("You will be notified again"), "{last}");
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never told the child settled: {notices:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A turn that fails while the notice of the one before is on its way is
+/// told as failed, though by then the child has nothing left to wait on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_is_not_taken_for_the_child_settling() {
+    let mut h = harness().await;
+    let (caller, child, cli, t) = child_running_t(&mut h).await;
+    let wakes = |wakes| burrow_provider::ProviderEvent::BackgroundWork {
+        running: u64::from(wakes),
+        wakes,
+    };
+    cli.emit(wakes(true));
+    let claim = h.barriers.arm("notice-claim");
+    cli.reply(&t, "waiting for the build");
+    cli.complete(&t);
+    reached(&claim, "notice-claim").await;
+    cli.self_started("own-1");
+    h.until_running(&child, true).await;
+    cli.emit(wakes(false));
+    cli.fail("own-1", "the build broke");
+    h.until_running(&child, false).await;
+    claim.release();
+    let notices = settled(&mut h, &caller, 2).await;
+    assert_eq!(notices.len(), 2, "{notices:#?}");
+    assert!(notices[1].to_string().contains("errored"), "{notices:#?}");
+    h.stop().await;
+}
+
+/// The same, the watch waiting on what becomes of a newer prompt as the
+/// child settles, and then fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_while_a_watch_waits_is_not_taken_for_settling() {
+    let mut config = Config::ephemeral();
+    config.timing.inbox_quiet = Duration::from_millis(1500);
+    config.timing.inbox_cap = Duration::from_secs(5);
+    let mut h = harness_with(config).await;
+    let (caller, child, cli, t) = child_running_t(&mut h).await;
+    let wakes = |wakes| burrow_provider::ProviderEvent::BackgroundWork {
+        running: u64::from(wakes),
+        wakes,
+    };
+    cli.emit(wakes(true));
+    cli.reply(&t, "waiting for the build");
+    cli.complete(&t);
+    h.told(&caller, "waiting for the build", "the turn").await;
+    let newer = h.prompt(&caller, &child, "more", "queue").await;
+    let settling = h.barriers.arm("watch-settling");
+    cli.emit(wakes(false));
+    reached(&settling, "watch-settling").await;
+    settling.release();
+    cli.self_started("own-1");
+    h.until_running(&child, true).await;
+    cli.fail("own-1", "the build broke");
+    h.until_running(&child, false).await;
+    let withdraw = json!({"type": "agent.queue.withdraw.request", "agentId": child,
+                          "messageId": newer["structuredContent"]["messageId"]});
+    assert_eq!(h.request(withdraw).await["withdrawn"], true);
+    let notices = settled(&mut h, &caller, 2).await;
+    assert!(notices[1].to_string().contains("errored"), "{notices:#?}");
+    h.stop().await;
+}
+
+/// The same with nothing to wait on: the child fails between its watch seeing
+/// that its work is done and deciding that it settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failure_just_as_a_child_settles_is_told() {
+    let mut h = harness().await;
+    let (caller, child, cli, t) = child_running_t(&mut h).await;
+    let wakes = |wakes| burrow_provider::ProviderEvent::BackgroundWork {
+        running: u64::from(wakes),
+        wakes,
+    };
+    cli.emit(wakes(true));
+    cli.reply(&t, "waiting for the build");
+    cli.complete(&t);
+    h.told(&caller, "waiting for the build", "the turn").await;
+    let settling = h.barriers.arm("watch-settling");
+    cli.emit(wakes(false));
+    reached(&settling, "watch-settling").await;
+    cli.self_started("own-1");
+    h.until_running(&child, true).await;
+    cli.fail("own-1", "the build broke");
+    h.until_running(&child, false).await;
+    settling.release();
+    let notices = settled(&mut h, &caller, 2).await;
+    assert!(notices[1].to_string().contains("errored"), "{notices:#?}");
+    h.stop().await;
+}
+
+/// A prompt that joined a turn is still the queue's for a moment as the turn
+/// ends. Once it is not, nothing more happens to the child, and its caller
+/// hears that it settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_turn_ends_before_its_steer_is_bound_settles() {
+    let mut h = harness().await;
+    let (caller, child, mut cli, t) = child_running_t(&mut h).await;
+    let other = h.create("echo").await;
+    let (_, sent) = tokio::join!(
+        h.prompt_with(&other, &child, "and this", "steer", false),
+        async {
+            let steer = cli.steer().await;
+            let sent = h.barriers.arm("dispatch-sent");
+            cli.steered(&steer.message_id, burrow_provider::SteerAnswer::Joined);
+            reached(&sent, "dispatch-sent").await;
+            sent
+        }
+    );
+    cli.reply(&t, "did both");
+    cli.complete(&t);
+    let notices = h.told(&caller, "did both", "the turn").await;
+    assert!(notices[0].to_string().contains("queued messages"));
+    sent.release();
+    settles(&mut h, &caller, 1).await;
+    h.stop().await;
+}
+
+/// A child waits on a delegate whose last notice its user takes back before
+/// the child has it: no turn of the child's follows, and its caller hears
+/// that it settled all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_whose_delegates_last_notice_is_withdrawn_settles() {
+    let mut config = Config::ephemeral();
+    config.timing.inbox_quiet = Duration::from_millis(800);
+    config.timing.inbox_cap = Duration::from_secs(5);
+    let mut h = harness_with(config).await;
+    let (caller, child, cli, t) = child_running_t(&mut h).await;
+    let delegate = h.create("controlled").await;
+    h.prompt(&child, &delegate, "subtask", "interrupt").await;
+    let mut delegate_cli = h.sessions.next().await;
+    let subtask = delegate_cli.prompt().await.turn_id;
+    delegate_cli.started(&subtask);
+    cli.reply(&t, "waiting on my helper");
+    cli.complete(&t);
+    h.told(&caller, "agents it is waiting on", "the turn").await;
+    delegate_cli.reply(&subtask, "helped");
+    delegate_cli.complete(&subtask);
+    let sync = json!({"type": "agent.queue.sync.request", "args": {"agentId": child}});
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let notice = loop {
+        let queue = h.request(sync.clone()).await;
+        if let Some(id) = queue["snapshot"]["items"][0]["value"]["id"].as_str() {
+            break id.to_string();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never queued");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let withdraw = json!({"type": "agent.queue.withdraw.request", "agentId": child,
+                          "messageId": notice});
+    let withdrawn = h.request(withdraw).await;
+    assert_eq!(withdrawn["withdrawn"], true, "{withdrawn}");
+    settles(&mut h, &caller, 1).await;
+    h.stop().await;
+}
+
+/// Paseo 0.21's `waitingOn`: the child between turns waits on its CLI's
+/// background work, and the caller on the child until it settles, with the
+/// workspace as its agents. Nothing of it moves `updatedAt`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_waits_on_its_background_work_and_on_the_agents_it_prompted() {
+    use burrow_protocol::directory::StateBucket;
+    let mut h = harness().await;
+    let (caller, child, cli, t) = child_running_t(&mut h).await;
+    until_waiting(&h, &caller, Some(1)).await;
+    until_waiting(&h, &child, None).await;
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 2,
+        wakes: true,
+    });
+    until_waiting(&h, &child, Some(2)).await;
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
+    until_waiting(&h, &child, Some(1)).await;
+    let status = |h: &Harness| {
+        h.daemon.read(|store| {
+            let (workspace, _) = store.workspaces.iter().next().expect("a workspace");
+            let workspace = store.workspace_descriptor(workspace);
+            (workspace.status, workspace.waiting_on)
+        })
+    };
+    assert_eq!(status(&h), (StateBucket::Running, Some(2)));
+    cli.reply(&t, "waiting for the build");
+    cli.complete(&t);
+    h.told(&caller, "waiting for the build", "the turn").await;
+    h.until_running(&caller, false).await;
+    assert_eq!(
+        status(&h),
+        (StateBucket::Waiting, Some(2)),
+        "before its unread reply"
+    );
+    let updated = |h: &Harness| {
+        (h.daemon).read(|store| store.agents.get(&child).map(|a| a.updated_at.clone()))
+    };
+    let before = updated(&h);
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 0,
+        wakes: false,
+    });
+    until_waiting(&h, &child, None).await;
+    until_waiting(&h, &caller, None).await;
+    assert_eq!(updated(&h), before);
+    h.until_running(&caller, false).await;
+    assert_eq!(status(&h), (StateBucket::Attention, None));
+    h.stop().await;
+}
+
+/// A CLI that exits takes its background work with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_whose_cli_exited_waits_on_nothing() {
+    let mut h = harness().await;
+    let (_caller, child, cli, t) = child_running_t(&mut h).await;
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
+    cli.complete(&t);
+    until_waiting(&h, &child, Some(1)).await;
+    drop(cli);
+    until_waiting(&h, &child, None).await;
+    h.stop().await;
+}
+
+async fn until_waiting(h: &Harness, agent: &str, on: Option<u64>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = (h.daemon).read(|store| store.agents.get(agent).map(|a| a.waiting_on));
+        if now == Some(on) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{agent} waits on {now:?}, never {on:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// `finish-subscriptions.test.ts:820`, with the limit shortened: a child
 /// that keeps its work pending gets a last `finished` once the follow limit
 /// passes (24 hours by default; the rule itself is tested with the time
@@ -409,7 +859,10 @@ async fn the_follow_limit_ends_the_watch_with_a_last_finished() {
     config.timing.follow_limit = Duration::from_millis(800);
     let mut h = harness_with(config).await;
     let (caller, _child, cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     cli.reply(&t, "waiting for the build");
     cli.complete(&t);
     h.told(&caller, "It still has background work", "the turn")
@@ -454,14 +907,20 @@ async fn a_turns_notice_reaches_its_caller_once_held_at_each_point() {
 async fn a_turn_the_child_runs_while_a_notice_is_sent_is_told_next() {
     let mut h = harness().await;
     let (caller, child, cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     let claim = h.barriers.arm("notice-claim");
     cli.reply(&t, "did t");
     cli.complete(&t);
     reached(&claim, "notice-claim").await;
     cli.self_started("own-1");
     h.until_running(&child, true).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: false });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 0,
+        wakes: false,
+    });
     cli.reply("own-1", "did u");
     cli.complete("own-1");
     h.until_running(&child, false).await;
@@ -504,7 +963,10 @@ async fn two_prompts_in_one_turn_are_told_once() {
 async fn a_followed_child_whose_cli_exits_is_told_closed() {
     let mut h = harness().await;
     let (caller, _child, mut cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     cli.reply(&t, "waiting for the build");
     cli.complete(&t);
     h.told(&caller, "It still has background work", "T's end")
@@ -635,6 +1097,164 @@ async fn a_report_that_could_not_be_saved_does_not_stand_for_the_notice() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// Paseo #13128 (`finish-subscriptions.test.ts`, "a lead waits only on the
+/// workers it asked to hear from"): a caller whose turn ends while it waits
+/// on a child raises no "finished" alert; the reply it gives once told does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_waiting_on_a_child_alerts_with_its_reply_after() {
+    let mut h = harness().await;
+    let mut changes = h.daemon.changes();
+    let caller = h.create("controlled").await;
+    let work = json!({"type": "send_agent_message_request", "agentId": caller,
+                      "text": "work", "messageId": "person-1"});
+    h.request(work).await;
+    let mut caller_cli = h.sessions.next().await;
+    let ct = caller_cli.prompt().await.turn_id;
+    caller_cli.started(&ct);
+    let child = h.create("controlled").await;
+    h.prompt(&caller, &child, "t", "interrupt").await;
+    let mut cli = h.sessions.next().await;
+    let t = cli.prompt().await.turn_id;
+    cli.started(&t);
+
+    caller_cli.reply(&ct, "handed off");
+    caller_cli.complete(&ct);
+    h.until_running(&caller, false).await;
+    cli.reply(&t, "did t");
+    cli.complete(&t);
+    let told = caller_cli.prompt().await;
+    assert!(told.text.contains("did t"), "{}", told.text);
+    caller_cli.started(&told.turn_id);
+    until_waiting(&h, &caller, None).await;
+    caller_cli.reply(&told.turn_id, "final answer");
+    caller_cli.complete(&told.turn_id);
+    h.until_running(&caller, false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let bodies: Vec<Value> = (alerts(&mut changes, &caller).into_iter())
+        .filter(|alert| alert["reason"] == "finished")
+        .map(|alert| alert["notification"]["body"].clone())
+        .collect();
+    assert_eq!(bodies, [json!("final answer")]);
+    h.stop().await;
+}
+
+/// The same, with the reply ending before the watch it answers is let go
+/// of: its alert comes once the watch is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_that_ends_before_its_watch_does_still_alerts() {
+    let mut h = harness().await;
+    let mut changes = h.daemon.changes();
+    let caller = h.create("controlled").await;
+    let work = json!({"type": "send_agent_message_request", "agentId": caller,
+                      "text": "work", "messageId": "person-1"});
+    h.request(work).await;
+    let mut caller_cli = h.sessions.next().await;
+    let ct = caller_cli.prompt().await.turn_id;
+    caller_cli.started(&ct);
+    let child = h.create("controlled").await;
+    h.prompt(&caller, &child, "t", "interrupt").await;
+    let mut cli = h.sessions.next().await;
+    let t = cli.prompt().await.turn_id;
+    cli.started(&t);
+    caller_cli.reply(&ct, "handed off");
+    caller_cli.complete(&ct);
+    h.until_running(&caller, false).await;
+
+    let delivered = h.barriers.arm("notice-delivered");
+    cli.reply(&t, "did t");
+    cli.complete(&t);
+    let told = caller_cli.prompt().await;
+    caller_cli.started(&told.turn_id);
+    reached(&delivered, "notice-delivered").await;
+    caller_cli.reply(&told.turn_id, "final answer");
+    caller_cli.complete(&told.turn_id);
+    h.until_running(&caller, false).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        alerts(&mut changes, &caller).is_empty(),
+        "held while it waits"
+    );
+    delivered.release();
+    until_waiting(&h, &caller, None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let bodies: Vec<Value> = (alerts(&mut changes, &caller).into_iter())
+        .filter(|alert| alert["reason"] == "finished")
+        .map(|alert| alert["notification"]["body"].clone())
+        .collect();
+    assert_eq!(bodies, [json!("final answer")]);
+    h.stop().await;
+}
+
+/// Paseo's `checkAndSetAttention`: a finish while one is unread alerts again,
+/// on the same unread finish, for the notifier to tell once; a failure
+/// outranks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finish_while_unread_alerts_on_the_same_finish_and_an_error_outranks_it() {
+    let mut h = harness().await;
+    let mut changes = h.daemon.changes();
+    let agent = h.create("controlled").await;
+    let work = json!({"type": "send_agent_message_request", "agentId": agent,
+                      "text": "work", "messageId": "person-1"});
+    h.request(work).await;
+    let mut cli = h.sessions.next().await;
+    let t = cli.prompt().await.turn_id;
+    cli.started(&t);
+    cli.complete(&t);
+    h.until_running(&agent, false).await;
+    let unread = |h: &Harness| {
+        h.daemon.read(|store| {
+            let agent = store.agents.get(&agent).expect("the agent");
+            (agent.attention_reason, agent.attention_timestamp.clone())
+        })
+    };
+    let (reason, first) = unread(&h);
+    assert_eq!(reason, Some(AttentionReason::Finished));
+
+    cli.self_started("self-1");
+    h.until_running(&agent, true).await;
+    cli.complete("self-1");
+    h.until_running(&agent, false).await;
+    assert_eq!(unread(&h), (Some(AttentionReason::Finished), first.clone()));
+
+    cli.self_started("self-2");
+    h.until_running(&agent, true).await;
+    cli.fail("self-2", "boom");
+    h.until_running(&agent, false).await;
+    let (reason, last) = unread(&h);
+    assert_eq!(reason, Some(AttentionReason::Error));
+    assert_ne!(last, first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reasons: Vec<Value> = (alerts(&mut changes, &agent).into_iter())
+        .map(|alert| alert["reason"].clone())
+        .collect();
+    assert_eq!(reasons, ["finished", "finished", "error"]);
+    h.stop().await;
+}
+
+/// The `agent_attention_required` payloads published for `agent` so far.
+fn alerts(
+    changes: &mut tokio::sync::broadcast::Receiver<Arc<burrow_daemon::store::StoreEvent>>,
+    agent: &str,
+) -> Vec<Value> {
+    let mut alerts = Vec::new();
+    loop {
+        match changes.try_recv() {
+            Ok(change) => {
+                if let burrow_daemon::store::StoreEvent::Session { kind, payload } = &*change
+                    && *kind == "agent_attention_required"
+                    && payload["agentId"] == agent
+                {
+                    alerts.push(payload.clone());
+                }
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(_) => return alerts,
+        }
+    }
+}
+
 /// Codex's M6 review 11 (`following.ts:76-101`): the follow limit runs
 /// while a followed turn does, too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -643,7 +1263,10 @@ async fn the_follow_limit_applies_while_a_followed_turn_runs() {
     config.timing.follow_limit = Duration::from_millis(800);
     let mut h = harness_with(config).await;
     let (caller, child, cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     cli.reply(&t, "waiting for the build");
     cli.complete(&t);
     h.told(&caller, "It still has background work", "T's end")
@@ -864,7 +1487,10 @@ async fn a_replaced_watch_does_not_queue_its_notice() {
 async fn reports_are_read_in_order_with_the_turns_they_end() {
     let mut h = harness().await;
     let (caller, child, cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     let claim = h.barriers.arm("notice-claim");
     cli.reply(&t, "did t");
     cli.complete(&t);
@@ -875,7 +1501,10 @@ async fn reports_are_read_in_order_with_the_turns_they_end() {
         h.prompt_with(&child, &caller, "my report", "steer", false)
             .await;
         if own == "own-2" {
-            cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: false });
+            cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+                running: 0,
+                wakes: false,
+            });
         }
         cli.complete(own);
         h.until_running(&child, false).await;
@@ -926,24 +1555,228 @@ async fn a_notice_carries_the_reply_before_a_later_tool_row() {
 }
 
 /// Codex's M6b review 12, Gemini's 3: a child deleted while the caller's
-/// next prompt waits in its queue: that prompt's subscription goes, and the
-/// running turn's watch, no longer waiting on it, tells the deletion.
+/// next prompt waits in its queue: the running turn's watch, no longer
+/// waiting on that prompt, tells the deletion, and the prompt's own that it
+/// never got there (#13284).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_child_deleted_with_a_prompt_queued_is_told() {
     let mut h = harness().await;
     let (caller, child, _cli, _t) = child_running_t(&mut h).await;
-    h.prompt(&caller, &child, "q", "queue").await;
+    let queued = h.prompt(&caller, &child, "q", "queue").await;
     h.request(json!({"type": "delete_agent_request", "agentId": child}))
         .await;
-    let notices = settled(&mut h, &caller, 1).await;
-    assert_eq!(notices.len(), 1, "{notices:#?}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !h.daemon.finish.records().is_empty() {
-        let late = tokio::time::Instant::now() >= deadline;
-        assert!(!late, "a subscription stays");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let notices = settled(&mut h, &caller, 2).await;
+    assert_eq!(notices.len(), 2, "{notices:#?}");
+    assert_eq!(undelivered(&notices, &queued, "deleted"), 1, "{notices:#?}");
+    until_no_subscriptions(&h, "the deleted child's").await;
     h.stop().await;
+}
+
+/// How many of `notices` say the child was `closed` (archived or deleted)
+/// before it got the prompt `sent` answers, word for word as Paseo does.
+fn undelivered(notices: &[Value], sent: &Value, closed: &str) -> usize {
+    let id = sent["structuredContent"]["messageId"].as_str().unwrap();
+    let text = format!(" was {closed} before your queued message ({id}) was delivered.");
+    (notices.iter())
+        .filter(|n| n["name"] == "agent_closed" && n.to_string().contains(&text))
+        .count()
+}
+
+/// A child at work for a person, and its CLI.
+async fn child_busy(h: &mut Harness) -> (String, Controller) {
+    let child = h.create("controlled").await;
+    h.request(from_person(&child, "busy", "interrupt")).await;
+    let mut cli = h.sessions.next().await;
+    let turn = cli.prompt().await.turn_id;
+    cli.started(&turn);
+    cli.reply(&turn, "for the person only");
+    (child, cli)
+}
+
+/// Archives `child`, whose CLI is `cli`.
+async fn archive(h: &mut Harness, child: &str, mut cli: Controller) {
+    let request = json!({"type": "archive_agent_request", "agentId": child,
+                         "requestId": uuid::Uuid::new_v4().to_string()});
+    let running = h
+        .daemon
+        .read(|store| (store.agents.get(child)).is_some_and(|agent| agent.active_turn.is_some()));
+    let (archived, ()) = tokio::join!(h.client.request(request, WITHIN), async {
+        if running {
+            let turn = cli.interrupt().await;
+            cli.canceled(turn.as_deref().unwrap_or_default());
+        }
+        cli.shutdown().await;
+        cli.exit(None);
+    });
+    archived.expect("archived");
+}
+
+/// #13284 ("live MCP archive/delete notifies subscribed queued callers …
+/// and preserves reopen and silence controls"): each queued prompt of a
+/// caller that asked to hear is told on its own, without the reply of a
+/// turn that was not for it. One sent without asking, one withdrawn and an
+/// archived caller's are not, and the child reopened gets none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompts_queued_for_an_archived_child_are_told_undelivered() {
+    let mut h = harness().await;
+    let (caller, gone) = (h.create("echo").await, h.create("echo").await);
+    let (child, cli) = child_busy(&mut h).await;
+    let first = h.prompt(&caller, &child, "first", "queue").await;
+    let second = h.prompt(&caller, &child, "second", "queue").await;
+    h.prompt_with(&caller, &child, "unasked", "queue", false)
+        .await;
+    let withdrawn = h.prompt(&caller, &child, "withdrawn", "queue").await;
+    let withdraw = json!({"type": "agent.queue.withdraw.request", "agentId": child,
+                          "messageId": withdrawn["structuredContent"]["messageId"]});
+    assert_eq!(h.request(withdraw).await["withdrawn"], true);
+    h.prompt(&gone, &child, "of one archived", "queue").await;
+    h.request(json!({"type": "archive_agent_request", "agentId": gone}))
+        .await;
+
+    archive(&mut h, &child, cli).await;
+    let notices = settled(&mut h, &caller, 2).await;
+    assert_eq!(notices.len(), 2, "{notices:#?}");
+    for sent in [&first, &second] {
+        assert_eq!(undelivered(&notices, sent, "archived"), 1, "{notices:#?}");
+    }
+    assert!(
+        !notices
+            .iter()
+            .any(|n| n.to_string().contains("for the person")),
+        "{notices:#?}"
+    );
+    until_no_subscriptions(&h, "the archived child's").await;
+    assert_eq!(h.notices(&gone).await, Vec::<Value>::new());
+
+    h.request(from_person(&child, "again", "interrupt")).await;
+    let mut cli = h.sessions.next().await;
+    let again = cli.prompt().await;
+    assert_eq!(again.text, "again");
+    h.stop().await;
+}
+
+/// #13284 ("reopen accept preserves in-flight undelivered notices"): the
+/// archived child gets a new prompt of the same caller before the caller
+/// heard of the old one. Both are told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_prompt_does_not_replace_an_undelivered_ones_notice() {
+    let home = std::env::temp_dir().join(format!("burrow-notices-home-{}", uuid::Uuid::new_v4()));
+    let mut config = Config::ephemeral();
+    config.home = Some(home.clone());
+    let mut h = harness_with(config).await;
+    let caller = h.create("echo").await;
+    let (child, cli) = child_busy(&mut h).await;
+    let lost = h.prompt(&caller, &child, "lost", "queue").await;
+    let claim = h.barriers.arm("notice-claim");
+    let cleared = h.barriers.arm("prompt-cleared");
+    archive(&mut h, &child, cli).await;
+    // Saved as the archive is answered.
+    let saved = std::fs::read_to_string(home.join("finish-subscriptions.json")).unwrap();
+    assert!(
+        saved.contains(r#""undeliveredReason": "archived""#),
+        "{saved}"
+    );
+    cleared.release();
+    reached(&claim, "notice-claim").await;
+    let opening = h.barriers.arm("watch-opening");
+    h.prompt(&caller, &child, "anew", "interrupt").await;
+    let mut cli = h.sessions.next().await;
+    let turn = cli.prompt().await.turn_id;
+    cli.started(&turn);
+    // Accepted, and what it replaces is replaced.
+    reached(&opening, "watch-opening").await;
+    opening.release();
+    claim.release();
+    cli.reply(&turn, "did it anew");
+    cli.complete(&turn);
+    h.told(&caller, "did it anew", "the new prompt").await;
+    let notices = settled(&mut h, &caller, 2).await;
+    assert_eq!(undelivered(&notices, &lost, "archived"), 1, "{notices:#?}");
+    until_no_subscriptions(&h, "the pair's").await;
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An agent's steer the CLI refuses goes back into the queue. An archive
+/// that comes before it is back there waits for it, and clears it with the
+/// rest: the child stays archived, and the caller hears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steer_refused_as_its_child_is_archived_does_not_reopen_it() {
+    let mut h = harness().await;
+    let caller = h.create("echo").await;
+    let child = h.create("controlled").await;
+    h.request(from_person(&child, "busy", "interrupt")).await;
+    let mut cli = h.sessions.next().await;
+    let turn = cli.prompt().await.turn_id;
+    cli.started(&turn);
+    let (sent, refused) = tokio::join!(h.prompt(&caller, &child, "more", "steer"), async {
+        let steer = cli.steer().await;
+        let refused = h.barriers.arm("dispatch-sent");
+        let answer = burrow_provider::SteerAnswer::Refused("no".into());
+        cli.steered(&steer.message_id, answer);
+        reached(&refused, "dispatch-sent").await;
+        refused
+    });
+    tokio::join!(archive(&mut h, &child, cli), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        refused.release();
+    });
+    let notices = settled(&mut h, &caller, 1).await;
+    assert_eq!(undelivered(&notices, &sent, "archived"), 1, "{notices:#?}");
+    assert!(h.daemon.read(|store| store.archived.contains_key(&child)));
+    h.stop().await;
+}
+
+/// #13284: Burrow stops before the caller is told. The next start tells it,
+/// of a subscription saved as undelivered, and of one whose prompt is
+/// nowhere: cleared with the archive, and the stop came before that was
+/// saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undelivered_prompt_is_told_after_a_restart() {
+    let home = std::env::temp_dir().join(format!("burrow-notices-home-{}", uuid::Uuid::new_v4()));
+    let config = || {
+        let mut config = Config::ephemeral();
+        config.home = Some(home.clone());
+        config
+    };
+    let mut h = harness_with(config()).await;
+    let (caller, child) = (h.create("echo").await, h.create("echo").await);
+    let deleted = h.create("echo").await;
+    h.request(json!({"type": "archive_agent_request", "agentId": child}))
+        .await;
+    h.request(json!({"type": "delete_agent_request", "agentId": deleted}))
+        .await;
+    let daemon = h.daemon.clone();
+    h.stop().await;
+    daemon.close().unwrap();
+    drop(daemon);
+    let saved = json!([
+        {"id": "s1", "callerAgentId": caller, "childAgentId": deleted, "messageId": "m1",
+         "undeliveredReason": "deleted"},
+        {"id": "s2", "callerAgentId": caller, "childAgentId": child, "messageId": "m2"},
+    ]);
+    std::fs::write(home.join("finish-subscriptions.json"), saved.to_string()).unwrap();
+
+    let config = config();
+    let claim = config.barriers.arm("notice-claim");
+    let mut h = harness_with(config).await;
+    reached(&claim, "notice-claim").await;
+    // What this start found out stands at the next, whatever the child does.
+    let saved = std::fs::read_to_string(home.join("finish-subscriptions.json")).unwrap();
+    assert!(
+        saved.contains(r#""undeliveredReason": "archived""#),
+        "{saved}"
+    );
+    claim.release();
+    let notices = settled(&mut h, &caller, 2).await;
+    assert_eq!(notices.len(), 2, "{notices:#?}");
+    for (id, closed) in [("m1", "deleted"), ("m2", "archived")] {
+        let sent = json!({"structuredContent": {"messageId": id}});
+        assert_eq!(undelivered(&notices, &sent, closed), 1, "{notices:#?}");
+    }
+    until_no_subscriptions(&h, "the archived child's").await;
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// Codex's M6b review 23, Gemini's 5 (`index.ts:549-563`): an agent whose
@@ -985,7 +1818,10 @@ async fn a_withdrawn_delegation_settles_its_caller() {
 async fn an_idle_followed_child_that_is_killed_is_told_closed() {
     let mut h = harness().await;
     let (caller, child, cli, t) = child_running_t(&mut h).await;
-    cli.emit(burrow_provider::ProviderEvent::BackgroundWork { running: true });
+    cli.emit(burrow_provider::ProviderEvent::BackgroundWork {
+        running: 1,
+        wakes: true,
+    });
     cli.reply(&t, "waiting for the build");
     cli.complete(&t);
     h.told(&caller, "It still has background work", "T's end")
@@ -1358,6 +2194,53 @@ async fn a_child_deleted_before_its_cli_took_the_prompt_up_is_told() {
     h.stop().await;
 }
 
+/// The same, the subscription accepted while the child is partly gone: it
+/// must not follow a child that will never do anything more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_that_opens_as_its_child_is_deleted_tells_it() {
+    let mut h = harness().await;
+    let caller = h.create("echo").await;
+    let child = h.create("controlled").await;
+    h.prompt(&caller, &child, "t", "interrupt").await;
+    let mut cli = h.sessions.next().await;
+    cli.prompt().await;
+    let half = h.barriers.arm("agent-half-deleted");
+    let opening = h.barriers.arm("watch-opening");
+    let delete = json!({"type": "delete_agent_request", "agentId": child});
+    tokio::join!(h.request(delete), async {
+        reached(&half, "agent-half-deleted").await;
+        reached(&opening, "watch-opening").await;
+        opening.release();
+        // It looks at the child once more on this side of the gap.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        half.release();
+    });
+    h.told(&caller, "is unavailable", "the deletion").await;
+    until_no_subscriptions(&h, "the deleted child's").await;
+    h.stop().await;
+}
+
+/// The same, the child gone before the subscription's own task ran at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_deleted_before_anyone_watched_its_prompt_is_told() {
+    let mut h = harness().await;
+    let caller = h.create("echo").await;
+    let child = h.create("controlled").await;
+    let watch = h.barriers.arm("prompt-watch");
+    h.prompt(&caller, &child, "t", "interrupt").await;
+    let mut cli = h.sessions.next().await;
+    let turn = cli.prompt().await.turn_id;
+    cli.started(&turn);
+    h.until_running(&child, true).await;
+    reached(&watch, "prompt-watch").await;
+    h.request(json!({"type": "delete_agent_request", "agentId": child}))
+        .await;
+    watch.release();
+    h.told(&caller, "is unavailable", "the deletion").await;
+    until_no_subscriptions(&h, "the deleted child's").await;
+    h.stop().await;
+}
+
 /// Gemini's M6c review 3, Codex's 7: a turn cut off after its CLI said a
 /// steer joined it, and before the pump reported the steer: the steer's
 /// watch reads from the join, so the caller hears the turn was canceled,
@@ -1366,9 +2249,10 @@ async fn a_child_deleted_before_its_cli_took_the_prompt_up_is_told() {
 async fn a_steer_is_followed_from_where_it_joined() {
     let mut h = harness().await;
     let (caller, child, mut cli, t) = child_running_t(&mut h).await;
-    let sent = h.barriers.arm("dispatch-sent");
     let steered = async {
         let steer = cli.steer().await;
+        // Not before the steer is out: T's own prompt passes there too.
+        let sent = h.barriers.arm("dispatch-sent");
         cli.steered(&steer.message_id, burrow_provider::SteerAnswer::Joined);
         reached(&sent, "dispatch-sent").await;
         cli.canceled(&t);

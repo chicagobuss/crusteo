@@ -12,12 +12,18 @@
 //! - `{"exit":"<stderr>"}`: app-server dies;
 //! - `{"pause":true}`: the adapter gets a moment to take the commands sent
 //!   so far, before app-server says more (it reads app-server first);
-//! - `{"quiet":true}`: nothing must be written in that moment.
+//! - `{"quiet":true}`: nothing must be written in that moment;
+//! - `{"terminals":[...]}`: the rows each `thread/backgroundTerminals/list`
+//!   is answered with from then on (none at first). Those requests are
+//!   answered here and are not steps.
 //!
 //! `"$ID"` in an `out` frame stands for the id of the last request the
-//! adapter wrote. Real transcripts recorded with `BURROW_CODEX_TRACE` have
+//! adapter wrote. An `in` request's `id` names it for the `out`
+//! frames after it: the adapter's own number may differ, as lists of
+//! background terminals come between. Real transcripts recorded with `BURROW_CODEX_TRACE` have
 //! the same `dir`/`frame` shape.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +67,31 @@ fn contains(actual: &Value, expected: &Value) -> bool {
             a.len() == e.len() && a.iter().zip(e).all(|(av, ev)| contains(av, ev))
         }
         _ => actual == expected,
+    }
+}
+
+/// Puts the adapter's id for the request in an answer to it.
+fn renumber(mut frame: Value, ids: &HashMap<String, Value>) -> Value {
+    if frame.get("method").is_none()
+        && let Some(id) = ids.get(&frame["id"].to_string())
+    {
+        frame["id"] = id.clone();
+    }
+    frame
+}
+
+/// The next frame written that is not a list of background terminals,
+/// answering those with `terminals`.
+fn written(launch: &mut Launch, terminals: &Value) -> Option<Value> {
+    loop {
+        let frame = launch.written.try_recv().ok()?;
+        if frame["method"] != "thread/backgroundTerminals/list" {
+            return Some(frame);
+        }
+        let result = json!({"data": terminals, "nextCursor": null});
+        let _ = (launch.server).send(Output::Message(
+            json!({"id": frame["id"], "result": result}),
+        ));
     }
 }
 
@@ -199,7 +230,13 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
 
     let mut launch: Option<Launch> = None;
     let mut last_id = Value::Null;
+    let mut terminals = json!([]);
+    let mut ids = HashMap::new();
     for (number, step) in steps {
+        if let Some(rows) = step.get("terminals") {
+            terminals = rows.clone();
+            continue;
+        }
         if let Some(spec) = step.get("cmd") {
             commands.send(command(spec)).unwrap();
             continue;
@@ -209,14 +246,17 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
             continue;
         }
         if step.get("quiet").is_some() {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            while let Ok(next) = launches.try_recv() {
-                launch = Some(next);
-            }
-            if let Some(current) = launch.as_mut()
-                && let Ok(frame) = current.written.try_recv()
-            {
-                panic!("line {number}: wrote {frame} while nothing should be written");
+            // Each answered list may be asked for again: answer throughout.
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                while let Ok(next) = launches.try_recv() {
+                    launch = Some(next);
+                }
+                if let Some(current) = launch.as_mut()
+                    && let Some(frame) = written(current, &terminals)
+                {
+                    panic!("line {number}: wrote {frame} while nothing should be written");
+                }
             }
             continue;
         }
@@ -241,21 +281,26 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
         }
         match step["dir"].as_str() {
             Some("out") => {
-                let frame = substitute(&step["frame"], &last_id);
+                let frame = renumber(substitute(&step["frame"], &last_id), &ids);
                 current.server.send(Output::Message(frame)).unwrap();
             }
             Some("in") => {
-                let expected = &step["frame"];
+                let mut expected = step["frame"].clone();
+                // Only the adapter's own requests are renumbered: an answer
+                // to app-server must carry app-server's id.
+                let named = (expected.get("method").is_some())
+                    .then(|| expected.as_object_mut()?.remove("id"))
+                    .flatten();
+                let expected = &expected;
                 let written = timeout(WAIT, async {
                     loop {
                         if let Ok(next) = launches.try_recv() {
                             *current = next;
                         }
-                        if let Ok(Some(frame)) =
-                            timeout(Duration::from_millis(20), current.written.recv()).await
-                        {
+                        if let Some(frame) = written(current, &terminals) {
                             return frame;
                         }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
                 .await
@@ -266,6 +311,9 @@ async fn play(fixture: &str, resume: Option<&str>) -> Vec<ProviderEvent> {
                 );
                 if written.get("method").is_some() && written.get("id").is_some() {
                     last_id = written["id"].clone();
+                    if let Some(named) = named {
+                        ids.insert(named.to_string(), last_id.clone());
+                    }
                 }
             }
             other => panic!("line {number}: unknown step {other:?}"),
@@ -572,8 +620,6 @@ async fn an_interrupt_for_a_turn_that_has_ended_does_nothing() {
 /// turn the interrupt was for and no later one.
 #[tokio::test]
 async fn a_late_refusal_of_an_interrupt_does_not_end_the_next_turn() {
-    // Requests are numbered from 1: the handshake takes five, so the first
-    // turn's start is 6, its interrupt 7, and the second turn's start 8.
     let fixture = r#"
 {"setup":"start"}
 {"cmd":{"prompt":{"turn":"codex-turn-1","text":"One"}}}
@@ -777,6 +823,35 @@ async fn a_crash_fails_the_turn_and_the_next_prompt_resumes() {
     ));
 }
 
+/// A command still running when its turn ends is background work until it
+/// leaves Codex's list; while the turn runs, it is the turn's own.
+#[tokio::test]
+async fn a_command_that_outlives_its_turn_is_background_work() {
+    let fixture = r#"
+{"setup":"start"}
+{"cmd":{"prompt":{"turn":"codex-turn-1","text":"Start a server"}}}
+{"dir":"in","frame":{"id":6,"method":"turn/start"}}
+{"dir":"out","frame":{"id":6,"result":{"turn":{"id":"turn-a","status":"inProgress"}}}}
+{"dir":"out","frame":{"method":"turn/started","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"inProgress"}}}}
+{"terminals":[{"itemId":"call-1","processId":"7","command":"sleep 60"}]}
+{"dir":"out","frame":{"method":"item/started","params":{"threadId":"thr-1","turnId":"turn-a","item":{"type":"commandExecution","id":"call-1","command":"sleep 60","cwd":"/home/user/repo","processId":"7","status":"inProgress","commandActions":[]}}}}
+{"quiet":true}
+{"dir":"out","frame":{"method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-a","status":"completed","error":null}}}}
+{"quiet":true}
+{"terminals":[]}
+{"dir":"out","frame":{"method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-a","item":{"type":"commandExecution","id":"call-1","command":"sleep 60","cwd":"/home/user/repo","processId":"7","status":"completed","exitCode":0,"commandActions":[]}}}}
+{"quiet":true}
+"#;
+    let e = play(fixture, None).await;
+    let counts: Vec<u64> = (e.iter())
+        .filter_map(|event| match event {
+            ProviderEvent::BackgroundWork { running, .. } => Some(*running),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(counts, [1, 0], "{e:?}");
+}
+
 #[tokio::test]
 async fn files_and_plans_map_like_paseo() {
     let e = play(include_str!("fixtures/file_change.jsonl"), None).await;
@@ -839,11 +914,14 @@ async fn play_recorded(trace: &str, resume: Option<&str>, first_turn: u64) -> Ve
     let task = tokio::spawn(session.run(command_rx));
     let mut launch = timeout(WAIT, launches.recv()).await.unwrap().unwrap();
     let mut turn = first_turn;
+    let mut ids = HashMap::new();
+    let none = json!([]);
     for line in trace.lines().filter(|l| !l.starts_with("//")) {
         let record: Value = serde_json::from_str(line).unwrap();
         let frame = &record["frame"];
         if record["dir"] == "out" {
-            launch.server.send(Output::Message(frame.clone())).unwrap();
+            let frame = renumber(frame.clone(), &ids);
+            launch.server.send(Output::Message(frame)).unwrap();
             continue;
         }
         // The daemon's side: issue what made the adapter write this frame.
@@ -877,10 +955,19 @@ async fn play_recorded(trace: &str, resume: Option<&str>, first_turn: u64) -> Ve
             }
             Some(_) => {}
         }
-        let written = timeout(WAIT, launch.written.recv())
-            .await
-            .unwrap_or_else(|_| panic!("the adapter did not write {frame}"))
-            .unwrap();
+        let written = timeout(WAIT, async {
+            loop {
+                if let Some(frame) = written(&mut launch, &none) {
+                    return frame;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the adapter did not write {frame}"));
+        if frame.get("method").is_some() && frame.get("id").is_some() {
+            ids.insert(frame["id"].to_string(), written["id"].clone());
+        }
         assert_eq!(
             written["method"], frame["method"],
             "wrote {written}\nexpected {frame}"

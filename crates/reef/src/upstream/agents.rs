@@ -311,13 +311,13 @@ impl Upstream {
         let name = host.to_string();
         self.with_providers(host, move |up, result| match result {
             Ok(providers) => {
-                let Some(host) = up.fleet.host(&host_id(&name)) else {
+                let Some(host) = up.shown().host(&host_id(&name)) else {
                     return up.refuse(&reply, code::NOT_FOUND, "no such host");
                 };
                 let options = json!({
                     "host": name,
                     "providers": providers_json(&providers),
-                    "workspaces": workspaces_json(host, up.fleet.labels.as_ref()),
+                    "workspaces": workspaces_json(host, up.shown().labels.as_ref()),
                     "labels": host.has("workspaceLabels"),
                     // Paseo 0.19: a chat moves to another provider here; a
                     // running one waits for its turn only with the host queue.

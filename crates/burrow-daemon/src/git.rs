@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Paseo's read-only git environment: no optional locks.
-const READ_ONLY: &[(&str, &str)] = &[("GIT_OPTIONAL_LOCKS", "0")];
+pub const READ_ONLY: &[(&str, &str)] = &[("GIT_OPTIONAL_LOCKS", "0")];
 
 /// The facts clients show for a git checkout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +75,7 @@ pub fn run_limited(
     max_stdout: Option<usize>,
 ) -> Result<Output, String> {
     let mut command = Command::new("git");
-    command
+    burrow_provider::withhold_password(&mut command)
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -216,6 +216,18 @@ pub fn probe(cwd: &Path) -> Option<GitFacts> {
         main_repo_root,
         paseo_owned: false,
     })
+}
+
+/// What a worktree has checked out, to check it out again later:
+/// `refs/heads/<branch>`, or the commit of a detached one
+/// (`readWorktreeHeadReference`).
+pub fn head_reference(worktree: &Path) -> Option<String> {
+    // Without its own, git would answer for a repository around it.
+    if !worktree.join(".git").exists() {
+        return None;
+    }
+    read(worktree, &["symbolic-ref", "--quiet", "HEAD"])
+        .or_else(|| read(worktree, &["rev-parse", "--verify", "HEAD"]))
 }
 
 /// The repository's main checkout: the parent of the shared git directory

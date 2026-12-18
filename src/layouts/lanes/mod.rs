@@ -335,7 +335,9 @@ impl Render for Lanes {
         // The wheel turns sideways over the headers, which sit lower under
         // a t2 bar; over the shallowest, so it never takes a card's wheel.
         let strip = lane_rows.iter().min().copied().unwrap_or(0) as f32 * bands::BAND_HEIGHT;
-        let gap = self.width.gap(cx);
+        let scale = window.scale_factor();
+        let snap = |value: Pixels| px((value.as_f32() * scale).round() / scale);
+        let gap = snap(self.width.gap(cx));
         let mut columns = columns::wheel(
             div()
                 .id("lanes-columns")
@@ -371,19 +373,20 @@ impl Render for Lanes {
         // Whole device pixels, so a column that only moved can reuse what it
         // drew: its glyphs stay on the subpixel offsets they were drawn at.
         let offset = self.side.handle.offset();
-        let scale = window.scale_factor();
-        let snapped = px((offset.x.as_f32() * scale).round() / scale);
+        let snapped = snap(offset.x);
         if snapped != offset.x {
             self.side.handle.set_offset(point(snapped, offset.y));
         }
         let mut scroll_x = -snapped;
-        self.column_width = self.fit_width(&visible, expanded_width, visible_width, cx);
+        // Snap column widths to device pixels so `spans` matches Taffy's
+        // pre-layout rounding across many columns without cumulative drift.
+        self.column_width = snap(self.fit_width(&visible, expanded_width, visible_width, cx));
         // Scroll the least that shows the whole column, with the board's
         // padding beside it; a column wider than the view shows its left.
         if let Some(key) = self.reveal_column.take() {
             let mut x = px(COLUMNS_PADDING);
             for lane in visible.iter() {
-                let width = self.lane_width(lane, expanded_width);
+                let width = snap(self.lane_width(lane, expanded_width));
                 if lane.key == key {
                     let left = x - px(COLUMNS_PADDING);
                     let right = x + width + px(COLUMNS_PADDING);
@@ -394,7 +397,7 @@ impl Render for Lanes {
                     } else {
                         scroll_x
                     };
-                    let target = px((target.as_f32() * scale).round() / scale).max(px(0.));
+                    let target = snap(target).max(px(0.));
                     if target != scroll_x {
                         scroll_x = target;
                         self.side.handle.set_offset(point(-target, offset.y));
@@ -415,7 +418,7 @@ impl Render for Lanes {
             let mut at = px(COLUMNS_PADDING);
             (visible.iter())
                 .map(|lane| {
-                    let width = self.lane_width(lane, expanded_width);
+                    let width = snap(self.lane_width(lane, expanded_width));
                     let span = (at, width);
                     at += width + gap;
                     span
@@ -429,7 +432,7 @@ impl Render for Lanes {
         // Workspaces in lanes near the view, whose terminals they list.
         let mut watched: Vec<(HostId, String)> = Vec::new();
         for (ix, lane) in visible.iter().enumerate() {
-            let width = self.lane_width(lane, expanded_width);
+            let width = snap(self.lane_width(lane, expanded_width));
             let near = x + width >= near_from && x <= near_to;
             if near {
                 watched.extend(
@@ -648,6 +651,13 @@ impl Lanes {
                 this.reconcile_view(follow, cx);
             }
             cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&core.store, window, |this, _, event, window, cx| {
+            // Its results and answers are text, from before.
+            if let crate::app::FleetEvent::Filtered = event {
+                this.close_find(window, cx);
+            }
         })
         .detach();
         cx.observe_in(&core.nav, window, |this, nav, window, cx| {

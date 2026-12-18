@@ -23,6 +23,7 @@ fn host(name: &str, endpoint: String, password: Option<&str>) -> fleet::HostConf
         name: name.into(),
         endpoint: Some(endpoint),
         password: password.map(str::to_string),
+        disabled: false,
     }
 }
 

@@ -145,6 +145,8 @@ pub(crate) fn new_workspace(
         background: workspace.background,
         base_branch: workspace.base_branch,
         archived_at: None,
+        head: None,
+        archived_agents: None,
         created_at: Some(clock::now_iso()),
         setup_status: None,
     }));

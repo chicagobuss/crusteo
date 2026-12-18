@@ -19,9 +19,13 @@
 //! - [`search`]: Find across the fleet: `/api/search` and `/api/ask`, the
 //!   built-in index the recorder feeds, and the search backends.
 //! - [`proxy`]: `/api/proxy/<name>/`, services reached through Reef.
+//! - [`cli`]: the `reef` command, which another binary can run with an
+//!   [`extension`] of its own.
 
 pub mod catalog;
+pub mod cli;
 pub mod config;
+pub mod extension;
 pub mod fake;
 pub mod lists;
 pub mod proto;

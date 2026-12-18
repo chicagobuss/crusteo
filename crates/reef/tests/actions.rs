@@ -629,6 +629,7 @@ async fn a_message_to_a_busy_agent_waits_in_its_hosts_queue() {
     let (daemon, mut phone) = queue_fleet().await;
     open(&mut phone, "agt_a_run").await;
     assert_eq!(phone.view("c").fields["queues"], true);
+    assert_eq!(phone.view("c").fields["steers"], true);
     let answer = act(
         &mut phone,
         json!({"action": "send", "host": "example-a", "agent": "agt_a_run",

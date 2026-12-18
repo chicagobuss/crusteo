@@ -874,3 +874,46 @@ async fn a_refused_steer_is_refused() {
         vec![("m-s".into(), SteerAnswer::Refused("busy".into()))]
     );
 }
+
+/// Paseo 0.21.4's #13265: an extension that adds context while pi prepares a
+/// prompt does not end the prompt's turn before its run. When no run follows,
+/// the message was all there is, and the turn ends.
+#[tokio::test]
+async fn an_extensions_message_before_the_run_does_not_end_the_turn() {
+    let before = r#"{"dir":"in","frame":{"type":"get_state"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":false,"sessionId":"sess-1"}}}
+{"cmd":{"prompt":{"turn":"foreground-turn-1","text":"Go on"}}}
+{"dir":"in","frame":{"type":"prompt","message":"Go on"}}
+{"dir":"out","frame":{"type":"message_end","message":{"role":"custom","display":false,"content":[{"type":"text","text":"Context"}]}}}
+{"quiet":true}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"prompt","success":true}}
+{"dir":"in","frame":{"type":"get_state"}}
+"#;
+    let runs = format!(
+        "{before}{}",
+        r#"{"dir":"out","frame":{"type":"agent_start"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":true}}}
+{"quiet":true}
+"#
+    );
+    let played = play(&runs, None, Settings::default()).await;
+    assert_eq!(ends(&played.events), Vec::<&str>::new(), "it still runs");
+
+    let no_run = format!(
+        "{before}{}",
+        r#"{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":true,"data":{"isStreaming":false}}}
+{"dir":"in","frame":{"type":"get_session_stats"}}
+{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_session_stats","success":true,"data":{}}}
+"#
+    );
+    let played = play(&no_run, None, Settings::default()).await;
+    assert_eq!(ends(&played.events), ["completed"]);
+
+    let no_answer = format!(
+        "{before}{}",
+        r#"{"dir":"out","frame":{"id":"$REQ","type":"response","command":"get_state","success":false,"error":"gone"}}
+"#
+    );
+    let played = play(&no_answer, None, Settings::default()).await;
+    assert_eq!(ends(&played.events), ["failed"], "not left running");
+}

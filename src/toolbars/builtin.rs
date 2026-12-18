@@ -243,7 +243,7 @@ impl ToolbarItem for LayoutSwitcher {
 /// often: a count a quarter second behind is not visible.
 const RECOUNT_INTERVAL: Duration = Duration::from_millis(250);
 
-type BucketCounts = [(Bucket, usize); 5];
+type BucketCounts = [(Bucket, usize); 6];
 
 /// The store revision counts were taken at, and whether background
 /// workspaces were left out of them.
@@ -411,6 +411,10 @@ fn state_help(state: Bucket) -> &'static str {
         }
         Bucket::Running => {
             "Working on a turn right now. Click to list them, with each one's last reply."
+        }
+        Bucket::Waiting => {
+            "Between turns, waiting on a background command or another agent. \
+             Click to list them, with each one's last reply."
         }
         Bucket::Done => "Done, and already seen.",
     }

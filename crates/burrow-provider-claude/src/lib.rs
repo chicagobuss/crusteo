@@ -46,7 +46,7 @@ impl ClaudeProvider {
     /// models. `None` when it cannot be run.
     pub fn detect(binary: Option<&Path>) -> Option<Self> {
         let binary = binary.map_or_else(|| PathBuf::from("claude"), Path::to_path_buf);
-        let output = std::process::Command::new(&binary)
+        let output = burrow_provider::withhold_password(&mut std::process::Command::new(&binary))
             .arg("--version")
             .output()
             .ok()?;

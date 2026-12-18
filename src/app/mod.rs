@@ -123,8 +123,11 @@ impl Core {
 
     pub fn new(cx: &mut App) -> Self {
         let hosts = config::load_hosts();
-        let store = cx.new(|cx| FleetStore::new(hosts, cx));
+        let filter = crate::extensions::pending_filter(cx);
+        let store = cx.new(|cx| FleetStore::new(hosts, filter, cx));
         let nav = cx.new(|_| Nav::load());
+        let filtered = store.read(cx).filter().is_some();
+        nav.update(cx, |nav, _| nav.follow_filter(filtered));
         cx.on_app_quit({
             let nav = nav.clone();
             move |cx| {
@@ -138,10 +141,16 @@ impl Core {
         // and terminals exist, so an agent's status changing in place (most
         // pushes) skips the work.
         let reconciled_at: std::rc::Rc<std::cell::Cell<Option<(u64, u64)>>> = Default::default();
+        let filter_changes = std::cell::Cell::new(0);
         cx.observe(&store, {
             let nav = nav.clone();
             let store_handle = store.clone();
             move |store, cx| {
+                let changes = store.read(cx).filter_changes;
+                let filtered = store.read(cx).filter().is_some();
+                if filter_changes.replace(changes) != changes {
+                    nav.update(cx, |nav, _| nav.follow_filter(filtered));
+                }
                 let log = store.read(cx);
                 let membership_changed = reconciled_at.get().is_none_or(|(at, terminals)| {
                     terminals != log.terminal_nav_revision()
@@ -168,7 +177,7 @@ impl Core {
                 let lists = store.read(cx).terminal_nav_lists();
                 let inputs = nav::reconcile_inputs(&store.read(cx).fleet, &lists);
                 let changed = nav.update(cx, |nav, cx| {
-                    let selection_changed = nav.reconcile_selection(&store.read(cx).fleet);
+                    let selection_changed = nav.reconcile_selection(store.read(cx));
                     nav.reconcile(inputs) || selection_changed
                 });
                 if changed {
@@ -201,6 +210,16 @@ impl Core {
         })
         .detach();
         let usage = cx.new(|_| usage::Usage::default());
+        let follow_filter = {
+            let usage = usage.clone();
+            move |store: &Entity<FleetStore>, cx: &mut App| {
+                let filter = store.read(cx).filter().cloned();
+                usage.update(cx, |usage, cx| usage.set_filter(filter.as_ref(), cx));
+            }
+        };
+        follow_filter(&store, cx);
+        cx.observe(&store, move |store, cx| follow_filter(&store, cx))
+            .detach();
         let toolbars = cx.new(|_| crate::toolbars::Registry::default());
         let extensions = cx.new(|_| crate::extensions::Contributed::default());
         Self {

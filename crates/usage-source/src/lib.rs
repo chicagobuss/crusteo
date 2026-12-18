@@ -19,8 +19,11 @@ pub mod merge;
 pub mod reports;
 pub mod view;
 
-/// A pool is "use it before reset" when this much remains and the reset is near.
+/// A pool is "use it before reset" when its headline slack clears
+/// [`USE_BEFORE_SLACK`] and a window still has more than
+/// [`USE_BEFORE_REMAINING`] left while closing within [`USE_BEFORE_HORIZON`].
 pub const USE_BEFORE_REMAINING: f64 = 25.0;
+pub const USE_BEFORE_SLACK: f64 = 5.0;
 pub const USE_BEFORE_HORIZON: Duration = Duration::from_secs(6 * 60 * 60);
 /// Last good snapshot older than this is shown dimmed, not dropped.
 pub const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -52,6 +55,9 @@ pub struct Pool {
     /// any, are then the last successful read's, kept on screen as Paseo
     /// keeps them ("retained"); with none it has no gauge.
     pub failure: Option<Failure>,
+    /// Pace as served by a usage feed for these exact windows; `None` when
+    /// the source did not send one or when the windows changed after read.
+    pub pace: Option<ServedPoolPace>,
 }
 
 impl Pool {
@@ -87,6 +93,50 @@ pub struct Window {
     pub remaining_percent: f64,
     pub window_seconds: f64,
     pub resets_at: f64,
+    /// Pace as served by a usage feed for this window.
+    pub pace: Option<ServedWindowPace>,
+}
+
+/// A window's pace as served by a usage feed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServedWindowPace {
+    pub known: bool,
+    pub time_left_percent: Option<f64>,
+    pub elapsed_percent: Option<f64>,
+    pub slack: Option<f64>,
+    pub ratio: Option<f64>,
+    /// `-1.0..=1.0`; multiplied by 90 for the gauge needle in degrees.
+    pub dial: Option<f64>,
+    pub severity: Severity,
+}
+
+/// A window a usage feed recommends using before it resets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServedUseBefore {
+    pub window: String,
+    pub label: String,
+    pub remaining_percent: f64,
+    pub resets_at: f64,
+    pub resets_in_s: Option<f64>,
+}
+
+/// A pool's pace as served by a usage feed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServedPoolPace {
+    /// Key of the constraining window, or `None` when none constrains.
+    pub window: Option<String>,
+    pub known: bool,
+    pub time_left_percent: Option<f64>,
+    pub elapsed_percent: Option<f64>,
+    pub slack: Option<f64>,
+    pub ratio: Option<f64>,
+    /// `-1.0..=1.0`; multiplied by 90 for the gauge needle in degrees.
+    pub dial: Option<f64>,
+    pub severity: Severity,
+    pub use_before: Option<ServedUseBefore>,
+    /// When the feed answered, in unix seconds, so a stale feed snapshot is
+    /// not reused even if another source later refreshes the same account.
+    pub served_at_unix: i64,
 }
 
 /// One source's numbers.
@@ -173,8 +223,15 @@ pub fn binding_window(pool: &Pool) -> Option<&Window> {
     })
 }
 
-/// Soonest reset among windows that still have fuel and close within six hours.
+/// Soonest reset among windows that still have fuel and close within six hours,
+/// only when the constraining window's unrounded pace slack clears
+/// [`USE_BEFORE_SLACK`].
 pub fn use_before_reset(pool: &Pool, now_unix: i64) -> Option<&Window> {
+    let headline = constraining_window(pool, now_unix)?;
+    let headline_pace = pace(headline, now_unix)?;
+    if !headline_pace.slack.is_finite() || headline_pace.slack <= USE_BEFORE_SLACK {
+        return None;
+    }
     let horizon = USE_BEFORE_HORIZON.as_secs_f64();
     pool.windows
         .iter()
@@ -269,15 +326,21 @@ pub fn severity(window: &Window, now_unix: i64) -> Severity {
 }
 
 /// The window that constrains a pool most: worst
-/// severity, then whichever runs out first at the rate so far. Some
-/// providers have a headline window that always wins.
+/// severity, then whichever runs out first at the rate so far. Cursor and
+/// Gemini have a headline window that always wins: they also sell other
+/// companies' models on a small allowance of its own, and that one running
+/// low says nothing of how much of their own is left.
 pub fn constraining_window(pool: &Pool, now_unix: i64) -> Option<&Window> {
     let candidates = pool.windows.iter();
-    if pool.provider == "cursor"
-        && let Some(primary) = pool
-            .windows
-            .iter()
-            .find(|window| window.key == "cursor_models")
+    let headline = match pool.provider.as_str() {
+        "cursor" => Some("cursor_models"),
+        "gemini" => Some("gemini-weekly"),
+        _ => None,
+    };
+    if let Some(primary) = pool
+        .windows
+        .iter()
+        .find(|window| Some(window.key.as_str()) == headline)
     {
         return Some(primary);
     }
@@ -316,7 +379,7 @@ pub fn needle_degrees(pace: &Pace) -> Option<f64> {
 
 /// How hard it can be pushed: "1.5x your pace available", "5.5x too fast".
 pub fn ratio_text(pace: &Pace) -> Option<String> {
-    if pace.used == 0. {
+    if pace.used == 0. && pace.ratio.is_none() {
         return Some("unused so far".into());
     }
     let ratio = pace.ratio.filter(|ratio| ratio.is_finite())?;
@@ -330,7 +393,7 @@ pub fn ratio_text(pace: &Pace) -> Option<String> {
 /// [`ratio_text`] for a table cell: "1.8× room", "1.6× too fast", "on
 /// pace" within a twentieth either way, "unused".
 pub fn pace_brief(pace: &Pace) -> Option<String> {
-    if pace.used == 0. {
+    if pace.used == 0. && pace.ratio.is_none() {
         return Some("unused".into());
     }
     let ratio = pace.ratio.filter(|ratio| ratio.is_finite())?;
@@ -463,6 +526,8 @@ pub fn dedupe_pools(pools: Vec<Pool>) -> Vec<Pool> {
         match kept.iter_mut().find(|seen| same_account(seen, &pool)) {
             Some(seen) if seen.failure.is_some() && pool.failure.is_none() => {
                 seen.windows = pool.windows;
+                // Served pace belongs to the windows it came with.
+                seen.pace = pool.pace;
                 seen.failure = None;
                 if seen.plan.is_empty() {
                     seen.plan = pool.plan;
@@ -480,6 +545,7 @@ pub fn dedupe_pools(pools: Vec<Pool>) -> Vec<Pool> {
 /// with the same use. Paseo 0.10 calls Codex's weekly window "session",
 /// for one, which a newer daemon on the same account names properly.
 fn learn_lengths(pool: &mut Pool, other: &Pool) {
+    let mut changed = false;
     for window in (pool.windows.iter_mut()).filter(|w| w.window_seconds <= 0. && w.resets_at > 0.) {
         if let Some(known) = other.windows.iter().find(|o| {
             o.window_seconds > 0.
@@ -488,6 +554,12 @@ fn learn_lengths(pool: &mut Pool, other: &Pool) {
         }) {
             window.window_seconds = known.window_seconds;
             window.label = known.label.clone();
+            window.pace = None;
+            changed = true;
         }
+    }
+    if changed {
+        // A newly measurable window can change which window constrains the pool.
+        pool.pace = None;
     }
 }

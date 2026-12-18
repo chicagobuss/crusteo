@@ -128,6 +128,46 @@ pub fn normalize_effort(effort: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The pages of a `model/list` so far (Paseo's `readCodexModelPages`).
+#[derive(Debug, Default)]
+pub struct ModelPages {
+    models: Vec<Value>,
+    cursors: Vec<String>,
+}
+
+/// Paseo's limit, the first page among them; a Codex that always has another
+/// would never end.
+const MODEL_PAGES: usize = 100;
+
+impl ModelPages {
+    /// Takes in a page: the params that ask for the next, if there is one.
+    /// A cursor that comes again ends the list with the models it has, where
+    /// Paseo fails: some models are better than none.
+    pub fn add(&mut self, page: &Value) -> Option<Value> {
+        for model in page["data"].as_array().into_iter().flatten() {
+            match (self.models.iter_mut()).find(|known| known["id"] == model["id"]) {
+                Some(known) => *known = model.clone(),
+                None => self.models.push(model.clone()),
+            }
+        }
+        let cursor = page["nextCursor"].as_str().filter(|c| !c.is_empty())?;
+        if self.cursors.len() + 1 >= MODEL_PAGES || self.cursors.iter().any(|c| c == cursor) {
+            tracing::warn!(
+                models = self.models.len(),
+                "Codex's model/list does not end"
+            );
+            return None;
+        }
+        self.cursors.push(cursor.to_string());
+        Some(json!({"cursor": cursor}))
+    }
+
+    /// The list, as one `model/list` result.
+    pub fn list(&self) -> Value {
+        json!({"data": self.models})
+    }
+}
+
 /// What `model/list` and `config/read` said.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Catalog {
@@ -380,6 +420,18 @@ mod tests {
             ]}),
             &json!({"config": {"model": "gpt-6-luna", "model_reasoning_effort": "high"}}),
         )
+    }
+
+    /// `codex-model-pages.test.ts`, but for a cursor that comes again.
+    #[test]
+    fn every_page_of_models_is_read_and_each_model_once() {
+        let mut pages = ModelPages::default();
+        let next = pages.add(&json!({"data": [{"id": "a"}], "nextCursor": "two"}));
+        assert_eq!(next, Some(json!({"cursor": "two"})));
+        let page = json!({"data": [{"id": "a", "label": "A"}, {"id": "b"}], "nextCursor": "two"});
+        assert_eq!(pages.add(&page), None, "asked for that one already");
+        let list = json!({"data": [{"id": "a", "label": "A"}, {"id": "b"}]});
+        assert_eq!(pages.list(), list);
     }
 
     #[test]

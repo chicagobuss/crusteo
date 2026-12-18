@@ -36,7 +36,20 @@ impl WorkspaceView {
         cx.observe(&core.nav, |this, nav, cx| {
             // Drop views for tabs that no longer exist.
             let open = nav.read(cx).open_agents();
-            this.conversations.retain(|key, _| open.contains(key));
+            let gone: Vec<(HostId, String)> = (this.conversations.keys())
+                .filter(|key| !open.contains(*key))
+                .cloned()
+                .collect();
+            for key in gone {
+                let Some(view) = this.conversations.remove(&key) else {
+                    continue;
+                };
+                // The filter closed it, not the user, and its tab comes back.
+                if this.core.store.read(cx).filter().is_some() {
+                    let draft = view.read(cx).draft(cx);
+                    this.core.stash_draft(&key.0, &key.1, draft, cx);
+                }
+            }
             let terminals = nav.read(cx).open_terminals();
             this.terminals.retain(|key, _| terminals.contains(key));
             cx.notify();

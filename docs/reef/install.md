@@ -26,7 +26,7 @@ Each holds the `reef` binary, this guide as `INSTALL.md`, the license, the chang
 `reef-settings.json` (in the source tree they are in `packaging/reef/`).
 
 ```sh
-version=0.3.0
+version=0.3.1
 target=x86_64-unknown-linux-musl
 base=https://github.com/chicagobuss/crusteo/releases/download/v$version
 curl -LO "$base/reef-$version-$target.tar.gz"
@@ -47,7 +47,7 @@ The examples keep everything in one folder, `~/reef`:
 mkdir -p ~/reef
 install -m 0755 "reef-$version-$target/reef" ~/reef/
 cp "reef-$version-$target/examples/hosts.json" ~/reef/
-~/reef/reef --version      # reef 0.3.0 (<commit>)
+~/reef/reef --version      # reef 0.3.1 (<commit>)
 ```
 
 ### hosts.json
@@ -136,7 +136,7 @@ token. `./reef --demo` serves a made-up fleet instead, contacting no daemon.
 | `--token <token>` | | Accept this one token instead of the tokens file. |
 | `--open` | off | No device tokens: anyone who can reach Reef can act on every agent. Only where reaching Reef at all is the lock. |
 | `--host-name <name>` | | A DNS name Reef is reached by (repeatable). Requests with any other `Host` than an IP address, `localhost` or these get a 403. |
-| `--usage <url>` | | Also show account usage from a usage feed (an `http://` base URL serving `/v1/usage`). |
+| `--usage <url>` | | Also show account usage from a usage feed (an `http://` base URL serving `/v1/usage`; uses the feed's own `pace` when present and fresh). |
 | `--demo` | | A made-up fleet from fake daemons in the process. |
 | `-V`, `--version` | | Print the version and commit. |
 

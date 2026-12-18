@@ -62,11 +62,15 @@ impl FleetStore {
     /// Reef's label catalog, when it is newer than the one there is: Lanes
     /// place agents by it, so everything is looked at again.
     pub fn set_catalog(&mut self, catalog: fleet::labels::Catalog, cx: &mut Context<Self>) {
-        let current = self.fleet.labels.as_ref();
+        let current = self.catalog.as_ref();
         if current.is_some_and(|c| c.revision == catalog.revision && *c == catalog) {
             return;
         }
-        self.fleet.labels = Some(catalog);
+        self.catalog = Some(catalog);
+        self.show_labels();
+        if self.filter.is_some() {
+            (self.fleet).set_filter(self.filter.clone(), self.catalog.as_ref());
+        }
         self.publish(true, cx);
     }
 
@@ -260,21 +264,30 @@ impl FleetStore {
         self.workspace_archives.contains(host, workspace)
     }
 
-    pub fn archive_workspace(&mut self, host: &HostId, workspace: &str, cx: &mut Context<Self>) {
+    pub fn archive_workspace(
+        &mut self,
+        host: &HostId,
+        workspace: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         let key = (host.clone(), workspace.to_string());
         let Some(attempt) = self.workspace_archives.begin(host, workspace) else {
             return;
         };
-        let task = self.write(host, requests::archive_workspace(workspace), cx);
+        let task = self.write(host, requests::archive_workspace(workspace, force), cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let failure = match result {
-                Err(error) => Some(error),
-                Ok(payload) => reply_error(&payload),
+            let (failure, left) = match result {
+                Err(error) => (Some(error), None),
+                Ok(payload) => (reply_error(&payload), super::left_behind(&payload)),
             };
             let succeeded = failure.is_none();
             let _ = this.update(cx, |store, cx| {
+                if let Some(left) = left {
+                    store.toast(left, cx);
+                }
                 if let Some(error) = failure {
                     store.workspace_archives.release(&key.0, &key.1, attempt);
                     store.toast(error, cx);
@@ -361,7 +374,9 @@ impl FleetStore {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |store, cx| {
                 store.cli_flush_scheduled = false;
-                for notice in store.cli_watch.flush(std::time::Instant::now()) {
+                let notices = store.cli_watch.flush(std::time::Instant::now());
+                // They tell of every host.
+                for notice in notices.into_iter().filter(|_| store.filter().is_none()) {
                     store.toast(format!("{}: {}", notice.title, notice.body), cx);
                 }
                 store.schedule_cli_flush(cx);

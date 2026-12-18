@@ -111,6 +111,11 @@ pub fn resolve(requested: Option<&str>, sender: SenderKind, facts: Facts) -> Beh
     }
 }
 
+/// What a tool client that is no agent is told of a prompt that waits
+/// (`TOP_LEVEL_QUEUED_PROMPT_GUIDANCE` at v0.21.5): it has no follow-up that
+/// would carry the prompt along.
+pub const TOP_LEVEL_QUEUED: &str = "Accepted into the queue. Ordinary prompts wait for an active turn to end. Some provider commands can run alongside an active turn. A separate steer or interrupt sends its own prompt and leaves this prompt queued.";
+
 const DO_NOT_REPEAT: &str =
     "The follow-up carries this message ahead of it, so do not send this message again.";
 

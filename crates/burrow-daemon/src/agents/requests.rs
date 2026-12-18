@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use burrow_protocol::directory::{AgentSnapshot, AgentStatus};
+use burrow_protocol::notices::Closure;
 use burrow_provider::{Command, ProviderInfo};
 use serde_json::{Value, json};
 
 use super::create::PARENT_AGENT_LABEL;
-use super::live::{Holding, ensure_live, interrupt};
+use super::live::{Holding, ensure_live, force_stop, interrupt, interrupt_turn};
 use super::prompts::Stand;
 use super::turn::{CancelCause, Retire};
 use super::{last_assistant_text, last_turn, resolve, turn_error, turn_text, unarchive, update};
@@ -219,6 +220,10 @@ pub fn detach(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> {
     Ok(agent_id)
 }
 
+/// How long after a Stop another is someone who is done waiting, not a double
+/// click (Paseo's `FORCE_INTERRUPT_MIN_ELAPSED_MS`).
+const STOP_AGAIN: Duration = Duration::from_secs(2);
+
 /// `cancel_agent_request`: Stop. Returns the agent once the turn has ended.
 ///
 /// With a turn running, the turn is cut off and what waits in the agent's
@@ -227,15 +232,31 @@ pub fn detach(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> {
 /// Stop. With nothing running, nothing happens, and the inbox is left as it
 /// is. A Stop does not take the agent's lock, so it is not kept waiting by
 /// a batch being sent, whose turn it then stops.
+///
+/// A CLI that does not end the turn is ended with it: once its grace is over,
+/// or at once when someone presses Stop again ([`STOP_AGAIN`]).
 pub async fn cancel(daemon: &Arc<Daemon>, key: &str) -> Result<Option<AgentSnapshot>, String> {
     let agent_id = resolve(daemon, key)?;
     if let Some(live) = daemon.agents.live(&agent_id) {
-        let stop = CancelCause::Stop;
-        (interrupt(daemon, &agent_id, &live, stop, Holding::Nothing).await).map_err(|_| {
-            format!(
-                "Cannot stop agent {agent_id} because its active run cancellation was not acknowledged"
-            )
-        })?;
+        let running = (live.run().run.as_ref()).map(|run| (run.turn_id.clone(), run.stop_asked));
+        if let Some((turn, asked)) = running {
+            let again = asked.is_some_and(|at| at.elapsed() >= STOP_AGAIN);
+            let stop = CancelCause::Stop;
+            let ended = !again
+                && (interrupt_turn(
+                    daemon,
+                    &agent_id,
+                    &live,
+                    stop,
+                    Holding::Nothing,
+                    Some(&turn),
+                )
+                .await)
+                    .is_ok();
+            if !ended {
+                force_stop(daemon, &agent_id, &live, &turn).await;
+            }
+        }
         // The queue it holds is on disk before the Stop is answered: a
         // restart then keeps it held (Codex's M6b review 2).
         if let Some(cell) = daemon.agents.known_cell(&agent_id) {
@@ -262,11 +283,7 @@ pub async fn archive(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> 
     // (`bootstrap.ts:1562-1566`); a message sent later unarchives it again.
     let cell = daemon.agents.cell(&agent_id);
     let _gate = cell.op.lock().await;
-    if let Some(live) = daemon.agents.live(&agent_id) {
-        let archive = CancelCause::Retire(Retire::Archive);
-        let _ = interrupt(daemon, &agent_id, &live, archive, Holding::Op).await;
-        super::idle::retire(daemon, &agent_id, &live);
-    }
+    super::idle::shut(daemon, &agent_id, &cell, Retire::Archive).await;
     let archived_at = clock::now_iso();
     daemon.apply(|store| {
         if let Some(mut agent) = store.agents.get(&agent_id).cloned() {
@@ -277,9 +294,9 @@ pub async fn archive(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> 
         }
         ((), Vec::new())
     });
-    cell.archived();
-    // Who follows it learns it closed, as an archived agent is in Paseo.
-    cell.happened(super::cell::Happened::Closed);
+    let cleared = cell.archived();
+    cell.cleared().await;
+    crate::mcp::finish::recipient_closed(daemon, &cleared, Closure::Archived);
     // Its schedules end, as Paseo's `completeForAgent`.
     daemon.schedules.complete_for_agent(&agent_id);
     // Its CLI is gone, so its tools token goes too.
@@ -295,7 +312,9 @@ pub async fn delete(daemon: &Arc<Daemon>, agent_id: &str) -> bool {
     // First nothing more is admitted, and what waits in its inbox is
     // rejected: its senders hear the agent was deleted.
     if let Some(cell) = daemon.agents.known_cell(agent_id) {
-        cell.close(true);
+        let cleared = cell.close(true);
+        cell.cleared().await;
+        crate::mcp::finish::recipient_closed(daemon, &cleared, Closure::Deleted);
         // Closed, not interrupted, as Paseo's `closeAgent`: no turn end and
         // no attention for an agent about to go. The session is looked for
         // under the agent's lock: a provider switch under way may have
@@ -305,12 +324,18 @@ pub async fn delete(daemon: &Arc<Daemon>, agent_id: &str) -> bool {
             super::idle::retire(daemon, agent_id, &live);
         }
     }
-    // Its cell goes, and its pump with it. Who follows it learns it is gone
-    // (Paseo's `is unavailable`), once its record is.
+    // Its record goes before its cell: who starts to follow it in between
+    // finds no agent, or hears of the deletion from this cell. The other way
+    // round, they would follow a new cell that nothing ever happens in, of
+    // an agent that still reads as running.
     let cell = daemon.agents.known_cell(agent_id);
+    let deleted = daemon.apply(|store| store.delete_agent(agent_id));
+    // For tests: the record is gone, and the cell is not.
+    daemon.pause("agent-half-deleted");
     daemon.agents.remove_cell(agent_id);
     daemon.mcp.forget(agent_id);
-    let deleted = daemon.apply(|store| store.delete_agent(agent_id));
+    daemon.clients.forget_agent(agent_id);
+    // Who follows it learns it is gone (Paseo's `is unavailable`).
     if let Some(cell) = cell {
         cell.happened(super::cell::Happened::Deleted);
     }
@@ -380,7 +405,9 @@ pub enum Setting {
 pub fn check_mode(daemon: &Daemon, key: &str, mode: &str) -> Result<(), String> {
     let agent_id = resolve(daemon, key)?;
     let info = match daemon.agents.live(&agent_id) {
-        Some(live) => Some(live.info.clone()),
+        // As the provider says now: an ACP agent's modes may have come in
+        // since the session began.
+        Some(live) => Some(live.provider.info()),
         None => {
             let provider =
                 daemon.read(|store| store.find_agent(&agent_id).map(|a| a.provider.clone()));

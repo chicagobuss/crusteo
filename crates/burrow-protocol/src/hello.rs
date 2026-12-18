@@ -97,6 +97,9 @@ pub mod capability {
     /// it, an agent's message queues unless it asks to interrupt, as Paseo
     /// maps it (`COMPAT(agentActiveTurnBehaviors)`).
     pub const AGENT_ACTIVE_TURN_BEHAVIORS: &str = "agent_active_turn_behaviors";
+    /// Paseo 0.21: the client knows the workspace status `waiting`. One that
+    /// does not drops a workspace sent with it, so it is sent `running`.
+    pub const WORKSPACE_WAITING_STATUS: &str = "workspace_waiting_status";
 }
 
 #[cfg(test)]

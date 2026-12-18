@@ -75,6 +75,7 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
         Ok(task) => tasks.push(task),
         Err(err) => tracing::warn!(%err, "agent tools (MCP) not served"),
     }
+    crate::agents::waiting::run(&daemon);
     crate::mcp::finish::resume(&daemon);
     // The queues restored at open start moving, with the tools served.
     crate::agents::resume_queues(&daemon);

@@ -36,6 +36,9 @@ const AFTER_ERROR: Duration = Duration::from_secs(10);
 /// Reads in flight across the fleet, so a Reef starting with thousands of
 /// agents to catch up asks a few at a time.
 pub const READS: usize = 8;
+/// How far from its new end a timeline that got shorter is read again:
+/// further than a turn or two runs on before Reef sees that it did.
+const AGAIN: u64 = 500;
 /// Records a sink may have waiting before Reef drops them and reads them
 /// from Burrow again once the sink catches up.
 const QUEUE_MAX: usize = 50_000;
@@ -157,15 +160,21 @@ impl Sink {
 #[derive(Default)]
 struct Turn {
     id: String,
-    prompt: Option<String>,
+    /// What began it, and whose words those are.
+    prompt: Option<(&'static str, String)>,
+    /// The agent has done something in it.
+    begun: bool,
     reply: Option<String>,
     tools: BTreeMap<String, u32>,
     seen: HashSet<u64>,
     started: Value,
     ended: Value,
     last_seq: u64,
-    /// Reef read it from its prompt; false when it began before Reef did.
+    /// Reef read it from its first entry.
     whole: bool,
+    /// The last entry its latest `turn_finished` covers. The turn is kept
+    /// after that: one that goes on is summed up again, whole.
+    summed: Option<u64>,
 }
 
 #[derive(Default)]
@@ -179,11 +188,33 @@ struct Follow {
     not_before: Option<Instant>,
     /// How far Reef has read, this run.
     through: Option<Cursor>,
+    /// The furthest Reef has read: `through` goes back when the agent is read
+    /// again, and what was read can be on its way to a sink still.
+    furthest: Option<Cursor>,
+    /// The turn of the last entry before `through`, when Reef read it: in
+    /// progress, or summed up.
     turn: Option<Turn>,
+    /// Where the timeline ended when it was found shorter than Reef had
+    /// read. A turn read again only in part, and over by there, was summed up
+    /// before, and better.
+    cut_at: Option<u64>,
     /// Reading the agent's history again from its beginning, with no turn in
     /// progress, for the sinks named: those starting from the start. The
     /// other sinks are owed no summary of an old turn by it.
     backfill: HashSet<String>,
+}
+
+impl Follow {
+    /// Has the agent read again from the sinks' cursors: what they were sent
+    /// since, the last turn's summary with it, they may not have got. The
+    /// turn stays, for the entries they did get are not read again.
+    fn read_again(&mut self) {
+        self.through = None;
+        self.turn = (self.turn.take()).filter(|turn| !turn.seen.is_empty());
+        if let Some(turn) = &mut self.turn {
+            turn.summed = None;
+        }
+    }
 }
 
 pub struct Recorder {
@@ -452,7 +483,7 @@ impl Recorder {
         if restarted || !old.is_empty() {
             let keys: Vec<Key> = self.agents.keys().cloned().collect();
             for key in keys {
-                self.agents.get_mut(&key).expect("an agent").through = None;
+                self.agents.get_mut(&key).expect("an agent").read_again();
                 self.mark(key);
             }
         }
@@ -693,6 +724,13 @@ impl Recorder {
             }
         };
         let epoch = page["epoch"].as_str().unwrap_or_default().to_string();
+        if let Some(max) = page["window"]["maxSeq"].as_u64().filter(|max| *max > 0)
+            && self.cut_short(key, &epoch, max)
+        {
+            self.mark(key.clone());
+            return None;
+        }
+        let follow = self.agents.entry(key.clone()).or_default();
         let end = Cursor {
             epoch: epoch.clone(),
             seq: (page["endCursor"]["seq"].as_u64())
@@ -731,7 +769,11 @@ impl Recorder {
             }
         }
         let restart = !starting.is_empty();
+        let entries = page["entries"].as_array().cloned().unwrap_or_default();
         follow.through = Some(if restart { begin.clone() } else { end.clone() });
+        if (follow.furthest.as_ref()).is_none_or(|f| f.epoch != epoch || f.seq < end.seq) {
+            follow.furthest = Some(end.clone());
+        }
 
         // Starting from now, or starting over: no records, a sink that
         // starts from now starts at the end.
@@ -742,12 +784,14 @@ impl Recorder {
                     // With no turn in progress, no sink but those starting
                     // has a summary owed it by the replay of an old turn
                     // (see `fresh` below). With one, any sink may.
-                    if follow.turn.is_none() {
+                    if follow.turn.as_ref().is_none_or(Turn::over) {
                         follow.backfill.extend(starting);
                     } else {
                         follow.backfill.clear();
                     }
                     follow.turn = None;
+                } else {
+                    follow.turn = entries.last().and_then(Turn::already_begun);
                 }
                 let now = if matches!(read, Read::Tail) {
                     &end
@@ -775,6 +819,8 @@ impl Recorder {
 
         let mut records = Vec::new();
         if page["reset"] == true {
+            follow.turn = None;
+            follow.cut_at = None;
             let at = format!("{epoch}/gap/{}/{}", from.epoch, from.seq);
             let mut gap = event::base(context, &at, "gap", &None);
             gap["time"] = json!(fleet::clock::now_iso());
@@ -786,10 +832,10 @@ impl Recorder {
                 kind: "gap".into(),
                 turn: None,
                 text: String::new(),
+                prompt: None,
                 value: gap,
             });
         }
-        let entries = page["entries"].as_array().cloned().unwrap_or_default();
         let last = entries.len().saturating_sub(1);
         for (index, entry) in entries.iter().enumerate() {
             let Some(mut record) = event::from_entry(context, &epoch, entry) else {
@@ -800,13 +846,16 @@ impl Recorder {
             let partial = growing || record.value["tool"]["status"] == "running";
             record.value["partial"] = json!(partial);
             if let Some(turn) = record.turn.clone() {
-                if (follow.turn.as_ref()).is_some_and(|current| current.id != turn) {
-                    let finished = follow.turn.take().expect("a turn");
-                    records.push(turn_finished(context, &epoch, finished));
+                // Coming after another turn's entry, this is its first; with
+                // nothing read before it, what asked for it has to say so.
+                let mut whole = record.prompt.is_some() || record.seq_start == 1;
+                if let Some(mut before) = follow.turn.take_if(|current| current.id != turn) {
+                    whole = true;
+                    records.extend(sum_up(context, &epoch, &mut before, follow.cut_at));
                 }
                 let current = follow.turn.get_or_insert_with(|| Turn {
                     id: turn,
-                    whole: record.kind == "prompt",
+                    whole,
                     started: record.value["time"].clone(),
                     ..Turn::default()
                 });
@@ -816,9 +865,9 @@ impl Recorder {
         }
         if !running
             && !more
-            && let Some(finished) = follow.turn.take()
+            && let Some(current) = &mut follow.turn
         {
-            records.push(turn_finished(context, &epoch, finished));
+            records.extend(sum_up(context, &epoch, current, follow.cut_at));
         }
 
         // Only the last page of a read says the agent is as the daemon
@@ -885,6 +934,55 @@ impl Recorder {
         more.then_some(end)
     }
 
+    /// Finds an agent's timeline ending, at `max`, before what Reef has read
+    /// of it: the daemon lost rows, and gives new ones their numbers (a
+    /// crash before they were saved; Burrow before 0.3.1, whenever it cut a
+    /// damaged timeline). Left alone, a sink skips every new row until the
+    /// numbers pass its cursor. Which rows are new is not known, so every
+    /// sink goes back [`AGAIN`] from the end; what it had, it has again under
+    /// the same ids. True when it did, and the agent is to be read again.
+    fn cut_short(&mut self, key: &Key, epoch: &str, max: u64) -> bool {
+        let past = |cursor: &Cursor| cursor.epoch == epoch && cursor.seq > max;
+        let kept = (self.sinks.iter()).filter_map(|sink| Some(&sink.cursors.get(key)?.0));
+        let read = (self.agents.get(key)).and_then(|follow| follow.furthest.as_ref());
+        if !kept.chain(read).any(past) {
+            return false;
+        }
+        eprintln!(
+            "reef: recording {}/{}: its timeline ends at {max}, before what Reef has read; \
+             reading its end again",
+            key.0, key.1
+        );
+        let back = max.saturating_sub(AGAIN);
+        let rewind = |cursor: &mut Cursor, updated: &mut Option<String>| {
+            if cursor.epoch == epoch && cursor.seq > back {
+                cursor.seq = back;
+                *updated = None;
+            }
+        };
+        for sink in &mut self.sinks {
+            // Those on their way too, or they would take it forward again.
+            let sent = sink.inflight.iter_mut().flat_map(|(_, items)| items);
+            for item in sink.queue.iter_mut().chain(sent) {
+                if let Item::Mark(k, cursor, updated) = item
+                    && k == key
+                {
+                    rewind(cursor, updated);
+                }
+            }
+            if let Some((cursor, updated)) = sink.cursors.get_mut(key) {
+                rewind(cursor, updated);
+                sink.save_due = true;
+            }
+        }
+        let follow = self.agents.entry(key.clone()).or_default();
+        follow.through = None;
+        follow.furthest = None;
+        follow.turn = None;
+        follow.cut_at = Some(max);
+        true
+    }
+
     /// A sink whose queue grew too long drops it; the agents in it are
     /// read again from that sink's cursors once it catches up.
     fn trim(&mut self) {
@@ -912,7 +1010,7 @@ impl Recorder {
             sink.records = forgets.len();
             sink.queue = forgets;
             for key in keys {
-                self.agents.entry(key.clone()).or_default().through = None;
+                self.agents.entry(key.clone()).or_default().read_again();
                 self.mark(key);
             }
         }
@@ -1439,8 +1537,34 @@ pub fn is_gone(payload: &Value, asked: &str) -> Result<bool, String> {
 
 fn note(turn: &mut Turn, record: &Record) {
     let first = turn.seen.insert(record.seq_start);
+    match &record.prompt {
+        Some((from, text)) if first => match &mut turn.prompt {
+            // Sent to a turn at work, it is not what the turn began with;
+            // a person's is the best there is all the same.
+            None if !turn.begun || *from == "person" => {
+                turn.prompt = Some((from, text.clone()));
+            }
+            // A person's own words say best what a turn was for.
+            Some((had, _)) if *from == "person" && *had != "person" => {
+                turn.prompt = Some((from, text.clone()));
+            }
+            // Messages that waited together begin a turn together.
+            Some((had, all)) if !turn.begun && *had != "person" => {
+                all.push_str("\n\n");
+                all.push_str(text);
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    if matches!(
+        record.kind.as_str(),
+        "reply" | "thought" | "todo" | "tool_call"
+    ) && record.prompt.is_none()
+    {
+        turn.begun = true;
+    }
     match record.kind.as_str() {
-        "prompt" if turn.prompt.is_none() => turn.prompt = Some(record.text.clone()),
         "reply" if !record.text.trim().is_empty() => turn.reply = Some(record.text.clone()),
         "tool_call" if first => *turn.tools.entry(record.text.clone()).or_default() += 1,
         _ => {}
@@ -1449,7 +1573,37 @@ fn note(turn: &mut Turn, record: &Record) {
     turn.last_seq = turn.last_seq.max(record.seq_end);
 }
 
-fn turn_finished(context: &Context, epoch: &str, turn: Turn) -> Record {
+impl Turn {
+    /// Summed up, with nothing in it since.
+    fn over(&self) -> bool {
+        self.summed == Some(self.last_seq)
+    }
+
+    /// The turn an agent's last entry is in, as Reef comes to the agent.
+    fn already_begun(entry: &Value) -> Option<Self> {
+        let last_seq = entry["seqEnd"].as_u64()?;
+        Some(Self {
+            id: entry["turnId"].as_str()?.to_string(),
+            begun: true,
+            started: entry["timestamp"].clone(),
+            last_seq,
+            summed: Some(last_seq),
+            ..Self::default()
+        })
+    }
+}
+
+/// The turn's `turn_finished` record, unless the sinks have had it.
+fn sum_up(context: &Context, epoch: &str, turn: &mut Turn, cut_at: Option<u64>) -> Option<Record> {
+    if turn.over() {
+        return None;
+    }
+    turn.summed = Some(turn.last_seq);
+    let had = !turn.whole && cut_at.is_some_and(|end| turn.last_seq <= end);
+    (!had).then(|| turn_finished(context, epoch, turn))
+}
+
+fn turn_finished(context: &Context, epoch: &str, turn: &Turn) -> Record {
     let mut value = event::base(
         context,
         &format!("{epoch}/turn/{}", turn.id),
@@ -1460,7 +1614,8 @@ fn turn_finished(context: &Context, epoch: &str, turn: Turn) -> Record {
     value["time"] = turn.ended.clone();
     value["started"] = turn.started.clone();
     value["key"] = json!(event::key(context.agent_id(), "turn_finished", &reply));
-    value["prompt"] = json!(turn.prompt);
+    value["prompt"] = json!(turn.prompt.as_ref().map(|(_, text)| text));
+    value["prompt_from"] = json!(turn.prompt.as_ref().map(|(from, _)| from));
     value["reply"] = json!(turn.reply);
     value["tools"] = json!(turn.tools);
     value["whole"] = json!(turn.whole);
@@ -1468,8 +1623,9 @@ fn turn_finished(context: &Context, epoch: &str, turn: Turn) -> Record {
         seq_start: turn.last_seq,
         seq_end: turn.last_seq,
         kind: "turn_finished".into(),
-        turn: Some(turn.id),
+        turn: Some(turn.id.clone()),
         text: reply,
+        prompt: None,
         value,
     }
 }
@@ -1703,6 +1859,277 @@ mod tests {
         assert_eq!(kinds(&got), ["prompt", "turn_finished"]);
         assert_eq!(got[0]["text"], "prompt 5");
         assert_eq!(cursor_of(&rec, "log").map(|c| c.0), Some(at(5)));
+    }
+
+    /// A page of these rows, each `(turn, item)`, from seq `first`.
+    fn rows(first: u64, rows: &[(&str, Value)]) -> Value {
+        let last = first + rows.len() as u64 - 1;
+        let entries: Vec<Value> = (first..)
+            .zip(rows)
+            .map(|(seq, (turn, item))| {
+                json!({ "seqStart": seq, "seqEnd": seq, "turnId": turn,
+                        "timestamp": "2026-11-01T10:00:00Z", "item": item })
+            })
+            .collect();
+        json!({ "epoch": EPOCH, "reset": false, "endCursor": { "epoch": EPOCH, "seq": last },
+                "hasNewer": false, "window": { "minSeq": 1, "maxSeq": last, "nextSeq": last + 1 },
+                "entries": entries })
+    }
+
+    fn message(text: &str) -> Value {
+        json!({ "type": "tool_call", "callId": format!("paseo-agent-message:{text}"),
+                "name": "agent_message", "status": "completed", "error": null,
+                "detail": { "type": "plain_text", "text": text, "icon": "bot" },
+                "agentMessage": { "event": "message", "sender": { "id": "a2" }, "text": text } })
+    }
+
+    fn notice(text: &str) -> Value {
+        json!({ "type": "tool_call", "callId": format!("paseo-agent-message:{text}"),
+                "name": "agent_finished", "status": "completed", "error": null,
+                "detail": { "type": "plain_text", "label": "Helper", "text": text, "icon": "bot" } })
+    }
+
+    fn said(text: &str) -> Value {
+        json!({ "type": "assistant_message", "text": text })
+    }
+
+    fn asked(text: &str) -> Value {
+        json!({ "type": "user_message", "text": text })
+    }
+
+    /// Each finished turn's prompt, whose it is, and whether it is whole.
+    fn turns(records: &[Value]) -> Vec<Value> {
+        (records.iter())
+            .filter(|r| r["kind"] == "turn_finished")
+            .map(|r| json!([r["prompt"], r["prompt_from"], r["whole"]]))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_says_what_began_it_and_whose_words_those_are() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        assert_eq!(ask(&mut rec), Read::Tail);
+        feed(
+            &mut rec,
+            rows(1, &[("t0", asked("Old")), ("t0", said("ok"))]),
+        );
+        take(&mut rec, "log");
+
+        let heartbeat = json!({ "type": "tool_call", "callId": "paseo-system:run-1",
+            "name": "heartbeat", "status": "completed", "error": null,
+            "detail": { "type": "plain_text", "text": "Nightly", "icon": "sparkles" } });
+        let own_tool = json!({ "type": "tool_call", "callId": "toolu_1", "name": "heartbeat",
+            "status": "completed", "error": null,
+            "detail": { "type": "unknown", "input": { "text": "x" }, "output": null } });
+        assert_eq!(ask(&mut rec), Read::After(at(2)));
+        feed(
+            &mut rec,
+            rows(
+                3,
+                &[
+                    ("t1", message("Fix it")),
+                    ("t1", said("on it")),
+                    // Sent while it worked: not what the turn began with.
+                    ("t1", message("And hurry")),
+                    ("t2", notice("Helper finished.")),
+                    ("t2", message("Look at this")),
+                    ("t2", said("looked")),
+                    ("t3", notice("Helper finished.")),
+                    ("t3", said("thinking")),
+                    ("t3", asked("What now?")),
+                    ("t4", heartbeat),
+                    ("t5", own_tool),
+                    ("t5", said("I noticed something")),
+                ],
+            ),
+        );
+        assert_eq!(
+            turns(&take(&mut rec, "log")),
+            [
+                json!(["Fix it", "agent", true]),
+                json!(["Helper finished.\n\nLook at this", "notice", true]),
+                json!(["What now?", "person", true]),
+                json!(["Nightly", "schedule", true]),
+                // It began by itself, and Reef saw it begin.
+                json!([null, null, true]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_under_way_when_reef_starts_is_not_whole() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        rec.sinks[0].cursors.insert(key(), (at(2), None));
+        assert_eq!(ask(&mut rec), Read::After(at(2)));
+        feed(
+            &mut rec,
+            rows(3, &[("t1", said("still going")), ("t2", said("by itself"))]),
+        );
+        assert_eq!(
+            turns(&take(&mut rec, "log")),
+            [json!([null, null, false]), json!([null, null, true])]
+        );
+        // Read on, it has all of the turn again, not only what is new.
+        assert_eq!(ask(&mut rec), Read::After(at(4)));
+        feed(&mut rec, rows(5, &[("t2", message("One more"))]));
+        let got = take(&mut rec, "log");
+        assert_eq!(turns(&got), [json!([null, null, true])]);
+        assert_eq!(got.last().unwrap()["reply"], "by itself");
+        // With nothing more in it, it is not summed up again.
+        assert_eq!(ask(&mut rec), Read::After(at(5)));
+        feed(&mut rec, rows(6, &[("t3", asked("Next"))]));
+        assert_eq!(
+            turns(&take(&mut rec, "log")),
+            [json!(["Next", "person", true])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeline_that_starts_again_takes_nothing_from_the_turn_before() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        rec.sinks[0].cursors.insert(key(), (at(2), None));
+        ask(&mut rec);
+        let running = rows(3, &[("t1", asked("Old")), ("t1", said("half"))]);
+        rec.on_page(&key(), &context(), true, None, Ok(running));
+        take(&mut rec, "log");
+        ask(&mut rec);
+        let mut again = rows(1, &[("t1", asked("New")), ("t1", said("done"))]);
+        again["reset"] = json!(true);
+        again["epoch"] = json!("e2");
+        feed(&mut rec, again);
+        assert_eq!(
+            turns(&take(&mut rec, "log")),
+            [json!(["New", "person", true])]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeline_that_lost_its_end_is_read_again_not_skipped() {
+        let mut rec = recorder(vec![
+            sink("log", Begin::Now),
+            sink("slow", Begin::Now),
+            sink("behind", Begin::Now),
+        ]);
+        let (had, end) = (AGAIN + 41, AGAIN + 31);
+        for (sink, seq) in rec.sinks.iter_mut().zip([had - 2, had - 2, 4]) {
+            sink.cursors.insert(key(), (at(seq), None));
+        }
+        // All three read to the end. The slow one has yet to take any of it,
+        // and the one behind is still where it was.
+        let follow = rec.agents.entry(key()).or_default();
+        follow.through = Some(at(had - 2));
+        assert_eq!(ask(&mut rec), Read::After(at(had - 2)));
+        feed(&mut rec, page(had - 1..=had, 1, had, false));
+        take(&mut rec, "log");
+        rec.sinks[2].queue.clear();
+        rec.sinks[2].records = 0;
+
+        // The daemon comes back without the last rows, and a few new ones.
+        assert_eq!(ask(&mut rec), Read::After(at(had)));
+        let mut past = page(end..=end, 1, end, false);
+        past["entries"] = json!([]);
+        past["endCursor"] = Value::Null;
+        assert_eq!(feed(&mut rec, past), None);
+        assert!(take(&mut rec, "log").is_empty());
+        take(&mut rec, "slow");
+        for (name, seq) in [("log", 31), ("slow", 31), ("behind", 4)] {
+            assert_eq!(cursor_of(&rec, name).map(|c| c.0), Some(at(seq)), "{name}");
+        }
+
+        // Read again from the one furthest behind, each gets what is after
+        // its own cursor.
+        assert_eq!(ask(&mut rec), Read::After(at(4)));
+        feed(&mut rec, page(5..=end, 1, end, false));
+        for (name, first) in [
+            ("log", "reply 32"),
+            ("slow", "reply 32"),
+            ("behind", "prompt 5"),
+        ] {
+            let got = take(&mut rec, name);
+            assert_eq!(got[0]["text"], first, "{name}");
+            assert_eq!(cursor_of(&rec, name).map(|c| c.0), Some(at(end)), "{name}");
+        }
+        assert_eq!(ask(&mut rec), Read::After(at(end)));
+    }
+
+    #[tokio::test]
+    async fn a_timeline_cut_while_its_history_is_read_is_noticed() {
+        let mut rec = recorder(vec![sink("slow", Begin::Now)]);
+        rec.sinks[0].cursors.insert(key(), (at(6), None));
+        ask(&mut rec);
+        // Read to 8, and not taken yet; a sink that is new starts over.
+        feed(&mut rec, page(7..=8, 1, 8, false));
+        let mut config = rec.config.clone();
+        config.sinks.push(sink("history", Begin::Start));
+        assert!(rec.set(config));
+        ask(&mut rec);
+        let mut nothing = page(8..=8, 1, 8, false);
+        nothing["entries"] = json!([]);
+        assert_eq!(feed(&mut rec, nothing), Some(at(0)));
+        rec.read_on(&key(), &at(0));
+        // The daemon is back with 7 rows, and no cursor is past them.
+        assert_eq!(feed(&mut rec, page(1..=2, 1, 7, true)), None);
+        take(&mut rec, "slow");
+        assert_eq!(cursor_of(&rec, "slow").map(|c| c.0), Some(at(0)));
+    }
+
+    #[tokio::test]
+    async fn a_summary_lost_on_its_way_to_a_sink_is_sent_again() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        rec.sinks[0].cursors.insert(key(), (at(2), None));
+        ask(&mut rec);
+        feed(&mut rec, page(3..=4, 1, 4, false));
+        // Its settings change before it takes them: it starts again, with
+        // the cursor it had.
+        let mut config = rec.config.clone();
+        config.sinks[0].batch = 7;
+        assert!(rec.set(config));
+        rec.sinks[0].cursors.insert(key(), (at(2), None));
+        assert_eq!(ask(&mut rec), Read::After(at(2)));
+        feed(&mut rec, page(3..=4, 1, 4, false));
+        let got = take(&mut rec, "log");
+        assert_eq!(kinds(&got), ["prompt", "reply", "turn_finished"]);
+        // So is one whose entries all got there.
+        let mut config = rec.config.clone();
+        config.sinks[0].batch = 8;
+        assert!(rec.set(config));
+        rec.sinks[0].cursors.insert(key(), (at(4), None));
+        assert_eq!(ask(&mut rec), Read::After(at(4)));
+        let mut nothing = page(4..=4, 1, 4, false);
+        nothing["entries"] = json!([]);
+        feed(&mut rec, nothing);
+        let got = take(&mut rec, "log");
+        assert_eq!(kinds(&got), ["turn_finished"]);
+        assert_eq!(got[0]["prompt"], "prompt 3");
+    }
+
+    #[tokio::test]
+    async fn a_turn_read_again_in_part_does_not_replace_its_summary() {
+        let mut rec = recorder(vec![sink("log", Begin::Now)]);
+        let end = AGAIN + 5;
+        rec.sinks[0].cursors.insert(key(), (at(end + 9), None));
+        ask(&mut rec);
+        assert_eq!(feed(&mut rec, page(end..=end, 1, end, false)), None);
+        assert_eq!(ask(&mut rec), Read::After(at(5)));
+        // Row 6 is the reply of a turn whose prompt is row 5.
+        feed(&mut rec, page(6..=8, 1, end, false));
+        let got = take(&mut rec, "log");
+        assert_eq!(
+            kinds(&got),
+            ["reply", "prompt", "reply", "turn_finished"],
+            "one summary, of the turn read whole"
+        );
+        assert_eq!(got[3]["prompt"], "prompt 7");
+        // Where it was cut says nothing of a timeline that started again.
+        ask(&mut rec);
+        let mut again = page(2..=2, 1, 2, false);
+        again["epoch"] = json!("e2");
+        again["reset"] = json!(true);
+        feed(&mut rec, again);
+        assert_eq!(
+            kinds(&take(&mut rec, "log")),
+            ["gap", "reply", "turn_finished"]
+        );
     }
 
     #[tokio::test]

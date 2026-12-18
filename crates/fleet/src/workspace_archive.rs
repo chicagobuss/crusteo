@@ -82,7 +82,7 @@ pub fn archive_settled(fleet: &Fleet, host: &HostId, workspace: &str) -> bool {
         host.connection.is_online()
             && host.directory.hydrated
             && host
-                .directory
+                .whole()
                 .workspaces
                 .get(workspace)
                 .is_none_or(|workspace| workspace.archiving_at.is_some())
@@ -114,7 +114,7 @@ pub fn archive_target<'a>(
         return Err("This workspace is already being archived.");
     }
     if let Some(id) = source_agent
-        && !host.directory.agents.get(id).is_some_and(|agent| {
+        && !host.whole().agents.get(id).is_some_and(|agent| {
             agent.archived_at.is_none() && agent.workspace_id.as_deref() == Some(&workspace.id)
         })
     {
@@ -131,16 +131,17 @@ impl ArchivePlan {
         source_agent: Option<&str>,
     ) -> Result<Self, &'static str> {
         let (target_host, workspace) = archive_target(fleet, host, workspace, source_agent)?;
-        let directory = &target_host.directory;
+        let directory = target_host.whole();
         let mut agents: Vec<_> = directory
             .workspace_agents(&workspace.id)
             .into_iter()
             .filter(|agent| agent.archived_at.is_none())
             .map(|agent| ArchiveAgent {
                 id: agent.id.clone(),
-                title: agent.display_title(),
+                title: target_host.title_of(agent, str::to_string),
                 activity: match agent.bucket() {
-                    Bucket::Running => Some(ArchiveActivity::Running),
+                    // Archiving stops what it waits on too.
+                    Bucket::Running | Bucket::Waiting => Some(ArchiveActivity::Running),
                     Bucket::NeedsInput => Some(ArchiveActivity::NeedsInput),
                     _ => None,
                 },

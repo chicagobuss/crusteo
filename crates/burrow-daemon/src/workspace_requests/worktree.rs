@@ -1,6 +1,7 @@
 //! Git worktrees: the checkout a workspace is cut from, and the workspace a
 //! new worktree gets, rolled back when it cannot be registered.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -68,7 +69,12 @@ pub(crate) async fn make_worktree_workspace(
 ) -> Result<MadeWorktree, WorktreeError> {
     let base_root = daemon.config.worktrees_root();
     let cut_spec = spec.clone();
-    let cut = blocking(move || cut_worktree(&cut_spec, &base_root)).await?;
+    let spoken_for: HashSet<PathBuf> = daemon.read(|store| {
+        (store.all_workspaces())
+            .filter_map(|workspace| Some(PathBuf::from(&workspace.git.as_ref()?.worktree_root)))
+            .collect()
+    });
+    let cut = blocking(move || cut_worktree(&cut_spec, &base_root, &spoken_for)).await?;
     let (created, repo_root, workspace_cwd, facts) = cut;
     let rollback = |error: WorktreeError| {
         let (repo, path, base) = (
@@ -76,15 +82,10 @@ pub(crate) async fn make_worktree_workspace(
             PathBuf::from(&created.worktree_path),
             daemon.config.worktrees_root(),
         );
+        let WorktreeError { code, message } = error;
         async move {
-            let removed = blocking(move || worktrees::delete(Some(&repo), &path, &base)).await;
-            match removed {
-                Ok(()) => error,
-                Err(cleanup) => WorktreeError {
-                    code: error.code,
-                    message: format!("{}; rollback also failed: {cleanup}", error.message),
-                },
-            }
+            let message = blocking(move || worktrees::undo(message, &repo, &path, &base)).await;
+            WorktreeError { code, message }
         }
     };
     let caller_background = match &spec.caller_workspace_id {
@@ -171,7 +172,11 @@ type Cut = (worktrees::Created, String, String, GitFacts);
 
 /// The git half of [`make_worktree_workspace`]: the intent, the slug, the
 /// worktree and where the workspace sits in it.
-fn cut_worktree(spec: &WorktreeSpec, base_root: &Path) -> Result<Cut, WorktreeError> {
+fn cut_worktree(
+    spec: &WorktreeSpec,
+    base_root: &Path,
+    spoken_for: &HashSet<PathBuf>,
+) -> Result<Cut, WorktreeError> {
     let cwd = git::resolve(Path::new(&spec.cwd));
     let source = git::probe(&cwd)
         .ok_or_else(|| WorktreeError::unknown("Create worktree requires a git repository"))?;
@@ -233,7 +238,7 @@ fn cut_worktree(spec: &WorktreeSpec, base_root: &Path) -> Result<Cut, WorktreeEr
         Some(slug) => slug,
         None => worktrees::worktree_slug(intent.branch_name())?,
     };
-    let created = worktrees::create(&repo, &slug, &intent, base_root)?;
+    let created = worktrees::create(&repo, &slug, &intent, base_root, spoken_for)?;
     let worktree_path = PathBuf::from(&created.worktree_path);
     let workspace_cwd = git::resolve(&worktree_path.join(&relative));
     let finish = || -> Result<GitFacts, String> {
@@ -243,7 +248,7 @@ fn cut_worktree(spec: &WorktreeSpec, base_root: &Path) -> Result<Cut, WorktreeEr
                 workspace_cwd.display()
             ));
         }
-        worktrees::seed_paseo_config(&cwd, &workspace_cwd)?;
+        worktrees::seed_paseo_config(&cwd, &workspace_cwd, &worktree_path)?;
         let remote_url = git::read(&repo, &["config", "--get", "remote.origin.url"]);
         Ok(GitFacts {
             worktree_root: created.worktree_path.clone(),
@@ -255,12 +260,6 @@ fn cut_worktree(spec: &WorktreeSpec, base_root: &Path) -> Result<Cut, WorktreeEr
     };
     match finish() {
         Ok(facts) => Ok((created.clone(), text(&repo), text(&workspace_cwd), facts)),
-        Err(error) => {
-            let cleanup = worktrees::delete(Some(&repo), &worktree_path, base_root);
-            Err(WorktreeError::unknown(match cleanup {
-                Ok(()) => error,
-                Err(cleanup) => format!("{error}; rollback also failed: {cleanup}"),
-            }))
-        }
+        Err(error) => Err(worktrees::undo(error, &repo, &worktree_path, base_root).into()),
     }
 }

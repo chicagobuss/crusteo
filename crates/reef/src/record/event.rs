@@ -7,9 +7,6 @@ use sha2::{Digest, Sha256};
 
 pub const VERSION: &str = "fleet-event/1";
 
-/// Tool input and output strings are cut to this many characters.
-const TOOL_TEXT_MAX: usize = 4000;
-
 /// Who a record is about, as the directory has it now.
 #[derive(Debug, Clone)]
 pub struct Context {
@@ -38,6 +35,8 @@ pub struct Record {
     /// The text a turn's summary keeps: a prompt's, a reply's, a tool's
     /// name.
     pub text: String,
+    /// What it asked of the agent, and whose words those are, when it did.
+    pub prompt: Option<(&'static str, String)>,
     pub value: Value,
 }
 
@@ -94,13 +93,15 @@ pub fn from_entry(context: &Context, epoch: &str, entry: &Value) -> Option<Recor
                 input => input.clone(),
             };
             let name = item["name"].as_str().unwrap_or_default().to_string();
+            // The key tells calls apart by what they were asked to do, as
+            // much of it as a record keeps.
+            let asked = serde_json::to_string(&super::redact::clip(input.clone()));
+            let asked = asked.unwrap_or_default();
             let mut tool = json!({ "name": name, "status": item["status"],
-                "input": clip(input), "output": clip(detail["output"].clone()) });
+                "input": input, "output": detail["output"].clone() });
             if !item["error"].is_null() {
                 tool["error"] = item["error"].clone();
             }
-            // The key tells calls apart by what they were asked to do.
-            let asked = serde_json::to_string(&tool["input"]).unwrap_or_default();
             fields.insert("tool".into(), tool);
             ("tool_call", format!("{name} {asked}"))
         }
@@ -133,12 +134,19 @@ pub fn from_entry(context: &Context, epoch: &str, entry: &Value) -> Option<Recor
         "tool_call" => item["name"].as_str().unwrap_or_default().to_string(),
         _ => text,
     };
+    let prompt = match kind {
+        "prompt" => Some(("person", summary.clone())),
+        "tool_call" => fleet::agent_messages::prompt_in_call(&item)
+            .map(|(from, text)| (from, text.replace('\r', ""))),
+        _ => None,
+    };
     Some(Record {
         seq_start,
         seq_end,
         kind: kind.into(),
         turn,
         text: summary,
+        prompt,
         value,
     })
 }
@@ -179,23 +187,6 @@ fn without(value: &Value, field: &str) -> Value {
     value
 }
 
-/// Long strings cut short, at a character boundary.
-fn clip(mut value: Value) -> Value {
-    fn walk(value: &mut Value) {
-        match value {
-            Value::String(text) if text.chars().count() > TOOL_TEXT_MAX => {
-                let cut: String = text.chars().take(TOOL_TEXT_MAX).collect();
-                *text = format!("{cut}…");
-            }
-            Value::Array(items) => items.iter_mut().for_each(walk),
-            Value::Object(fields) => fields.values_mut().for_each(walk),
-            _ => {}
-        }
-    }
-    walk(&mut value);
-    value
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,18 +221,11 @@ mod tests {
             7,
             json!({ "type": "tool_call", "name": "Bash", "status": "completed",
             "error": null, "detail": { "type": "shell", "input": { "command": "cargo build" },
-            "output": "x".repeat(5000) } }),
+            "output": "Finished" } }),
         );
         let call = from_entry(&context(), "e1", &call).unwrap();
         assert_eq!(call.value["tool"]["input"]["command"], "cargo build");
-        assert_eq!(
-            call.value["tool"]["output"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count(),
-            4001
-        );
+        assert_eq!(call.value["tool"]["output"], "Finished");
         assert!(call.value.get("text").is_none() && call.text == "Bash");
         // Kinds Reef doesn't know are left out.
         assert!(from_entry(&context(), "e1", &entry(9, json!({ "type": "x" }))).is_none());

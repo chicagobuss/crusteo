@@ -122,6 +122,12 @@ pub fn resolve_mode(
 /// The label Paseo puts on an agent another agent made.
 pub const PARENT_AGENT_LABEL: &str = "paseo.parent-agent-id";
 
+/// Whether another agent made it and it was not detached since
+/// (`isDelegatedAgent`).
+pub fn is_subagent(agent: &AgentSnapshot) -> bool {
+    (agent.labels.get(PARENT_AGENT_LABEL)).is_some_and(|parent| !parent.trim().is_empty())
+}
+
 /// Creates an agent, starts its session and, with an initial prompt, its
 /// first turn. Returns the agent as it stands when the turn has started.
 pub async fn create(daemon: &Arc<Daemon>, request: CreateAgent) -> Result<AgentSnapshot, String> {
@@ -251,6 +257,8 @@ pub(crate) async fn create_then<R>(
         attention_timestamp: None,
         archived_at: None,
         last_reply_preview: None,
+        background_work: None,
+        waiting_on: None,
         cli: None,
         last_activity_at: Some(now),
     };

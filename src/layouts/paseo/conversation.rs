@@ -110,6 +110,10 @@ pub struct Conversation {
     rows: Rc<Vec<Row>>,
     fingerprints: Vec<u64>,
     revision: u64,
+    filter_revision: u64,
+    names_revision: u64,
+    /// Agents its rows name that have been looked for.
+    named: HashSet<String>,
     expanded: Rc<std::cell::RefCell<HashSet<String>>>,
     ticking: bool,
     /// The redraw queued to bring its "3m ago"s up to date, and when it is
@@ -404,6 +408,15 @@ impl Conversation {
                         a.pending_permissions.len()
                     )
                 });
+            let names = store.read(cx).names_revision;
+            if std::mem::replace(&mut this.names_revision, names) != names {
+                cx.notify();
+            }
+            if store.read(cx).filter_revision != this.filter_revision {
+                this.viewing = None;
+                this.refresh(cx);
+                cx.notify();
+            }
             let revision = (store.read(cx).revision, store.read(cx).subagents_revision);
             let track = if revision != this.track_revision {
                 this.track_revision = revision;
@@ -441,6 +454,9 @@ impl Conversation {
             rows: Rc::new(Vec::new()),
             fingerprints: Vec::new(),
             revision: u64::MAX,
+            filter_revision: 0,
+            names_revision: 0,
+            named: HashSet::new(),
             expanded: Rc::new(std::cell::RefCell::new(HashSet::new())),
             ticking: false,
             ages_timer: None,
@@ -721,6 +737,7 @@ impl Conversation {
                 .iter()
                 .filter(|sub| sub.parent_subagent_id.as_deref() == within)
                 .filter(|sub| !store.provider_subagent_hidden(&self.host, parent, &sub.id))
+                .filter(|sub| !store.hides_subagent(sub))
                 .map(|sub| TrackRow {
                     id: sub.id.clone(),
                     provider_subagent: true,
@@ -895,6 +912,7 @@ impl Conversation {
             (Bucket::Failed, "failed", "failed"),
             (Bucket::Attention, "ready to review", "ready to review"),
             (Bucket::Running, "working", "working"),
+            (Bucket::Waiting, "waiting", "waiting"),
         ] {
             match count(bucket) {
                 0 => {}
@@ -1075,7 +1093,8 @@ impl Conversation {
         let presentation_changed = self.presentation.as_ref() != Some(&presentation);
         self.presentation = Some(presentation);
         let timeline = &session.timeline;
-        if timeline.revision == self.revision {
+        let store = self.core.store.read(cx);
+        if timeline.revision == self.revision && store.filter_revision == self.filter_revision {
             self.scroll_pending(cx);
             self.try_reveal_entry(cx);
             if presentation_changed {
@@ -1084,8 +1103,20 @@ impl Conversation {
             return;
         }
         self.revision = timeline.revision;
+        self.filter_revision = store.filter_revision;
 
         let items: Vec<_> = timeline.items().collect();
+        let mut unknown = Vec::new();
+        for item in &items {
+            if let ItemKind::Tool(tool) = &item.kind
+                && let Some(link) = fleet::display::linked_agent(tool)
+                && link.title.is_none()
+                && self.named.insert(link.id.clone())
+                && store.fleet.named(&self.host, &link.id).is_none()
+            {
+                unknown.push(link.id);
+            }
+        }
         let mut rows = Vec::with_capacity(items.len() + 4);
         let mut prints = Vec::with_capacity(items.len() + 4);
         if timeline.has_older {
@@ -1111,7 +1142,9 @@ impl Conversation {
         let mut turns = finished.into_iter().peekable();
         let turn_starts = fleet::timeline::turn_starts(&items);
         for (index, item) in items.iter().enumerate() {
-            if !is_hidden(&item.kind) {
+            if !is_hidden(&item.kind)
+                && !fleet::display::filtered_in_stream(&store.fleet, &item.kind)
+            {
                 let next_toolish = items.get(index + 1).is_some_and(|next| toolish(&next.kind));
                 // A turn's footer sits in its last item's gap.
                 let ends_turn = turns.peek().is_some_and(|(_, end)| *end == index);
@@ -1145,6 +1178,9 @@ impl Conversation {
             prints.push(3);
         }
         for (i, permission) in timeline.permissions.iter().enumerate() {
+            if fleet::display::filtered_permission(&store.fleet, &permission.request) {
+                continue;
+            }
             rows.push(Row::Permission(i));
             prints.push(hash_str(&permission.id));
         }
@@ -1257,6 +1293,11 @@ impl Conversation {
         }
         self.rows = Rc::new(rows);
         let running = timeline.is_running();
+        if !unknown.is_empty() {
+            let store = self.core.store.clone();
+            // This can run inside a change to the store.
+            cx.defer(move |cx| store.update(cx, |store, cx| store.look_up_names(unknown, cx)));
+        }
         self.scroll_pending(cx);
         self.try_reveal(cx);
         self.try_reveal_entry(cx);
@@ -2071,6 +2112,17 @@ fn fingerprint(item: &fleet::timeline::Item, expanded: bool) -> u64 {
 
 impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A saved tab opens its agent before the host has listed it, and a
+        // filter cannot tell whose it is until then.
+        let agent = (self.subagent.as_ref()).map_or(&self.agent_id, |(parent, _)| parent);
+        let store = self.core.store.read(cx);
+        let hidden = (self.subagent.as_ref()).is_some_and(|(parent, id)| {
+            (store.provider_subagents(&self.host, parent).iter())
+                .any(|sub| &sub.id == id && store.hides_subagent(sub))
+        });
+        if hidden || !store.shows_agent(Some(&self.host), agent) {
+            return div().size_full().into_any_element();
+        }
         if let Some((label, view)) = self.viewing.clone() {
             return self.subagent_view(&label, &view, cx);
         }
@@ -2161,6 +2213,9 @@ impl Render for Conversation {
             .flex()
             .flex_col()
             .bg(p.surface0)
+            .when_some(self.composer.as_ref(), |d, composer| {
+                attachments::drop_area(d, composer.downgrade())
+            })
             .child(
                 div()
                     .relative()
@@ -2723,12 +2778,15 @@ fn render_row(
     }
 }
 
-/// An agent a row names, as a link that opens it; plain text when `host`,
-/// the conversation's own, does not know the agent.
+/// An agent a row of a conversation on `host` names, as a link that opens
+/// it; plain text when no host lists the agent.
 fn agent_link(id: &str, link: &AgentLink, host: &HostId, core: &Core, cx: &App) -> AnyElement {
     let p = palette();
-    let known = core.agent_title(host, &link.id, cx);
-    let openable = known.is_some();
+    let store = core.store.read(cx);
+    let found = store.fleet.named(host, &link.id);
+    let known = (found.map(|(_, agent)| agent.display_title()))
+        .or_else(|| link.title.clone())
+        .or_else(|| store.recorded_name(&link.id).map(str::to_string));
     let label = div()
         .id(SharedString::from(format!("agent-link-{id}")))
         .min_w(px(0.))
@@ -2738,11 +2796,11 @@ fn agent_link(id: &str, link: &AgentLink, host: &HostId, core: &Core, cx: &App) 
         .truncate()
         .text_color(with_alpha(p.foreground, 0.8))
         .child(link.label(known));
-    if !openable {
+    let Some((host, agent)) = found else {
         return label.into_any_element();
-    }
+    };
     let core = core.clone();
-    let (host, agent) = (host.clone(), link.id.clone());
+    let (host, agent) = (host.id().clone(), agent.id.clone());
     label
         .cursor_pointer()
         .hover(|s| s.text_color(p.foreground).underline())

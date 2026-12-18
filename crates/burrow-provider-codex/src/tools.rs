@@ -27,6 +27,7 @@ pub fn item_type(item: &Value) -> Option<String> {
         "SubAgentActivity" => "subAgentActivity",
         "ImageView" => "imageView",
         "ImageGeneration" => "imageGeneration",
+        "Sleep" => "sleep",
         other => other,
     };
     Some(normalized.to_string())
@@ -1274,7 +1275,42 @@ pub fn thread_item(item: &Value, include_user_message: bool, cwd: Option<&str>) 
             (!text.is_empty()).then(|| json!({"type": "reasoning", "text": text}))
         }
         "contextCompaction" => Some(json!({"type": "compaction", "status": "completed"})),
+        "sleep" => sleep_item(item, false),
         _ => None,
+    }
+}
+
+/// `mapCodexSleepItem`: Codex's `clock.sleep`. The item does not say whether
+/// it is over, so the caller does.
+pub fn sleep_item(item: &Value, asleep: bool) -> Option<Value> {
+    let id = non_empty(&item["id"])?;
+    let length = (item["durationMs"].as_f64())
+        .filter(|ms| *ms > 0.0)
+        .map(|ms| sleep_length(ms as u64 / 1000));
+    let verb = if asleep { "Sleeping" } else { "Slept" };
+    let mut detail = json!({"type": "plain_text", "text": match &length {
+        Some(length) => format!("{verb} for {length}"),
+        None => verb.to_string(),
+    }});
+    if let Some(length) = length {
+        detail["label"] = length.into();
+    }
+    Some(
+        json!({"type": "tool_call", "callId": id, "name": "sleep", "error": null,
+                "status": if asleep { "running" } else { "completed" }, "detail": detail}),
+    )
+}
+
+fn sleep_length(seconds: u64) -> String {
+    let parts = |whole: u64, big: &str, rest: u64, small: &str| match rest {
+        0 => format!("{whole}{big}"),
+        _ => format!("{whole}{big} {rest}{small}"),
+    };
+    match seconds {
+        0 => "<1s".into(),
+        1..60 => format!("{seconds}s"),
+        60..3600 => parts(seconds / 60, "m", seconds % 60, "s"),
+        _ => parts(seconds / 3600, "h", seconds / 60 % 60, "m"),
     }
 }
 
@@ -1477,5 +1513,37 @@ mod tests {
     fn long_diffs_are_cut_like_javascript() {
         let long = "x".repeat(DIFF_LIMIT + 5);
         assert!(truncate_diff(&long).ends_with("\n...[truncated 5 chars]"));
+    }
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    /// `codex-app-server-agent.test.ts` at v0.21.5.
+    #[test]
+    fn a_sleep_says_how_long() {
+        let item = |ms: Value| json!({"type": "sleep", "id": "s1", "durationMs": ms});
+        assert_eq!(
+            sleep_item(&item(json!(90_000)), true),
+            Some(
+                json!({"type": "tool_call", "callId": "s1", "name": "sleep", "error": null,
+                        "status": "running", "detail": {"type": "plain_text",
+                        "label": "1m 30s", "text": "Sleeping for 1m 30s"}})
+            )
+        );
+        let done = thread_item(&item(json!(7_200_000)), false, None).unwrap();
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["detail"]["text"], "Slept for 2h");
+        let label =
+            |ms: u64| sleep_item(&item(json!(ms)), false).unwrap()["detail"]["label"].clone();
+        assert_eq!(label(500), "<1s");
+        assert_eq!(label(59_999), "59s");
+        assert_eq!(label(3_900_000), "1h 5m");
+        let unknown = sleep_item(&item(Value::Null), false).unwrap();
+        assert_eq!(
+            unknown["detail"],
+            json!({"type": "plain_text", "text": "Slept"})
+        );
     }
 }

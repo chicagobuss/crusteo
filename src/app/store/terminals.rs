@@ -201,6 +201,14 @@ impl FleetStore {
     }
 
     pub fn terminal_label(&self, host: &HostId, id: &str, cx: &App) -> String {
+        let label = self.reported_label(host, id, cx);
+        if self.hides_name(&label) {
+            return "Terminal".into();
+        }
+        label
+    }
+
+    fn reported_label(&self, host: &HostId, id: &str, cx: &App) -> String {
         if let Some(session) = self.terminal_session(host, id) {
             let title = session.read(cx).title.clone();
             if let Some(title) = title.filter(|t| !t.is_empty()) {

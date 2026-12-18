@@ -1,7 +1,6 @@
 //! The host queue on the wire, as Paseo 0.19.1 has it
-//! (`packages/protocol/src/messages.ts`, `sync/schemas.ts`,
-//! `sync/resources.ts`): an agent's queue as a synced collection
-//! (`agent.queue.sync.request/response`, `agent.queue.update`), withdrawing
+//! (`packages/protocol/src/messages.ts`): what an agent's queue, a synced
+//! collection ([`crate::synced`]), holds, withdrawing
 //! and promoting one of its messages (`agent.queue.withdraw`,
 //! `agent.queue.promote`), and the receipt a send gets at admission
 //! (`send_agent_message_response`).
@@ -9,10 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::directory::SubscribeRequest;
-
 pub const SYNC_REQUEST: &str = "agent.queue.sync.request";
-pub const SYNC_RESPONSE: &str = "agent.queue.sync.response";
 pub const UPDATE: &str = "agent.queue.update";
 pub const WITHDRAW_REQUEST: &str = "agent.queue.withdraw.request";
 pub const WITHDRAW_RESPONSE: &str = "agent.queue.withdraw.response";
@@ -24,60 +20,6 @@ pub const PROMOTE_RESPONSE: &str = "agent.queue.promote.response";
 #[serde(rename_all = "camelCase")]
 pub struct QueueArgs {
     pub agent_id: String,
-}
-
-/// `SyncCursorSchema`: the epoch a client's copy is of, and the last
-/// sequence it has.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueueCursor {
-    pub epoch: String,
-    pub after_seq: u64,
-}
-
-/// `agent.queue.sync.request` (`defineSyncCollectionSchemas`,
-/// `sync/schemas.ts:71-78`). A collection takes no page; one sent is
-/// ignored.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncRequest {
-    pub request_id: String,
-    pub args: QueueArgs,
-    #[serde(default)]
-    pub subscribe: Option<SubscribeRequest>,
-    #[serde(default)]
-    pub sync: Option<QueueCursor>,
-}
-
-/// `agent.queue.sync.response`'s payload (`sync/schemas.ts:79-89`): `sync`
-/// says snapshot or changes, with the epoch and head; then the `snapshot`
-/// (`{items: [{seq, value}], meta: {held}}`) or the `delta` (`{upserts,
-/// removals, meta?}`); or only the `error`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncResponse {
-    pub request_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subscription_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sync: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snapshot: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delta: Option<Value>,
-    pub error: Option<String>,
-}
-
-/// `agent.queue.update`'s payload (`sync/schemas.ts:90-99`): one change,
-/// `prevSeq` being the sequence this subscriber saw last.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Update {
-    pub subscription_id: String,
-    pub epoch: String,
-    pub prev_seq: u64,
-    pub seq: u64,
-    pub event: Value,
 }
 
 /// `QueuedMessageSenderSchema` (`messages.ts:2276-2297`).
@@ -219,77 +161,6 @@ pub struct Receipt {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// `agent.queue.sync.request` as Paseo's client sends it: `subscribe:
-    /// {}` and, coming back, its cursor.
-    #[test]
-    fn a_sync_request_reads_as_paseos_client_sends_it() {
-        let request: SyncRequest = serde_json::from_value(json!({
-            "type": SYNC_REQUEST, "requestId": "r1", "args": {"agentId": "a1"},
-            "subscribe": {}, "sync": {"epoch": "e1", "afterSeq": 4},
-        }))
-        .unwrap();
-        assert_eq!(request.args.agent_id, "a1");
-        assert_eq!(request.subscribe, Some(SubscribeRequest::default()));
-        assert_eq!(
-            request.sync,
-            Some(QueueCursor {
-                epoch: "e1".into(),
-                after_seq: 4
-            })
-        );
-        let bare: SyncRequest = serde_json::from_value(
-            json!({"type": SYNC_REQUEST, "requestId": "r2", "args": {"agentId": "a1"}}),
-        )
-        .unwrap();
-        assert_eq!((bare.subscribe, bare.sync), (None, None));
-        assert!(
-            serde_json::from_value::<SyncRequest>(json!({"requestId": "r3", "args": {}})).is_err()
-        );
-    }
-
-    #[test]
-    fn a_sync_response_and_an_update_have_paseos_shape() {
-        let response = SyncResponse {
-            request_id: "r1".into(),
-            subscription_id: Some("sub-1".into()),
-            sync: Some(json!({"mode": "snapshot", "epoch": "e1", "headSeq": 1,
-                              "reason": "no_cursor"})),
-            snapshot: Some(json!({"items": [], "meta": {"held": false}})),
-            delta: None,
-            error: None,
-        };
-        assert_eq!(
-            serde_json::to_value(&response).unwrap(),
-            json!({"requestId": "r1", "subscriptionId": "sub-1",
-                   "sync": {"mode": "snapshot", "epoch": "e1", "headSeq": 1, "reason": "no_cursor"},
-                   "snapshot": {"items": [], "meta": {"held": false}}, "error": null})
-        );
-        let failed = SyncResponse {
-            request_id: "r2".into(),
-            subscription_id: None,
-            sync: None,
-            snapshot: None,
-            delta: None,
-            error: Some("Agent not found: x".into()),
-        };
-        assert_eq!(
-            serde_json::to_value(&failed).unwrap(),
-            json!({"requestId": "r2", "error": "Agent not found: x"})
-        );
-        let update = Update {
-            subscription_id: "sub-1".into(),
-            epoch: "e1".into(),
-            prev_seq: 1,
-            seq: 2,
-            event: json!({"upserts": [], "removals": [{"id": "m1", "seq": 2}]}),
-        };
-        assert_eq!(
-            serde_json::to_value(&update).unwrap(),
-            json!({"subscriptionId": "sub-1", "epoch": "e1", "prevSeq": 1, "seq": 2,
-                   "event": {"upserts": [], "removals": [{"id": "m1", "seq": 2}]}})
-        );
-    }
 
     /// `QueuedAgentMessagePayloadSchema` with each sender kind.
     #[test]

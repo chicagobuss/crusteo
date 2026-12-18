@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 
 const WITHIN: Option<Duration> = Some(Duration::from_secs(20));
 
-/// The echo provider as one that cannot be steered (as ACP's and
-/// Antigravity's cannot), under its own id.
+/// The echo provider as one that cannot be steered (as Cursor's cannot),
+/// under its own id.
 struct Unsteerable(EchoProvider);
 
 impl Provider for Unsteerable {

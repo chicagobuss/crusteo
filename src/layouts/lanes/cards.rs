@@ -302,7 +302,7 @@ impl Lanes {
                 &self.core, &card.host, agent, &scope,
             )
             .or_else(|| {
-                crate::widgets::agent_controls::controls(&self.core, &card.host, agent, &scope)
+                crate::widgets::agent_controls::controls(&self.core, &card.host, agent, &scope, cx)
             })
         });
         let content = div()
@@ -802,7 +802,7 @@ impl Lanes {
                 &self.core, &card.host, agent, &scope,
             )
             .or_else(|| {
-                crate::widgets::agent_controls::controls(&self.core, &card.host, agent, &scope)
+                crate::widgets::agent_controls::controls(&self.core, &card.host, agent, &scope, cx)
             })
         });
         let (lane_key, host, agent_id) =

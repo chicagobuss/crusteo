@@ -59,6 +59,7 @@ async fn fleet_up() -> FleetUp {
             name: name.into(),
             endpoint: Some(running.local_addr.to_string()),
             password: None,
+            disabled: false,
         });
         burrows.push((daemon, running));
     }

@@ -6,14 +6,15 @@
 
 use std::sync::Arc;
 
-use burrow_protocol::queue::{MissReason, PromoteBehavior, QueueCursor};
+use burrow_protocol::queue::{MissReason, PromoteBehavior};
+use burrow_protocol::synced::Cursor;
 use serde_json::Value;
 
 use super::cell::Withdrawal;
 use super::inbox::{Promotion, Urgency};
 use super::pump;
-use super::queue_sync::Cursor;
 use crate::daemon::Daemon;
+use crate::synced;
 
 /// The agent `key` names, if a client may act on its queue: Paseo's
 /// `resolveVisibleAgent` (`session.ts:9732-9744` at v0.19.1) refuses an
@@ -31,35 +32,15 @@ fn visible(daemon: &Daemon, key: &str) -> Result<String, String> {
     Ok(id)
 }
 
-/// A read of an agent's queue: its id, the response's `sync` and
-/// `snapshot` or `delta`, and the epoch and head it was read at.
-pub struct QueueRead {
-    pub agent_id: String,
-    pub read: Value,
-    pub epoch: String,
-    pub head: u64,
-}
-
 /// Reads the queue of the agent `key` names, after `cursor` if the client
 /// has one.
 pub fn read_queue(
     daemon: &Daemon,
     key: &str,
-    cursor: Option<&QueueCursor>,
-) -> Result<QueueRead, String> {
+    cursor: Option<&Cursor>,
+) -> Result<synced::Read, String> {
     let agent_id = visible(daemon, key)?;
-    let cursor = cursor.map(|cursor| Cursor {
-        epoch: cursor.epoch.clone(),
-        after_seq: cursor.after_seq,
-    });
-    let cell = daemon.agents.cell(&agent_id);
-    let (read, epoch, head) = cell.queue_read(cursor.as_ref());
-    Ok(QueueRead {
-        agent_id,
-        read,
-        epoch,
-        head,
-    })
+    Ok(daemon.agents.cell(&agent_id).queue_read(cursor))
 }
 
 /// Takes `message_id` out of the queue of the agent `key` names: the

@@ -1,6 +1,7 @@
 //! Projects: registering a folder, creating one, opening it, and removing it
 //! with its workspaces.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -70,28 +71,43 @@ pub(super) struct ProjectIdRequest {
 /// unknown id is accepted with nothing removed.
 pub(super) async fn project_remove(daemon: &Arc<Daemon>, request: ProjectIdRequest) -> Vec<Value> {
     let project_id = request.project_id.clone();
-    let agent_ids: Vec<String> = daemon.read(|store| {
-        let active: Vec<&str> = (store.workspaces.iter())
-            .filter(|(w, _)| w.project_id == project_id)
-            .map(|(w, _)| w.workspace_id.as_str())
-            .collect();
-        (store.agents.iter())
-            .filter(|(a, _)| {
-                a.workspace_id
-                    .as_deref()
-                    .is_some_and(|w| active.contains(&w))
-            })
-            .map(|(a, _)| a.id.clone())
-            .collect()
-    });
-    // `archiveWorkspaceContents`: a step that fails is logged and skipped.
-    for agent_id in agent_ids {
-        if let Err(error) = agents::archive(daemon, &agent_id).await {
-            warn!(agent_id, %error, "an agent was not archived with its project");
-        }
-    }
     let archived_at = crate::clock::now_iso();
-    let removed = daemon.apply(|store| store.remove_project(&project_id, &archived_at));
+    let mut failed = HashSet::new();
+    // Until none is left: agents come back meanwhile, with a workspace that is
+    // unarchived or for a message, and must not run on without a project.
+    let removed = loop {
+        let left = daemon.apply(|store| {
+            let left: Vec<String> = (store.agents.iter())
+                .map(|(agent, _)| agent)
+                .filter(|agent| !failed.contains(&agent.id))
+                .filter(|agent| {
+                    let workspace = agent.workspace_id.as_deref();
+                    (workspace.and_then(|id| store.workspace(id)))
+                        .is_some_and(|w| w.project_id == project_id)
+                })
+                .map(|agent| agent.id.clone())
+                .collect();
+            if !left.is_empty() {
+                return (Err(left), Vec::new());
+            }
+            let (removed, events) = store.remove_project(&project_id, &archived_at);
+            (Ok(removed), events)
+        });
+        let left = match left {
+            Ok(removed) => break removed,
+            Err(left) => left,
+        };
+        for agent_id in left {
+            // `archiveWorkspaceContents`: a step that fails is logged and
+            // skipped.
+            if let Err(error) = agents::archive(daemon, &agent_id).await {
+                warn!(agent_id, %error, "an agent was not archived with its project");
+                failed.insert(agent_id);
+            }
+        }
+        // For tests: those it knew of are archived.
+        daemon.pause("project-emptied");
+    };
     vec![session(
         "project.remove.response",
         json!({"requestId": request.request_id, "projectId": request.project_id,

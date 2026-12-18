@@ -64,7 +64,9 @@ Modules inside `burrow-daemon`:
 | `persist` | Records and append-only timelines in the home directory, written off the store lock |
 | `paseo_import` | `burrow import-paseo`: Paseo's agents (every provider both run), projects and workspaces into the store, once |
 | `git` | What a workspace's checkout is; the `git` CLI with timeouts; path rules |
-| `workspace_requests` | Adding projects, making and archiving workspaces, the forms' reads |
+| `workspace_requests` | Adding projects, making, archiving and unarchiving workspaces, the forms' reads |
+| `synced` | A collection clients keep in sync: agents' queues, the archive |
+| `archive_lists` | Archived workspaces and agents, as a searched list and as synced collections |
 | `worktrees` | Burrow-owned git worktrees in Paseo's layout; branch reads and in-place branch changes |
 | `project_key` | Paseo's `projectKey` |
 | `setup` | `paseo.json` setup and teardown scripts |

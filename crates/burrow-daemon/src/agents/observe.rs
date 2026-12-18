@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use burrow_protocol::directory::{AgentSnapshot, AgentStatus};
-use burrow_protocol::notices::Work;
+use burrow_protocol::notices::{Closure, Work};
 use tokio::sync::watch;
 
 use super::cell::AgentCell;
@@ -34,6 +34,8 @@ pub(crate) enum PromptAt {
     /// It left the queue without a turn: taken back (`error` none), or not
     /// delivered.
     Ended { error: Option<String> },
+    /// It left the queue as its agent was archived or deleted.
+    Cleared(Closure),
     /// Neither the agent's table nor its timeline knows of it.
     Unknown,
 }
@@ -63,6 +65,7 @@ fn stand_in(
             PromptAt::Bound { taken, lost }
         }
         Some((_, Stand::Ended(End::Withdrawn))) => PromptAt::Ended { error: None },
+        Some((_, Stand::Ended(End::Cleared(closure)))) => PromptAt::Cleared(closure),
         Some((_, Stand::Ended(End::Rejected { error } | End::Undelivered { reason: error }))) => {
             PromptAt::Ended { error: Some(error) }
         }
@@ -113,6 +116,11 @@ impl Follow {
     /// what became of its prompts (Codex's M6b review 12, Gemini's 3).
     pub(crate) fn prompt_at(&self, daemon: &Daemon, agent_id: &str, message_id: &str) -> PromptAt {
         stand_in(daemon, Some(&self.cell), agent_id, message_id)
+    }
+
+    /// [`AgentCell::cleared`].
+    pub(crate) async fn queue_saved(&self) {
+        self.cell.cleared().await;
     }
 
     /// What happened since the last call, in order, each with its place,
@@ -185,20 +193,29 @@ pub(crate) fn busy(agent: &AgentSnapshot) -> bool {
 }
 
 /// What will start the agent's next turn without a new prompt: a turn that
-/// runs or is being started, its CLI's background work, and prompts that
+/// runs or is being started, its CLI's background work that wakes it, and prompts that
 /// wait in its queue and are not held (Paseo's `pendingWork`,
 /// `finish-subscriptions/internal/observation.ts:134-142`). Agents it waits
-/// on are the notices' own to say.
+/// on are the notices' own to say. Finish notices do not count, waiting or
+/// in a turn of their own: agents that follow each other would each be the
+/// other's pending work for good (#11969).
 pub(crate) fn pending_work(daemon: &Daemon, agent_id: &str) -> Vec<Work> {
+    let cell = daemon.agents.known_cell(agent_id);
+    let live = cell.as_ref().and_then(|cell| cell.session());
+    // All read with the run held: a prompt that leaves the queue as its turn
+    // begins is seen in one or the other, and a turn of notices is not taken
+    // for another that begins meanwhile.
+    let state = live.as_ref().map(|live| live.run());
+    let run = state.as_ref().and_then(|state| state.run.as_ref());
+    let notice_only = run.is_some_and(|run| run.notice_only);
     let mut work = Vec::new();
-    let running = daemon.read(|store| store.agents.get(agent_id).is_some_and(busy));
-    if running {
+    if !notice_only && daemon.read(|store| store.agents.get(agent_id).is_some_and(busy)) {
         work.push(Work::Turn);
     }
-    if (daemon.agents.live(agent_id)).is_some_and(|live| live.run().background) {
+    if state.as_ref().is_some_and(|state| state.wakes) {
         work.push(Work::BackgroundWork);
     }
-    if (daemon.agents.known_cell(agent_id)).is_some_and(|cell| cell.has_pending()) {
+    if cell.is_some_and(|cell| cell.has_pending_work()) {
         work.push(Work::QueuedMessages);
     }
     work

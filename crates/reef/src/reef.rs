@@ -40,8 +40,9 @@ pub(crate) enum FromServer {
         key: u64,
         reply: tokio::sync::oneshot::Sender<Option<Served>>,
     },
-    /// The hosts, for `/api/hosts`: what a desktop in reef mode connects to.
+    /// The hosts, for `/api/hosts`, after an edit if one came.
     Hosts {
+        edit: Option<Value>,
         reply: tokio::sync::oneshot::Sender<Value>,
     },
     /// One host's address and password as Reef reaches it, by its id, for
@@ -59,6 +60,13 @@ pub(crate) enum FromServer {
     Settings {
         edit: Option<Value>,
         reply: tokio::sync::oneshot::Sender<Value>,
+    },
+    /// What the extension called `name` answers, for
+    /// `/api/extensions/<name>`; None for no such extension.
+    Extension {
+        name: String,
+        edit: Option<Value>,
+        reply: tokio::sync::oneshot::Sender<Option<Result<Value, String>>>,
     },
 }
 
@@ -109,6 +117,11 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
     .map_err(std::io::Error::other)?;
     let search = Arc::new(search);
     search.maintain();
+    let filter = config.extension.as_ref().and_then(|e| e.filter());
+    if filter.is_some() {
+        // Requests are answered before the fleet below is worked out.
+        search.show_only(Some(Default::default()));
+    }
     let services = Arc::new(crate::server::Services {
         search: search.clone(),
         proxy: Arc::new(crate::proxy::Proxy::new(config.proxy.clone())),
@@ -125,8 +138,18 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
         if let Some(feed) = config.usage {
             crate::usage::watch_feed(feed, config.limits.usage_feed, apply_tx.clone());
         }
-        let mut upstream =
-            Upstream::new(config.hosts, config.client_id, events_tx, apply_tx.clone());
+        let mut host_configs = config.hosts;
+        for host in &mut host_configs {
+            if host.id.is_empty() {
+                host.id = host_id(&host.name);
+            }
+        }
+        let enabled: Vec<HostConfig> = host_configs
+            .iter()
+            .filter(|host| !host.disabled)
+            .cloned()
+            .collect();
+        let mut upstream = Upstream::new(enabled, config.client_id, events_tx, apply_tx.clone());
         upstream.barriers = config.barriers.clone();
         upstream.usage_every = limits.usage_ask;
         upstream.cli.debounce = limits.updates;
@@ -138,7 +161,7 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
             .record
             .feed_search(search.sink(), search.backfill(), search.gone());
         let search_offer = search.advertise();
-        upstream.set_search(search);
+        upstream.set_search(search.clone());
         // Reef keeps the fleet's labels; agents carry them.
         let labels_path = config.data_dir.as_ref().map(|dir| dir.join(catalog::FILE));
         upstream.fleet.labels = Some(
@@ -165,12 +188,19 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
             settings,
             settings_path,
             hosts_file,
+            host_configs,
             labels_path,
             started: std::time::Instant::now(),
             labels_saved: None,
             links_sent: HashMap::new(),
             search_offer,
+            search,
+            // A page from before this start may hold what is hidden now.
+            hidden_at: filter.is_some().then(fleet::clock::now_millis),
+            filter,
+            extension: config.extension,
         };
+        reef.refresh_filtered();
         reef.labels_saved = reef.up.fleet.labels.as_ref().map(|c| c.revision);
         reef.run(events_rx, apply_rx, server_rx).await;
         accept.abort();
@@ -240,6 +270,8 @@ struct Older {
 struct Wants {
     /// Fetch the page before what is loaded, for an `older`.
     fetch_older: bool,
+    /// Ask Find what these agents were called.
+    names: Vec<String>,
 }
 
 struct State {
@@ -250,8 +282,11 @@ struct State {
     settings: Settings,
     /// Where settings are saved; None keeps them in memory (tests).
     settings_path: Option<std::path::PathBuf>,
-    /// Where hosts added or removed from a phone are saved.
+    /// Where hosts added or removed are saved.
     hosts_file: Option<std::path::PathBuf>,
+    /// All configured hosts in `hosts.json` order, including disabled ones
+    /// that Reef keeps saved without dialing.
+    host_configs: Vec<HostConfig>,
     /// Where the label catalog is saved; None keeps it in memory (tests).
     labels_path: Option<std::path::PathBuf>,
     /// When Reef started, for how long the label import waits for hosts.
@@ -263,22 +298,33 @@ struct State {
     links_sent: HashMap<String, Value>,
     /// What Find offers, for each phone's welcome.
     search_offer: Value,
+    search: Arc<crate::search::Search>,
+    extension: Option<Arc<dyn crate::extension::Extension>>,
+    filter: Option<Arc<dyn fleet::filter::Filter>>,
+    /// When the filter last took something off phones; None while there is
+    /// none.
+    hidden_at: Option<i64>,
 }
 
 /// The fleet as a desktop in reef mode takes it: each host's id, name and
-/// address as Reef reaches it. Never a daemon's password: Reef adds it for a
-/// desktop that comes through `relay` (`/daemon/<id>/ws`), and a desktop
-/// that connects directly brings its own.
-pub(crate) fn desktop_hosts(fleet: &fleet::Fleet, links: &HashMap<String, Value>) -> Value {
-    let hosts: Vec<Value> = (fleet.hosts.iter())
-        .map(|host| {
+/// address as Reef reaches it, including disabled hosts so the desktop can
+/// re-enable or remove them. Never a daemon's password: Reef adds it for a
+/// desktop that comes through `relay` (`/daemon/<id>/ws`).
+pub(crate) fn desktop_hosts(configs: &[HostConfig], links: &HashMap<String, Value>) -> Value {
+    let hosts: Vec<Value> = (configs.iter())
+        .map(|config| {
             let mut entry = json!({
-                "id": host.id(),
-                "name": host.name(),
-                "endpoint": host.config.endpoint,
-                "password": host.config.password.is_some(),
+                "id": config.id,
+                "name": config.name,
+                "endpoint": config.endpoint,
+                "password": config.password.is_some(),
             });
-            if let Some(link) = links.get(host.name()) {
+            if config.disabled {
+                entry["disabled"] = json!(true);
+            }
+            if !config.disabled
+                && let Some(link) = links.get(config.name.as_str())
+            {
                 entry["link"] = link.clone();
             }
             entry
@@ -287,11 +333,8 @@ pub(crate) fn desktop_hosts(fleet: &fleet::Fleet, links: &HashMap<String, Value>
     json!({ "reef": env!("CARGO_PKG_VERSION"), "hosts": hosts, "relay": crate::relay::PREFIX })
 }
 
-/// A host to add, from a phone: a name, and an address with the daemon's
-/// port unless it names another.
-fn new_host(name: &str, body: &Value) -> Result<HostConfig, &'static str> {
-    let endpoint = body["endpoint"].as_str().unwrap_or_default().trim();
-    config::check_host_name(name)?;
+fn parse_endpoint(raw: &str) -> Result<String, &'static str> {
+    let endpoint = raw.trim();
     if endpoint.is_empty() || endpoint.len() > 256 || endpoint.contains(char::is_whitespace) {
         return Err("A host needs an address, like 192.0.2.20, myhost:6767 or ssh://user@myhost");
     }
@@ -301,20 +344,29 @@ fn new_host(name: &str, body: &Value) -> Result<HostConfig, &'static str> {
             "That ssh:// address is not one Reef can use: ssh://[user@]host[:port][?daemonPort=N]"
         })?;
     }
-    let endpoint = if endpoint.contains(':') {
+    Ok(if endpoint.contains(':') {
         endpoint.to_string()
     } else {
         format!("{endpoint}:{DAEMON_PORT}")
-    };
+    })
+}
+
+/// A host to add: a name, and an address with the daemon's port unless it
+/// names another.
+fn new_host(name: &str, body: &Value) -> Result<HostConfig, &'static str> {
+    config::check_host_name(name)?;
+    let endpoint = parse_endpoint(body["endpoint"].as_str().unwrap_or_default())?;
     let password = body["password"]
         .as_str()
         .filter(|p| !p.is_empty())
         .map(str::to_string);
+    let disabled = body["disabled"].as_bool().unwrap_or(false);
     Ok(HostConfig {
         id: host_id(name),
         name: name.to_string(),
         endpoint: Some(endpoint),
         password,
+        disabled,
     })
 }
 
@@ -457,7 +509,11 @@ impl State {
                 Some((host, generation, event)) = events.recv() => {
                     self.up.on_event(&host, generation, event);
                 }
-                Some(work) = apply.recv() => work(&mut self.up),
+                Some(work) = apply.recv() => {
+                    // Some of it answers phones.
+                    self.refresh_filtered();
+                    work(&mut self.up)
+                }
                 Some(message) = server.recv() => self.on_server(message),
                 _ = flush.tick() => self.flush(),
                 _ = sweep.tick() => self.up.sweep(self.limits.session_grace),
@@ -481,7 +537,9 @@ impl State {
         }
         for (host, agent, failed) in std::mem::take(&mut self.up.finished) {
             // One read serves both the notification and the row's reply.
-            if self.settings.notify_for(&views::agent_key(&host, &agent)) {
+            if self.shows(&host, &agent)
+                && self.settings.notify_for(&views::agent_key(&host, &agent))
+            {
                 self.up.describe_turn(&host, &agent, failed);
             } else {
                 self.up.refresh_reply(&host, &agent);
@@ -489,7 +547,11 @@ impl State {
         }
         // A notice made just now from an open conversation is ready too.
         for notice in std::mem::take(&mut self.up.notices) {
-            self.broadcast(&notice);
+            // The filter may have come on while its text was being read.
+            let of = (notice["host"].as_str()).zip(notice["agent"].as_str());
+            if of.is_none_or(|(host, agent)| self.shows(host, agent)) {
+                self.broadcast(&notice);
+            }
         }
     }
 
@@ -502,7 +564,8 @@ impl State {
             return;
         }
         self.up.dirty_fleet = true;
-        if !self.settings.notify_updates {
+        // A notice counts every host.
+        if !self.settings.notify_updates || self.filter.is_some() {
             return;
         }
         for notice in notices {
@@ -532,23 +595,26 @@ impl State {
     }
 
     fn on_server(&mut self, message: FromServer) {
+        self.refresh_filtered();
         match message {
             FromServer::Connected { conn, device, out } => {
+                let search = self.offer();
                 let welcome = json!({
                     "type": "welcome",
                     "v": proto::VERSION,
                     "hub": { "version": env!("CARGO_PKG_VERSION"), "commit": env!("CRUSTEO_COMMIT") },
                     "device": device,
                     "hosts": views::hosts(
-                        &self.up.fleet,
+                        self.up.shown(),
                         &self.up.host_since(),
                         &self.up.cli,
                         &self.up.link_reports(),
                     ),
-                    "tiers": lists::tier_info(&self.up.fleet),
+                    "tiers": lists::tier_info(self.up.shown()),
                     "settings": self.settings.public(),
                     // What Find has, as `/api/settings` says it: Ask or not.
-                    "search": self.search_offer,
+                    "search": search,
+                    "hidden": self.hidden_at,
                     "limits": {
                         "max_subscriptions": self.limits.max_subscriptions,
                         "list_max": self.limits.list_max,
@@ -583,8 +649,8 @@ impl State {
                     let _ = reply.send(None);
                 }
             }
-            FromServer::Hosts { reply } => {
-                let _ = reply.send(desktop_hosts(&self.up.fleet, &self.up.link_reports()));
+            FromServer::Hosts { edit, reply } => {
+                let _ = reply.send(self.hosts_request(edit));
             }
             FromServer::Daemon { id, reply } => {
                 let host = (self.up.fleet.hosts.iter()).find(|host| host.id().as_str() == id);
@@ -606,6 +672,115 @@ impl State {
                 }
                 let _ = reply.send(self.settings.public());
             }
+            FromServer::Extension { name, edit, reply } => {
+                let found = (self.extension.clone()).filter(|extension| extension.name() == name);
+                let answer = found.map(|extension| extension.answer(edit.as_ref()));
+                if edit.is_some() && matches!(answer, Some(Ok(_))) {
+                    self.filter = self.extension.as_ref().and_then(|e| e.filter());
+                    self.filter_changed();
+                }
+                let _ = reply.send(answer);
+            }
+        }
+    }
+
+    /// Sends every phone what it may see now: each conversation again whole,
+    /// as any row may name an agent.
+    fn filter_changed(&mut self) {
+        self.up.dirty_fleet = true;
+        self.up.dirty_usage = true;
+        self.show_filtered(false);
+        if self.filter.is_none() {
+            self.broadcast(&json!({ "type": "hidden", "at": null }));
+        }
+        self.broadcast(&json!({ "type": "search", "search": self.offer() }));
+        for phone in self.phones.values_mut() {
+            for sub in phone.subs.values_mut() {
+                sub.stale = true;
+            }
+        }
+        self.flush();
+    }
+
+    /// What Find offers phones now.
+    fn offer(&self) -> Value {
+        let mut search = self.search_offer.clone();
+        if self.filter.is_some() {
+            search["ask"] = json!(false);
+        }
+        search
+    }
+
+    /// Tells phones to drop all they hold: a page keeps rows that left a
+    /// list, and one that is away now finds `hidden` changed on its return.
+    fn start_over(&mut self) {
+        let now = fleet::clock::now_millis();
+        self.hidden_at = Some(self.hidden_at.map_or(now, |last| now.max(last + 1)));
+        self.broadcast(&json!({ "type": "hidden", "at": self.hidden_at }));
+    }
+
+    /// Works out the fleet phones are shown, if the fleet moved since.
+    fn refresh_filtered(&mut self) {
+        if self.up.filtered.is_none() || self.up.dirty_fleet {
+            self.show_filtered(true);
+        }
+    }
+
+    /// Works it out, by the `same` filter as last time or another.
+    fn show_filtered(&mut self, same: bool) {
+        let Some(filter) = &self.filter else {
+            if self.up.filtered.take().is_some() {
+                self.search.show_only(None);
+            }
+            self.hidden_at = None;
+            return;
+        };
+        let before: Vec<(fleet::HostId, String)> = (self.up.shown().agents())
+            .map(|(host, agent)| (host.id().clone(), agent.id.clone()))
+            .collect();
+        self.up.show_by(filter, same);
+        let shown = self.up.shown();
+        self.search.show_only(Some(
+            (shown.agents())
+                .map(|(host, agent)| (host.name().to_string(), agent.id.clone()))
+                .collect(),
+        ));
+        let newly = (before.iter()).any(|(host, id)| {
+            shown.agent(host, id).is_none() && self.up.fleet.agent(host, id).is_some()
+        });
+        if newly || !same {
+            self.start_over();
+            self.close_filtered();
+        }
+    }
+
+    /// Whether phones may hear of this agent.
+    fn shows(&mut self, host: &str, agent: &str) -> bool {
+        self.refresh_filtered();
+        self.up.shows(host, agent)
+    }
+
+    /// Ends the conversations phones have open that they may no longer see.
+    fn close_filtered(&mut self) {
+        if self.filter.is_none() {
+            return;
+        }
+        let mut closed: Vec<(u64, String)> = Vec::new();
+        for (conn, phone) in &self.phones {
+            for (id, sub) in &phone.subs {
+                if let ViewSpec::Conversation { host, agent, .. } = &sub.spec
+                    && !self.up.shows(host, agent)
+                {
+                    closed.push((*conn, id.clone()));
+                }
+            }
+        }
+        for (conn, id) in closed {
+            let sub = (self.phones.get_mut(&conn)).and_then(|phone| phone.subs.remove(&id));
+            if let Some(sub) = sub {
+                self.release(&sub.spec);
+            }
+            self.reply(conn, proto::error(Some(&id), code::NOT_SHOWN, "not shown"));
         }
     }
 
@@ -627,10 +802,12 @@ impl State {
         self.settings_changed();
     }
 
-    /// An image in a conversation Reef holds. Phones only learn keys
-    /// from conversations they are shown, so those are the ones to look in.
+    /// An image in a conversation Reef holds, which is one a phone was shown
+    /// and, with a filter, still may be.
     fn image(&self, key: u64) -> Option<fleet::prompt::ImageAttachment> {
-        self.up.sessions.values().find_map(|session| {
+        let sessions = self.up.sessions.iter();
+        let mut shown = sessions.filter(|((host, agent), _)| self.up.shows(host, agent));
+        shown.find_map(|(_, session)| {
             session.timeline.items().find_map(|item| match &item.kind {
                 fleet::timeline::ItemKind::User { images, .. } => {
                     images.iter().find(|i| i.content_key() == key).cloned()
@@ -647,6 +824,7 @@ impl State {
         self.up
             .sessions
             .iter()
+            .filter(|((host, agent), _)| self.up.shows(host, agent))
             .find_map(|((host, agent), session)| {
                 let is_it = |file: &fleet::images::ImageFile| views::file_key(host, file) == key;
                 let file = session.timeline.items().find_map(|item| match &item.kind {
@@ -763,10 +941,18 @@ impl State {
                     .get(&conn)
                     .and_then(|p| p.subs.get(&id))
                     .and_then(|sub| match &sub.spec {
-                        ViewSpec::Conversation { host, agent, .. } => {
+                        ViewSpec::Conversation { host, agent, .. }
+                            if self.up.shows(host, agent) =>
+                        {
                             self.up.sessions.get(&(host.clone(), agent.clone()))
                         }
                         _ => None,
+                    })
+                    .filter(|session| {
+                        let mut items = session.timeline.items();
+                        items.find(|i| i.id == item).is_some_and(|item| {
+                            !fleet::display::filtered_in_stream(self.up.shown(), &item.kind)
+                        })
                     })
                     .and_then(|session| views::detail(&session.timeline, &item, &self.limits));
                 let message = match detail {
@@ -781,7 +967,7 @@ impl State {
                 }
             }
             ClientMsg::CreateOptions { req, host } => {
-                if self.up.fleet.host(&host_id(&host)).is_none() {
+                if self.up.shown().host(&host_id(&host)).is_none() {
                     let message =
                         proto::result_err(req.as_deref(), code::NOT_FOUND, "no such host");
                     return self.reply(conn, message);
@@ -1068,8 +1254,98 @@ impl State {
         Ok(())
     }
 
-    /// Adds or removes a host, saved to the hosts file first so what a
-    /// phone sees is what the next start will have.
+    /// Adds, updates or removes a host, saved to `hosts.json` first so what
+    /// clients see matches what the next start will have.
+    fn apply_host_edit(&mut self, op: &str, body: &Value) -> Result<(), (&'static str, String)> {
+        enum Change {
+            Add(HostConfig),
+            Remove(String),
+            Reconnect(HostConfig),
+            None,
+        }
+        let bad = |what: &str| (code::BAD_REQUEST, what.to_string());
+        let name = body["name"].as_str().unwrap_or_default().trim().to_string();
+        let mut configs = self.host_configs.clone();
+        let change = match op {
+            "add" => {
+                let config = new_host(&name, body).map_err(bad)?;
+                if configs.iter().any(|h| h.name.eq_ignore_ascii_case(&name)) {
+                    return Err(bad("A host has that name already"));
+                }
+                configs.push(config.clone());
+                if config.disabled {
+                    Change::None
+                } else {
+                    Change::Add(config)
+                }
+            }
+            "update" => {
+                let Some(index) = configs.iter().position(|h| h.name == name) else {
+                    return Err((code::NOT_FOUND, "no such host".into()));
+                };
+                let before = configs[index].clone();
+                let mut after = before.clone();
+                if let Some(value) = body.get("endpoint").filter(|v| !v.is_null()) {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| bad("endpoint must be a string"))?;
+                    after.endpoint = Some(parse_endpoint(raw).map_err(bad)?);
+                }
+                let endpoint_changed = before.endpoint != after.endpoint;
+                if body["clear_password"].as_bool() == Some(true) {
+                    after.password = None;
+                } else if let Some(password) = body["password"].as_str().filter(|p| !p.is_empty()) {
+                    after.password = Some(password.to_string());
+                } else if endpoint_changed {
+                    // Never send a password saved for an old address to a new one.
+                    after.password = None;
+                }
+                if let Some(disabled) = body["disabled"].as_bool() {
+                    after.disabled = disabled;
+                }
+                configs[index] = after.clone();
+                match (before.disabled, after.disabled) {
+                    (false, true) => Change::Remove(name),
+                    (true, false) => Change::Add(after),
+                    (false, false)
+                        if before.endpoint != after.endpoint
+                            || before.password != after.password =>
+                    {
+                        Change::Reconnect(after)
+                    }
+                    _ => Change::None,
+                }
+            }
+            "remove" => {
+                if !configs.iter().any(|h| h.name == name) {
+                    return Err((code::NOT_FOUND, "no such host".into()));
+                }
+                configs.retain(|h| h.name != name);
+                Change::Remove(name)
+            }
+            _ => return Err(bad("op is not add, update or remove")),
+        };
+        if let Some(path) = &self.hosts_file {
+            config::save_hosts(path, &configs)
+                .map_err(|err| (code::UPSTREAM, format!("Could not save the hosts: {err}")))?;
+        }
+        self.host_configs = configs;
+        match change {
+            Change::Add(config) => {
+                self.up.add_host(config);
+            }
+            Change::Remove(name) => {
+                self.up.remove_host(&name);
+            }
+            Change::Reconnect(config) => {
+                self.up.remove_host(&config.name);
+                self.up.add_host(config);
+            }
+            Change::None => {}
+        }
+        Ok(())
+    }
+
     fn edit_hosts(
         &mut self,
         conn: u64,
@@ -1077,39 +1353,34 @@ impl State {
         action: &str,
         body: &Value,
     ) -> Result<(), (&'static str, String)> {
-        let bad = |what: &str| (code::BAD_REQUEST, what.to_string());
-        let name = body["name"].as_str().unwrap_or_default().trim().to_string();
-        let mut configs: Vec<HostConfig> = self
-            .up
-            .fleet
-            .hosts
-            .iter()
-            .map(|h| h.config.clone())
-            .collect();
-        let added = if action == "host_add" {
-            let config = new_host(&name, body).map_err(bad)?;
-            if configs.iter().any(|h| h.name.eq_ignore_ascii_case(&name)) {
-                return Err(bad("A host has that name already"));
-            }
-            configs.push(config.clone());
-            Some(config)
+        let op = if action == "host_add" {
+            "add"
         } else {
-            if !configs.iter().any(|h| h.name == name) {
-                return Err((code::NOT_FOUND, "no such host".into()));
-            }
-            configs.retain(|h| h.name != name);
-            None
+            "remove"
         };
-        if let Some(path) = &self.hosts_file {
-            config::save_hosts(path, &configs)
-                .map_err(|err| (code::UPSTREAM, format!("Could not save the hosts: {err}")))?;
-        }
-        match added {
-            Some(config) => self.up.add_host(config),
-            None => self.up.remove_host(&name),
-        };
+        self.apply_host_edit(op, body)?;
         self.reply(conn, proto::result_ok(req.as_deref(), json!({})));
         Ok(())
+    }
+
+    /// A desktop's `/api/hosts`: the host list, after `edit` if one came.
+    fn hosts_request(&mut self, edit: Option<Value>) -> Value {
+        let Some(edit) = edit else {
+            return desktop_hosts(&self.host_configs, &self.up.link_reports());
+        };
+        let op = edit["op"].as_str().unwrap_or_default();
+        let outcome = self.apply_host_edit(op, &edit);
+        let mut answer = desktop_hosts(&self.host_configs, &self.up.link_reports());
+        match outcome {
+            Ok(()) => {
+                answer["ok"] = json!(true);
+            }
+            Err((_, error)) => {
+                answer["ok"] = json!(false);
+                answer["error"] = json!(error);
+            }
+        }
+        answer
     }
 
     /// Writes the label catalog to its file, if Reef has one.
@@ -1192,6 +1463,11 @@ impl State {
             return;
         }
         if let ViewSpec::Conversation { host, agent, .. } = &view {
+            if !self.shows(host, agent) {
+                let message = proto::error(Some(&id), code::NOT_SHOWN, "not shown");
+                self.reply(conn, message);
+                return;
+            }
             if self.up.fleet.agent(&host_id(host), agent).is_none() {
                 let message = proto::error(Some(&id), code::NOT_FOUND, "no such agent");
                 self.reply(conn, message);
@@ -1263,7 +1539,7 @@ impl State {
 
     /// Every changed view's delta, and the snapshots owed.
     fn flush(&mut self) {
-        let fleet_changed = std::mem::take(&mut self.up.dirty_fleet);
+        let fleet_changed = self.up.dirty_fleet;
         let sessions = std::mem::take(&mut self.up.dirty_sessions);
         let usage_changed = std::mem::take(&mut self.up.dirty_usage);
         if fleet_changed {
@@ -1274,6 +1550,9 @@ impl State {
             if revision != self.labels_saved {
                 self.save_labels();
             }
+            self.refresh_filtered();
+            self.close_filtered();
+            self.up.dirty_fleet = false;
         }
         // Hosts and the tiers travel together. Link health moves on its
         // own heartbeat, between fleet changes.
@@ -1281,8 +1560,8 @@ impl State {
         if fleet_changed || links != self.links_sent {
             let hosts = json!({
                 "type": "hosts",
-                "hosts": views::hosts(&self.up.fleet, &self.up.host_since(), &self.up.cli, &links),
-                "tiers": lists::tier_info(&self.up.fleet),
+                "hosts": views::hosts(self.up.shown(), &self.up.host_since(), &self.up.cli, &links),
+                "tiers": lists::tier_info(self.up.shown()),
             });
             self.links_sent = links;
             if hosts != self.hosts_sent {
@@ -1299,6 +1578,7 @@ impl State {
 
     /// Only the snapshots `conn` is owed, now rather than at the next tick.
     fn send_owed(&mut self, conn: u64) {
+        self.refresh_filtered();
         self.send_views(Some(conn), false, false, &HashSet::new());
     }
 
@@ -1313,6 +1593,7 @@ impl State {
         let mut needs_you: Option<Vec<(String, Value)>> = None;
         let mut usage: Option<Vec<(String, Value)>> = None;
         let mut fetches: Vec<(u64, String)> = Vec::new();
+        let mut lookups: Vec<(Vec<String>, (String, String))> = Vec::new();
         // Agents shown whose latest reply is not known yet.
         let mut wanted: Vec<(String, String)> = Vec::new();
         let cx = lists::Context {
@@ -1344,7 +1625,7 @@ impl State {
                 let messages = match &sub.spec {
                     ViewSpec::NeedsYou { limit } => {
                         let rows =
-                            needs_you.get_or_insert_with(|| views::needs_you(&self.up.fleet, &cx));
+                            needs_you.get_or_insert_with(|| views::needs_you(self.up.shown(), &cx));
                         let out = lists::ListOut {
                             total: rows.len(),
                             groups: Vec::new(),
@@ -1354,13 +1635,13 @@ impl State {
                         list_message(id, sub, out, 0).into_iter().collect()
                     }
                     ViewSpec::Agents { spec } => {
-                        let out = lists::agent_list(&self.up.fleet, spec, &cx);
+                        let out = lists::agent_list(self.up.shown(), spec, &cx);
                         wanted.extend(shown_agents(&out));
                         let offset = spec.offset;
                         list_message(id, sub, out, offset).into_iter().collect()
                     }
                     ViewSpec::Map { spec, focus } => {
-                        let out = lists::map_view(&self.up.fleet, spec, focus, &cx);
+                        let out = lists::map_view(self.up.shown(), spec, focus, &cx);
                         wanted.extend(out.cards.iter().filter_map(|(key, _)| {
                             let (host, id) = key.split_once('/')?;
                             Some((host.to_string(), id.to_string()))
@@ -1372,7 +1653,8 @@ impl State {
                     }
                     ViewSpec::Usage => {
                         let rows = usage.get_or_insert_with(|| {
-                            crate::usage::rows(&self.up.usage, usage_source::unix_now())
+                            let now = usage_source::unix_now();
+                            crate::usage::rows(&self.up.usage, now, self.filter.as_deref())
                         });
                         let out = lists::ListOut {
                             total: rows.len(),
@@ -1384,6 +1666,11 @@ impl State {
                 };
                 if wants.fetch_older {
                     fetches.push((*conn, id.clone()));
+                }
+                if let ViewSpec::Conversation { host, agent, .. } = &sub.spec
+                    && !wants.names.is_empty()
+                {
+                    lookups.push((wants.names, (host.clone(), agent.clone())));
                 }
                 for message in messages {
                     match send(&phone.out, &message) {
@@ -1412,6 +1699,9 @@ impl State {
         }
         for (conn, id) in fetches {
             self.fetch_older(conn, &id);
+        }
+        for (names, of) in lookups {
+            self.up.look_up(names, of);
         }
         self.up.want_replies(wanted);
         self.up.pump_replies();
@@ -1612,19 +1902,20 @@ fn conversation_messages(
     let Some(session) = up.sessions.get(&(host.clone(), agent.clone())) else {
         return Vec::new();
     };
-    let (row, details) = up
-        .fleet
+    if !up.shows(host, agent) {
+        return Vec::new();
+    }
+    let shown = up.shown();
+    let (row, details) = shown
         .host(&host_id(host))
         .and_then(|h| {
             let a = h.directory.agents.get(agent)?;
             Some((views::agent_row(h, a, cx), views::agent_details(h, a)))
         })
         .unzip();
-    let cwd = up
-        .fleet
-        .agent(&host_id(host), agent)
-        .map(|a| a.cwd.clone())
-        .unwrap_or_default();
+    let known = shown.agent(&host_id(host), agent);
+    let cwd = known.map(|a| a.cwd.clone()).unwrap_or_default();
+    let steers = known.is_none_or(|a| a.can_steer());
     let timeline = &session.timeline;
 
     let epoch = timeline.cursor.as_ref().map(|c| c.epoch.clone());
@@ -1675,12 +1966,27 @@ fn conversation_messages(
         sent.anchor = views::item_id(timeline, from);
     }
     sent.epoch = epoch;
-    let directory = up.fleet.host(&host_id(host)).map(|h| &h.directory);
-    let titles = |id: &str| {
-        let agent = directory?.agents.get(id)?;
-        Some(agent.display_title())
+    let unknown = std::cell::RefCell::new(Vec::new());
+    let names = |link: &fleet::display::AgentLink| {
+        if let Some((on, agent)) = shown.named(&host_id(host), &link.id) {
+            return Some(views::Named {
+                title: agent.display_title(),
+                at: Some((on.name().to_string(), agent.id.clone())),
+            });
+        }
+        if link.title.is_some() {
+            return None;
+        }
+        match up.recorded.get(&link.id) {
+            Some(title) => title.clone().map(|title| views::Named { title, at: None }),
+            None => {
+                unknown.borrow_mut().push(link.id.clone());
+                None
+            }
+        }
     };
-    let view = views::conversation(timeline, host, &cwd, from, limits, &titles);
+    let view = views::conversation(timeline, host, &cwd, from, limits, &names, shown);
+    wants.names = unknown.into_inner();
 
     let mut fields = Map::new();
     fields.insert("agent".into(), row.unwrap_or(Value::Null));
@@ -1695,6 +2001,8 @@ fn conversation_messages(
     // sent it (another agent, or a notice), and whether it is on its way
     // already (then neither Steer nor Drop can touch it).
     let queued: Vec<Value> = (session.queue.messages().into_iter())
+        // Who sent it is a title here, with no id to look the agent up by.
+        .filter(|m| !shown.filtered() || m.sender_kind == "user")
         .map(|m| {
             let mut queued = json!({ "id": m.id, "text": proto::clip(&m.text, limits.text_max).0 });
             if m.sender_kind != "user"
@@ -1711,6 +2019,7 @@ fn conversation_messages(
     fields.insert("queued".into(), Value::Array(queued));
     fields.insert("queue_held".into(), json!(session.queue.held));
     fields.insert("queues".into(), json!(up.queues_on(host)));
+    fields.insert("steers".into(), json!(steers));
 
     let mut out = Vec::new();
     if snapshot {

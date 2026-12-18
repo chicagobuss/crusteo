@@ -37,7 +37,8 @@
 //! snapshot, `idle` lets CLI sessions go, and `import` makes an agent of a
 //! session the provider's CLI started elsewhere. `queue` keeps each queue
 //! across restarts; `queue_sync` and `queued` serve it on the wire.
-//! `switch` moves a chat to another provider.
+//! `switch` moves a chat to another provider. `waiting` counts what each
+//! agent waits on between turns.
 
 mod cell;
 mod create;
@@ -61,12 +62,13 @@ mod receipt;
 mod requests;
 mod switch;
 mod turn;
+pub(crate) mod waiting;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use burrow_protocol::directory::{AgentCapabilities, AgentMode, AgentSnapshot, AgentStatus};
+use burrow_protocol::directory::{AgentCapabilities, AgentMode, AgentSnapshot};
 use burrow_provider::{Command, Provider, ProviderInfo};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -76,7 +78,7 @@ use crate::daemon::Daemon;
 use crate::store::{Store, StoreEvent};
 
 pub(crate) use create::create_then;
-pub use create::{CreateAgent, PARENT_AGENT_LABEL, create};
+pub use create::{CreateAgent, PARENT_AGENT_LABEL, create, is_subagent};
 pub use envelope::OUTSIDE_PREFIX;
 pub use idle::{close, release_idle, release_idle_loop};
 pub use import::{ImportSession, import_session};
@@ -90,9 +92,9 @@ pub use permissions::{clear_attention, respond_permission};
 pub(crate) use placement::{NewWorkspace, find_or_create_project, new_workspace, placement};
 pub use providers::{announce_when_loaded, providers_snapshot, publish_providers};
 pub(crate) use queue::{restore as restore_queues, resume as resume_queues};
-pub use queue_sync::Change as QueueChange;
 pub(crate) use queued::withdraw_notice;
 pub use queued::{promote_queued, read_queue, withdraw_queued};
+pub use receipt::TOP_LEVEL_QUEUED;
 pub use requests::{
     Setting, archive, cancel, check_mode, configure, delete, detach, refresh, rename_and_label,
     wait_for_finish, wait_for_turn,
@@ -133,7 +135,7 @@ const PREVIEW_LIMIT: usize = 220;
 ///    notices' state ([`crate::mcp::finish`]), the providers' list.
 #[derive(Default)]
 pub struct Agents {
-    providers: RwLock<BTreeMap<String, Arc<dyn Provider>>>,
+    providers: RwLock<BTreeMap<String, Offered>>,
     /// Every agent touched since start, each with what outlives its CLI.
     cells: Mutex<HashMap<String, Arc<AgentCell>>>,
     /// The timers each agent's inbox keeps ([`crate::daemon::Timing`]).
@@ -164,6 +166,14 @@ pub struct Agents {
     /// ([`messages::send_switch`]), while any is under way. Taken before any
     /// lock above.
     requests: Mutex<HashMap<(String, String), RequestLock>>,
+}
+
+/// A provider offered, and how many installs of its CLI were found so far:
+/// an agent whose session started on an earlier one runs an old CLI.
+#[derive(Clone)]
+struct Offered {
+    provider: Arc<dyn Provider>,
+    install: u64,
 }
 
 /// [`Agents::request_lock`].
@@ -219,13 +229,30 @@ impl Agents {
         std::mem::take(&mut *self.restored.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
+    /// Offers `provider`, whose CLI was found, or is another than before.
     pub fn register(&self, provider: Arc<dyn Provider>) {
+        self.offer(provider, 1);
+    }
+
+    /// Offers `provider` for the one there, its CLI the same: what it says
+    /// may be new (its models), and agents keep the sessions they have.
+    pub(crate) fn refresh(&self, provider: Arc<dyn Provider>) {
+        self.offer(provider, 0);
+    }
+
+    fn offer(&self, provider: Arc<dyn Provider>, newer: u64) {
         let id = provider.info().id;
-        self.providers
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, provider);
+        let mut providers = self.providers.write().unwrap_or_else(|p| p.into_inner());
+        let install = providers.get(&id).map_or(0, |was| was.install) + newer;
+        providers.insert(id, Offered { provider, install });
+        drop(providers);
         self.discovering.send_modify(|_| {});
+    }
+
+    /// The provider `id` as it is offered now.
+    fn offered(&self, id: &str) -> Option<Offered> {
+        let providers = self.providers.read().unwrap_or_else(|p| p.into_inner());
+        providers.get(id).cloned()
     }
 
     /// Whether the providers are still being looked for at startup.
@@ -256,11 +283,7 @@ impl Agents {
     }
 
     pub fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
-        self.providers
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(id)
-            .cloned()
+        self.offered(id).map(|offered| offered.provider)
     }
 
     pub fn infos(&self) -> Vec<ProviderInfo> {
@@ -282,7 +305,7 @@ impl Agents {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .cloned()
+            .map(|offered| offered.provider.clone())
             .collect()
     }
 
@@ -293,7 +316,7 @@ impl Agents {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .iter())
-        .map(|(id, provider)| (id.clone(), provider.clone()))
+        .map(|(id, offered)| (id.clone(), offered.provider.clone()))
         .collect()
     }
 
@@ -426,6 +449,7 @@ pub(crate) fn capabilities(info: &ProviderInfo) -> AgentCapabilities {
         supports_mcp_servers: c.mcp_servers,
         supports_reasoning_stream: c.reasoning_stream,
         supports_tool_invocations: c.tool_invocations,
+        supports_active_turn_steering: c.steer,
     }
 }
 
@@ -717,16 +741,7 @@ fn resolve(daemon: &Daemon, key: &str) -> Result<String, String> {
 }
 
 fn unarchive(daemon: &Daemon, agent_id: &str) {
-    daemon.apply(|store| {
-        let Some(mut agent) = store.archived.get(agent_id).cloned() else {
-            return ((), Vec::new());
-        };
-        agent.archived_at = None;
-        agent.status = AgentStatus::Closed;
-        agent.updated_at = clock::after(&agent.updated_at);
-        let events = store.upsert_agent(agent);
-        ((), events)
-    });
+    daemon.apply(|store| ((), store.unarchive_agent(agent_id)));
 }
 
 #[cfg(test)]

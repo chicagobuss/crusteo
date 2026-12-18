@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use burrow_daemon::{Config, DEFAULT_LISTEN, Daemon, daemon, home, paseo_import, paseo_lock, seed};
+use burrow_daemon::{
+    Config, DEFAULT_LISTEN, Daemon, daemon, home, home_lock, paseo_import, paseo_lock, seed,
+};
 use burrow_provider::echo::EchoProvider;
 use burrow_provider::{Discovery, Provider};
 use burrow_provider_acp::AcpProvider;
@@ -17,6 +19,7 @@ use burrow_provider_claude::ClaudeProvider;
 use burrow_provider_codex::CodexProvider;
 use burrow_provider_pi::PiProvider;
 use clap::Parser;
+use clap::builder::BoolishValueParser;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
@@ -170,14 +173,14 @@ struct Args {
     /// `~/.paseo/paseo.pid`), by which Paseo's CLI finds a daemon without
     /// `--host`. Burrow holds it only when it listens on Paseo's port (its
     /// `config.json`'s, else 6767), and never takes it from a running Paseo.
-    #[arg(long, env = "BURROW_NO_PASEO_LOCK")]
+    #[arg(long, env = "BURROW_NO_PASEO_LOCK", value_parser = BoolishValueParser::new())]
     no_paseo_lock: bool,
     /// Where push notifications to Paseo's apps are sent. Defaults to
     /// Expo's push service, where the apps register.
     #[arg(long, env = "BURROW_PUSH_URL")]
     push_url: Option<String>,
     /// Send no push notifications to Paseo's apps.
-    #[arg(long, env = "BURROW_NO_PUSH")]
+    #[arg(long, env = "BURROW_NO_PUSH", value_parser = BoolishValueParser::new())]
     no_push: bool,
 }
 
@@ -201,9 +204,11 @@ enum Subcommand {
         #[arg(short, long)]
         all: bool,
         /// Only agents in these states, the STATE column's words (asking,
-        /// running, initializing, idle, review, error, archived); several
-        /// allowed. A state asked for is shown, archived included. An agent
-        /// whose CLI is stopped is idle (`closed` asks for idle too).
+        /// running, initializing, waiting, idle, review, error, archived);
+        /// several allowed. A state asked for is shown, archived included.
+        /// An agent whose CLI is stopped is idle (`closed` asks for idle
+        /// too). One between turns is waiting while something it started, a
+        /// background command or another agent, has yet to report.
         #[arg(long = "state", value_name = "STATE")]
         states: Vec<String>,
         /// Only agents on these hosts, a --fleet listing's; several allowed.
@@ -539,6 +544,11 @@ fn import_paseo(
     let home = home
         .or_else(home::default_home)
         .context("no state directory; pass --home")?;
+    let _home_lock = if dry_run {
+        None
+    } else {
+        home_lock::take(&home)?
+    };
     let options = paseo_import::Options {
         from,
         home,
@@ -1174,6 +1184,12 @@ async fn main() -> anyhow::Result<()> {
     let listen = listen[0];
     let worktrees_root = args.worktrees_root;
     let home = state_home;
+    // Before anything in it is read: opening the state restores the queues,
+    // and can cut a timeline the other Burrow is writing.
+    let _home_lock = match &home {
+        Some(home) => home_lock::take(home)?,
+        None => None,
+    };
     let server_id = match (args.server_id, &home) {
         (Some(id), _) => id,
         (None, Some(home)) => home::server_id(home)
@@ -1368,7 +1384,6 @@ fn discoveries(args: &Args, home: Option<&std::path::Path>) -> Vec<Discovery> {
         let binary = args.agy_bin.clone();
         let cli = program(&binary, "agy");
         let id = burrow_provider_antigravity::catalog::PROVIDER_ID;
-        // agy loads the agent tools only from a plugin in its own folder.
         let plugin = user_home().join(".gemini/config/plugins/burrow");
         found.push(Discovery::cli(
             id,
@@ -1376,7 +1391,7 @@ fn discoveries(args: &Args, home: Option<&std::path::Path>) -> Vec<Discovery> {
             move || match AntigravityProvider::detect(binary.as_deref()) {
                 Ok(agy) => {
                     tracing::info!(version = agy.version(), "offering Antigravity");
-                    let agy = agy.with_plugin_dir(plugin.clone());
+                    let agy = agy.without_plugin(&plugin);
                     Some(Arc::new(agy) as Arc<dyn Provider>)
                 }
                 Err(reason) => {

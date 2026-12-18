@@ -1370,3 +1370,618 @@ async fn suggestions_are_the_folders_agents_ran_in_grouped_by_repository() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+impl Harness {
+    async fn agent_in(&self, workspace: &Value, title: &str) -> String {
+        let made = self
+            .request(
+                json!({"type": "agent.create.request", "labels": {}, "workspaceId": workspace["id"],
+                "config": {"provider": "echo", "cwd": workspace["workspaceDirectory"],
+                           "title": title}}),
+            )
+            .await;
+        assert!(made["error"].is_null(), "{made}");
+        made["agent"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Archives a workspace; returns its `archivedAt`.
+    async fn archive(&self, workspace: &Value) -> Value {
+        let archived = self
+            .request(json!({"type": "archive_workspace_request", "workspaceId": workspace["id"]}))
+            .await;
+        assert!(archived["error"].is_null(), "{archived}");
+        archived["archivedAt"].clone()
+    }
+
+    async fn inspect(&self, workspace: &Value) -> Value {
+        self.request(json!({"type": "workspace.recovery.inspect.request",
+                            "workspaceId": workspace["id"]}))
+            .await["state"]
+            .clone()
+    }
+
+    async fn unarchive(&self, workspace: &Value) -> Value {
+        self.request(json!({"type": "workspace.recovery.restore.request",
+                            "workspaceId": workspace["id"]}))
+            .await
+    }
+
+    async fn worktree(&self, repo: &Path, branch: &str) -> (Value, PathBuf) {
+        let made = self
+            .create(
+                json!({"source": {"kind": "worktree", "cwd": text(repo), "branchName": branch}}),
+            )
+            .await;
+        assert!(made["error"].is_null(), "{made}");
+        let workspace = made["workspace"].clone();
+        let tree = PathBuf::from(workspace["workspaceDirectory"].as_str().unwrap());
+        (workspace, tree)
+    }
+
+    async fn archived_at(&self, agent: &str) -> Value {
+        self.request(json!({"type": "fetch_agent_request", "agentId": agent}))
+            .await["agent"]["archivedAt"]
+            .clone()
+    }
+}
+
+/// Paseo 0.21's archive, from its list to the workspace back as it was: its
+/// worktree on the branch it was on last, and the agents that went with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archived_worktree_comes_back_with_its_branch_and_agents() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_unarchive").await;
+    let repo = repository("unarchive");
+    let (workspace, tree) = h.worktree(&repo, "first").await;
+    let earlier = h.agent_in(&workspace, "Archived earlier").await;
+    h.request(json!({"type": "archive_agent_request", "agentId": earlier}))
+        .await;
+    let mut others = Vec::new();
+    for n in 0..6 {
+        others.push(h.agent_in(&workspace, &format!("Helper {n}")).await);
+    }
+    let along = h.agent_in(&workspace, "Fix the till").await;
+    // Not the branch it was made on.
+    git(&tree, &["checkout", "-q", "-b", "second"]);
+    std::fs::write(tree.join("till.txt"), "fixed\n").unwrap();
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "-q", "-m", "till"]);
+
+    let archive = h
+        .request(json!({"type": "workspace.archive.sync.request", "args": {}, "subscribe": {}}))
+        .await;
+    assert!(archive["error"].is_null(), "{archive}");
+    assert_eq!(archive["snapshot"]["items"], json!([]));
+    let of_workspace = json!({"type": "agent.archive.sync.request", "subscribe": {},
+                              "args": {"workspaceId": workspace["id"]}});
+    let agents = h.request(of_workspace.clone()).await;
+    assert_eq!(
+        agents["snapshot"]["items"][0]["value"]["id"],
+        earlier.as_str()
+    );
+
+    h.archive(&workspace).await;
+    assert!(!tree.exists());
+    for agent in others.iter().chain([&along]) {
+        assert!(h.archived_at(agent).await.is_string());
+    }
+    let pushed = h
+        .until("the archive to list it", |m| {
+            m["type"] == "workspace.archive.update"
+        })
+        .await;
+    let update = &pushed.last().unwrap()["payload"];
+    assert_eq!(update["subscriptionId"], archive["subscriptionId"]);
+    assert_eq!(update["prevSeq"], archive["sync"]["headSeq"]);
+    let row = update["event"]["upserts"][0]["value"].clone();
+    assert_eq!(row["workspaceId"], workspace["id"]);
+    assert_eq!(row["branch"], "second");
+    assert_eq!(row["agents"][0]["title"], "Fix the till");
+
+    h.request(json!({"type": "fetch_agents_request", "subscribe": {}}))
+        .await;
+    let found = h
+        .request(json!({"type": "workspace.archive.list.request", "limit": 10, "query": "till"}))
+        .await;
+    assert_eq!(found["hasMore"], false, "{found}");
+    assert_eq!(found["workspaces"][0]["workspaceId"], workspace["id"]);
+    let refused = h
+        .client
+        .request(json!({"type": "workspace.archive.list.request", "limit": 201}))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+
+    assert_eq!(
+        h.inspect(&workspace).await,
+        json!({"kind": "recoverable", "workspaceId": workspace["id"],
+               "workspaceName": workspace["name"], "action": "restore", "branch": "second"})
+    );
+    let restored = h.unarchive(&workspace).await;
+    assert_eq!(restored["accepted"], true, "{restored}");
+    assert!(restored["error"].is_null());
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "second");
+    assert_eq!(
+        git(&tree, &["log", "-1", "--format=%s", "--", "till.txt"]),
+        "till"
+    );
+    assert!(tree.join("till.txt").is_file());
+    for agent in others.iter().chain([&along]) {
+        assert!(h.archived_at(agent).await.is_null());
+    }
+    assert!(!h.archived_at(&earlier).await.is_null());
+    let pushed = h
+        .until("it to leave the archive", |m| {
+            m["type"] == "workspace.archive.update"
+        })
+        .await;
+    assert_eq!(
+        pushed.last().unwrap()["payload"]["event"]["removals"][0]["id"],
+        workspace["id"]
+    );
+    let agent_back = (pushed.iter())
+        .find(|m| m["type"] == "agent_update" && m["payload"]["agent"]["id"] == along.as_str())
+        .expect("its agent too");
+    let checkout = &agent_back["payload"]["project"]["checkout"];
+    assert_eq!(checkout["currentBranch"], "second", "{agent_back}");
+    let back = (pushed.iter())
+        .find(|m| m["type"] == "workspace_update" && m["payload"]["kind"] == "upsert")
+        .expect("the directory has it again");
+    let runtime = &back["payload"]["workspace"]["gitRuntime"];
+    assert_eq!(runtime["currentBranch"], "second");
+    assert_eq!(runtime["isPaseoOwnedWorktree"], true);
+
+    // Once more says so, and changes nothing.
+    let again = h.unarchive(&workspace).await;
+    assert_eq!(again["accepted"], false);
+    assert!(again["error"].as_str().unwrap().contains("not archived"));
+    assert_eq!(
+        h.inspect(&workspace).await["reason"],
+        "workspace_not_archived"
+    );
+    h.stop().await;
+
+    // It is back after a restart too, still Burrow's to remove.
+    let h = harness(&home, "srv_unarchive").await;
+    let listed = h.request(json!({"type": "fetch_workspaces_request"})).await;
+    assert_eq!(listed["entries"][0]["id"], workspace["id"]);
+    h.archive(&workspace).await;
+    assert!(!tree.exists());
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// What was checked out may not be a branch, or not be there any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unarchiving_finds_the_commit_or_says_what_is_missing() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_unarchive_heads").await;
+    let repo = repository("unarchive-heads");
+
+    let (detached, tree) = h.worktree(&repo, "loose").await;
+    git(&tree, &["checkout", "-q", "--detach"]);
+    git(
+        &tree,
+        &["commit", "-q", "--allow-empty", "-m", "on no branch"],
+    );
+    let commit = git(&tree, &["rev-parse", "HEAD"]);
+    h.archive(&detached).await;
+    // Nothing else names the commit, and git cleans up.
+    git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&repo, &["gc", "-q", "--prune=now"]);
+    assert!(h.inspect(&detached).await["branch"].is_null());
+    let restored = h.unarchive(&detached).await;
+    assert_eq!(restored["accepted"], true, "{restored}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "");
+    let kept = git(&repo, &["for-each-ref", "refs/burrow/"]);
+    assert_eq!(kept, "", "its worktree names it again");
+
+    // Its branch is in use elsewhere, then gone: refused, and still archived.
+    let (taken, tree) = h.worktree(&repo, "wanted").await;
+    let agent = h.agent_in(&taken, "Waits").await;
+    h.archive(&taken).await;
+    git(&repo, &["checkout", "-q", "wanted"]);
+    let refused = h.unarchive(&taken).await;
+    assert_eq!(refused["error"], "Branch already checked out: wanted");
+    git(&repo, &["checkout", "-q", "main"]);
+    git(&repo, &["branch", "-D", "wanted"]);
+    let refused = h.unarchive(&taken).await;
+    assert_eq!(refused["error"], "Unknown branch: wanted");
+    assert!(!tree.exists());
+    assert_eq!(h.inspect(&taken).await["action"], "restore");
+    assert!(!h.archived_at(&agent).await.is_null());
+
+    // A folder that is still there is only unarchived; one that is not
+    // Burrow's to make stays gone.
+    let folder = scratch("plain");
+    let made = h
+        .create(json!({"source": {"kind": "directory", "path": text(&folder)}}))
+        .await;
+    let plain = made["workspace"].clone();
+    h.archive(&plain).await;
+    assert_eq!(h.inspect(&plain).await["action"], "unarchive");
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(
+        h.inspect(&plain).await["reason"],
+        "workspace_directory_missing"
+    );
+    assert_eq!(h.unarchive(&plain).await["accepted"], false);
+    std::fs::create_dir_all(&folder).unwrap();
+    assert_eq!(h.unarchive(&plain).await["accepted"], true);
+
+    let unknown = json!({"id": "wks_0000000000000000"});
+    assert_eq!(h.inspect(&unknown).await["reason"], "workspace_not_found");
+    let no_agents = h
+        .request(json!({"type": "agent.archive.sync.request",
+                        "args": {"workspaceId": "wks_0000000000000000"}}))
+        .await;
+    assert_eq!(no_agents["error"], "Workspace not found");
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Undoing an archive at once: its folder is there until the archive gets to
+/// deleting it, so a restore that did not wait would hand back a workspace
+/// about to lose its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_waits_for_the_archive_to_finish() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_unarchive_race").await;
+    let repo = repository("unarchive-race");
+    let (workspace, tree) = h.worktree(&repo, "racing").await;
+    let gate = h.daemon.config.barriers.arm("worktree-kept");
+    let client = h.client.clone();
+    let id = workspace["id"].clone();
+    let archiving = tokio::spawn(async move {
+        client
+            .request(json!({"type": "archive_workspace_request", "workspaceId": id}))
+            .await
+    });
+    gate.reached().await;
+    let asked = h.daemon.config.barriers.arm("restore-asked");
+    let client = h.client.clone();
+    let id = workspace["id"].clone();
+    let restoring = tokio::spawn(async move {
+        client
+            .request(json!({"type": "workspace.recovery.restore.request", "workspaceId": id}))
+            .await
+    });
+    asked.reached().await;
+    asked.release();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!restoring.is_finished(), "it did not wait");
+    gate.release();
+    assert!(archiving.await.unwrap().unwrap()["error"].is_null());
+    let restored = restoring.await.unwrap().unwrap();
+    assert_eq!(restored["accepted"], true, "{restored}");
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "racing");
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// How Paseo 0.21's app lists a workspace's archived agents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_lists_one_workspaces_archived_agents() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_archived_agents").await;
+    let repo = repository("archived-agents");
+    let (workspace, _) = h.worktree(&repo, "kiosk").await;
+    let (other, _) = h.worktree(&repo, "other").await;
+    let lead = h.agent_in(&workspace, "Till audit").await;
+    let second = h.agent_in(&workspace, "Receipts").await;
+    let open = h.agent_in(&workspace, "Till, still open").await;
+    let elsewhere = h.agent_in(&other, "Till elsewhere").await;
+    let sub = h
+        .request(
+            json!({"type": "agent.create.request", "labels": {}, "callerAgentId": lead,
+            "workspaceId": workspace["id"],
+            "config": {"provider": "echo", "cwd": workspace["workspaceDirectory"]}}),
+        )
+        .await["agent"]["id"]
+        .clone();
+    for agent in [json!(second), json!(lead), sub, json!(elsewhere)] {
+        h.request(json!({"type": "archive_agent_request", "agentId": agent}))
+            .await;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    let asked = async |more: Value| -> Vec<String> {
+        let mut request = json!({"type": "fetch_agent_history_request",
+            "filter": {"workspaceId": workspace["id"], "archivedOnly": true,
+                       "excludeSubagents": true},
+            "sort": [{"key": "archived_at", "direction": "desc"}]});
+        (request.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
+        let page = h.request(request).await;
+        (page["entries"].as_array().unwrap().iter())
+            .map(|entry| entry["agent"]["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(asked(json!({})).await, [lead.as_str(), second.as_str()]);
+    let found = asked(json!({"search": "til"})).await;
+    assert_eq!(found, [lead.as_str()], "by title");
+    // The branch is the same on every row, so it finds none of them.
+    assert!(asked(json!({"search": "kiosk"})).await.is_empty());
+    let everywhere = json!({"filter": {"archivedOnly": true, "excludeSubagents": true},
+                            "search": "kiosk"});
+    assert_eq!(asked(everywhere).await, [lead.as_str(), second.as_str()]);
+    let active = asked(json!({"filter": {"includeArchived": false}})).await;
+    assert_eq!(active, [open.as_str()]);
+
+    // A background workspace's agents are listed only when asked for.
+    let folder = scratch("hidden");
+    let made = h
+        .create(
+            json!({"source": {"kind": "directory", "path": text(&folder)},
+                       "background": true}),
+        )
+        .await;
+    let hidden = h.agent_in(&made["workspace"], "Hidden").await;
+    let ids = async |filter: Value| -> Vec<String> {
+        let page = h
+            .request(json!({"type": "fetch_agent_history_request", "filter": filter}))
+            .await;
+        (page["entries"].as_array().unwrap().iter())
+            .map(|entry| entry["agent"]["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(!ids(json!({})).await.contains(&hidden));
+    assert!(
+        ids(json!({"includeBackground": true}))
+            .await
+            .contains(&hidden)
+    );
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Nobody who archives without `force` has said what is in the worktree can
+/// go, and git has no other copy of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncommitted_work_is_kept_unless_its_archive_is_forced() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_uncommitted").await;
+    // Nothing here waits on a pushed update, and a client that leaves them
+    // unread stops reading replies too: eight worktrees push more than its
+    // queue holds on macOS.
+    let unread = h.events.clone();
+    tokio::spawn(async move { while unread.recv().await.is_ok() {} });
+    let repo = repository("uncommitted");
+    let archive = async |workspace: &Value, force: Value| -> Value {
+        let mut request = json!({"type": "archive_workspace_request",
+                                 "workspaceId": workspace["id"]});
+        if !force.is_null() {
+            request["force"] = force;
+        }
+        let archived = h.request(request).await;
+        assert!(archived["error"].is_null(), "{archived}");
+        assert!(archived["archivedAt"].is_string(), "{archived}");
+        archived
+    };
+
+    let (clean, tree) = h.worktree(&repo, "clean").await;
+    let archived = archive(&clean, Value::Null).await;
+    assert_eq!(archived["removedDirectory"], true, "{archived}");
+    assert!(archived.get("directoryLeftBehind").is_none(), "{archived}");
+    assert!(!tree.exists());
+
+    let (edited, tree) = h.worktree(&repo, "edited").await;
+    std::fs::write(tree.join("README.md"), "edited\n").unwrap();
+    let archived = archive(&edited, json!(false)).await;
+    assert_eq!(archived["removedDirectory"], false, "{archived}");
+    assert_eq!(
+        archived["directoryLeftBehind"],
+        json!({"path": text(&tree), "reason": "The worktree has uncommitted changes."})
+    );
+    let kept = || std::fs::read_to_string(tree.join("README.md")).unwrap();
+    assert_eq!(kept(), "edited\n");
+    assert_eq!(h.inspect(&edited).await["action"], "unarchive");
+    assert_eq!(h.unarchive(&edited).await["accepted"], true);
+    assert_eq!(kept(), "edited\n");
+    let archived = archive(&edited, json!(true)).await;
+    assert_eq!(archived["removedDirectory"], true, "{archived}");
+    assert!(!tree.exists());
+
+    // Git itself would take this one for clean.
+    git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+    let (new, tree) = h.worktree(&repo, "new-file").await;
+    std::fs::write(tree.join("only-copy.txt"), "keep me\n").unwrap();
+    let archived = archive(&new, Value::Null).await;
+    assert_eq!(archived["removedDirectory"], false, "{archived}");
+    assert!(tree.join("only-copy.txt").is_file());
+
+    // And this one: what is ignored goes with a worktree.
+    let (outer, tree) = h.worktree(&repo, "outer").await;
+    let exclude = repo.join(".git").join("info").join("exclude");
+    std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    std::fs::write(&exclude, "inner/\n").unwrap();
+    let inner = tree.join("inner");
+    git(&tree, &["worktree", "add", "-q", "--detach", &text(&inner)]);
+    let archived = archive(&outer, Value::Null).await;
+    assert_eq!(archived["removedDirectory"], false, "{archived}");
+    let reason = archived["directoryLeftBehind"]["reason"].as_str().unwrap();
+    assert!(reason.contains("another worktree"), "{reason}");
+    assert!(inner.join("README.md").is_file());
+
+    // Nor does it matter whose worktree it is.
+    let elsewhere = repository("uncommitted-elsewhere");
+    let (outer, tree) = h.worktree(&repo, "outer-of-another").await;
+    let inner = tree.join("inner");
+    git(
+        &elsewhere,
+        &["worktree", "add", "-q", "--detach", &text(&inner)],
+    );
+    archive(&outer, Value::Null).await;
+    assert!(inner.join("README.md").is_file());
+
+    // Its repository may be on a disk that is not there just now, or its
+    // `.git` damaged.
+    let gone = format!("gitdir: {}\n", text(&elsewhere.join("gone")));
+    for (branch, dot_git) in [("outer-of-a-lost-one", gone.as_str()), ("damaged", "")] {
+        let (outer, tree) = h.worktree(&repo, branch).await;
+        let inner = tree.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join(".git"), dot_git).unwrap();
+        archive(&outer, Value::Null).await;
+        assert!(inner.join(".git").is_file());
+    }
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Burrow copies an uncommitted `paseo.json` into the worktrees it makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_teardown_sees_only_worktrees_that_will_go_and_a_copied_config_keeps_none() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_teardown_order").await;
+    let repo = repository("teardown-order");
+    git(
+        &repo,
+        &["rm", "-q", "--cached", "--ignore-unmatch", "paseo.json"],
+    );
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "no config"]);
+    let config = |teardown: &str| {
+        std::fs::write(
+            repo.join("paseo.json"),
+            json!({"worktree": {"teardown": [teardown]}}).to_string(),
+        )
+        .unwrap();
+    };
+    config("git clean -fdq -e paseo.json");
+    let (clean, tree) = h.worktree(&repo, "clean").await;
+    assert!(tree.join("paseo.json").is_file());
+    h.archive(&clean).await;
+    assert!(!tree.exists());
+
+    // What the copy is like now in the checkout it is from does not matter,
+    // nor does which folder it is in.
+    std::fs::write(repo.join("app").join("paseo.json"), "{}").unwrap();
+    let made = h
+        .create(
+            json!({"source": {"kind": "worktree", "cwd": text(&repo.join("app")),
+                                  "branchName": "in-a-folder"}}),
+        )
+        .await;
+    let folder = made["workspace"].clone();
+    let app = PathBuf::from(folder["workspaceDirectory"].as_str().unwrap());
+    assert!(app.join("paseo.json").is_file(), "{made}");
+    std::fs::write(repo.join("app").join("paseo.json"), r#"{"worktree": {}}"#).unwrap();
+    h.archive(&folder).await;
+    assert!(!app.exists());
+
+    let (draft, tree) = h.worktree(&repo, "draft").await;
+    std::fs::write(tree.join("draft.txt"), "keep me\n").unwrap();
+    h.archive(&draft).await;
+    assert!(tree.join("draft.txt").is_file());
+    assert!(tree.join("paseo.json").is_file());
+
+    let (edited, tree) = h.worktree(&repo, "edited").await;
+    std::fs::write(tree.join("paseo.json"), "{}").unwrap();
+    h.archive(&edited).await;
+    assert!(tree.join("paseo.json").is_file());
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Archiving deletes a worktree Burrow made. What sits in its folder later is
+/// someone else's, whoever put it there, and a workspace that comes back to
+/// it must not make it Burrow's to delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_that_is_no_longer_burrows_is_never_deleted() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_not_ours").await;
+    let repo = repository("not-ours");
+    let (workspace, tree) = h.worktree(&repo, "mine").await;
+    h.archive(&workspace).await;
+    assert!(!tree.exists());
+
+    // Burrow itself keeps off it: the workspace may come back.
+    git(&repo, &["branch", "-m", "mine", "renamed"]);
+    let (_, next) = h.worktree(&repo, "mine").await;
+    assert_ne!(next, tree);
+    assert!(!tree.exists());
+
+    std::fs::create_dir_all(&tree).unwrap();
+    git(&tree, &["init", "-q", "-b", "main"]);
+    std::fs::write(tree.join("precious.txt"), "keep me\n").unwrap();
+    let restored = h.unarchive(&workspace).await;
+    assert_eq!(restored["accepted"], true, "{restored}");
+    h.archive(&workspace).await;
+    assert!(tree.join("precious.txt").is_file());
+
+    // Another worktree of the same repository, put there by hand.
+    let (swapped, tree) = h.worktree(&repo, "swapped").await;
+    h.archive(&swapped).await;
+    git(&repo, &["worktree", "add", "-q", "--detach", &text(&tree)]);
+    std::fs::write(tree.join("precious.txt"), "keep me\n").unwrap();
+    assert_eq!(h.unarchive(&swapped).await["accepted"], true);
+    h.archive(&swapped).await;
+    assert!(tree.join("precious.txt").is_file());
+
+    // Or another repository, under a workspace that is open.
+    let (open, tree) = h.worktree(&repo, "open").await;
+    std::fs::remove_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(&tree).unwrap();
+    git(&tree, &["init", "-q", "-b", "main"]);
+    git(&tree, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    h.archive(&open).await;
+    assert!(tree.join(".git").is_dir());
+
+    // A commit made while it is being archived is not lost with it.
+    let (late, tree) = h.worktree(&repo, "late").await;
+    git(&tree, &["checkout", "-q", "--detach"]);
+    let gate = h.daemon.config.barriers.arm("worktree-kept");
+    let client = h.client.clone();
+    let id = late["id"].clone();
+    let archiving = tokio::spawn(async move {
+        client
+            .request(json!({"type": "archive_workspace_request", "workspaceId": id}))
+            .await
+    });
+    gate.reached().await;
+    git(
+        &tree,
+        &["commit", "-q", "--allow-empty", "-m", "just in time"],
+    );
+    gate.release();
+    assert!(archiving.await.unwrap().unwrap()["error"].is_null());
+    assert_eq!(git(&tree, &["log", "-1", "--format=%s"]), "just in time");
+
+    // Nor is a worktree it cannot read: what is in it could not be made
+    // again.
+    let (broken, tree) = h.worktree(&repo, "broken").await;
+    std::fs::remove_file(tree.join(".git")).unwrap();
+    h.archive(&broken).await;
+    assert!(tree.join("README.md").is_file());
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A workspace unarchived while its project is being removed brings agents
+/// the removal had not seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_project_takes_in_a_workspace_unarchived_meanwhile() {
+    let home = scratch("home");
+    let h = harness(&home, "srv_remove_race").await;
+    let repo = repository("remove-race");
+    let project = h.add_project(&repo).await;
+    let (open, _) = h.worktree(&repo, "open").await;
+    let (back, _) = h.worktree(&repo, "back").await;
+    h.agent_in(&open, "Open").await;
+    let late = h.agent_in(&back, "Late").await;
+    h.archive(&back).await;
+    let gate = h.daemon.config.barriers.arm("project-emptied");
+    let client = h.client.clone();
+    let removing = tokio::spawn(async move {
+        client
+            .request(json!({"type": "project.remove.request", "projectId": project["projectId"]}))
+            .await
+    });
+    gate.reached().await;
+    assert_eq!(h.unarchive(&back).await["accepted"], true);
+    assert!(h.archived_at(&late).await.is_null());
+    gate.release();
+    let removed = removing.await.unwrap().unwrap();
+    assert_eq!(removed["removedWorkspaceIds"].as_array().unwrap().len(), 2);
+    assert!(h.archived_at(&late).await.is_string(), "it runs on");
+    h.stop().await;
+    let _ = std::fs::remove_dir_all(&home);
+}

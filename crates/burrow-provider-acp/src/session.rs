@@ -9,7 +9,9 @@
 //!    `session/set_mode`, `session/set_model` and `session/set_config_option`
 //!    where they differ from the session's; prompts wait for this;
 //! 3. each prompt is a `session/prompt` request whose answer ends the turn
-//!    (`stopReason: "cancelled"` after a `session/cancel`).
+//!    (`stopReason: "cancelled"` after a `session/cancel`). Where an agent
+//!    takes a prompt into a running turn ([`Dialect::steers`]), the turn ends
+//!    with the answer to the last one.
 //!
 //! In between, the agent streams `session/update` notifications (message
 //! and thought chunks, tool calls, plans, mode and config changes, usage)
@@ -17,16 +19,24 @@
 //! files, and run terminals.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use burrow_provider::{Command, Image, Mode, Origin, ProviderEvent, SteerAnswer};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::catalog;
+use crate::dialect::{Dialect, Plain};
 use crate::process::{Output, Transport};
 use crate::terminal::{self, Terminals};
 use crate::tools::{self, Snapshot};
+
+/// How long a steer may wait for the session to open and still be sent. The
+/// daemon stops waiting for its answer after 15 seconds and keeps the message
+/// to send again, so one sent later than that would be read twice.
+const STEER_HELD: Duration = Duration::from_secs(10);
 
 /// Starts the agent process (or a test double).
 pub trait Launcher: Send + 'static {
@@ -55,6 +65,8 @@ pub struct Settings {
     pub capability_meta: Option<Value>,
     /// Extra environment for terminals the agent runs.
     pub env: Vec<(String, String)>,
+    /// What they do not inherit of Burrow's, as the agent does not.
+    pub unset: Vec<String>,
     /// MCP servers for the session (`mcpServers`), Burrow's own among them.
     pub mcp_servers: Vec<burrow_provider::McpServer>,
 }
@@ -85,10 +97,10 @@ pub fn mcp_servers(servers: &[burrow_provider::McpServer], capabilities: &Value)
 }
 
 /// The `initialize` request Paseo sends.
-pub fn initialize_params(meta: Option<&Value>) -> Value {
+pub fn initialize_params(meta: Option<&Value>, terminals: bool) -> Value {
     let mut capabilities = json!({
         "fs": {"readTextFile": false, "writeTextFile": false},
-        "terminal": true,
+        "terminal": terminals,
     });
     if let Some(meta) = meta.filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
         capabilities["_meta"] = meta.clone();
@@ -134,6 +146,13 @@ fn data_message(data: &Value) -> Option<String> {
     data_message(&data["error"])
 }
 
+fn add_usage(total: &mut Value, usage: &Value) {
+    for (key, count) in usage.as_object().into_iter().flatten() {
+        let count = count.as_u64().unwrap_or(0);
+        total[key] = (total[key].as_u64().unwrap_or(0) + count).into();
+    }
+}
+
 /// `mapACPUsage`.
 fn usage_of(usage: &Value) -> Option<Value> {
     let usage = usage.as_object()?;
@@ -168,6 +187,7 @@ enum Pending {
     ResumeSession,
     Prompt {
         turn: String,
+        request: u64,
     },
     SetMode {
         mode: String,
@@ -202,6 +222,14 @@ enum Setup {
     Thinking(String),
 }
 
+/// A `session/prompt` the agent has not answered.
+struct Sent {
+    request: u64,
+    /// The message it steers into the turn, until the agent is known to
+    /// have it.
+    steer: Option<String>,
+}
+
 struct Permission {
     /// The agent's JSON-RPC request id, to answer.
     rpc: Value,
@@ -210,6 +238,7 @@ struct Permission {
 
 pub struct Session<L: Launcher> {
     launcher: L,
+    dialect: Box<dyn Dialect>,
     settings: Settings,
     transport: Option<Transport>,
     events: mpsc::UnboundedSender<ProviderEvent>,
@@ -219,8 +248,8 @@ pub struct Session<L: Launcher> {
     stage: Stage,
     next_id: u64,
     pending: HashMap<u64, Pending>,
-    /// Commands that arrived before the session was ready.
-    held: VecDeque<Command>,
+    /// Commands that arrived before the session was ready, and when.
+    held: VecDeque<(Instant, Command)>,
     setup: VecDeque<Setup>,
     agent_capabilities: Value,
     session_id: Option<String>,
@@ -229,6 +258,18 @@ pub struct Session<L: Launcher> {
     /// Set while `session/load` replays the conversation.
     replaying: bool,
     turn: Option<String>,
+    /// The running turn's unanswered prompts, oldest first: one, and those
+    /// steered into it.
+    prompts: VecDeque<Sent>,
+    /// How the turn ends by the latest prompt answered, and that prompt: it
+    /// ends once all are, and an earlier one's answer can come after.
+    ending: Option<(u64, ProviderEvent)>,
+    /// The running turn was told to stop.
+    canceling: bool,
+    /// `turn_usage` has counts of this turn's, not the last one's.
+    counted: bool,
+    /// The turn's latest message, by the agent's id for it.
+    reply: (Option<String>, String),
     /// The daemon was told the running turn started ([`Self::accepted`]).
     started_told: bool,
     /// The running turn's prompt had text, so the agent's echo of it is
@@ -243,7 +284,7 @@ pub struct Session<L: Launcher> {
     permissions: HashMap<String, Permission>,
     terminals: Terminals,
     /// What [`Self::report_terminals`] last said.
-    terminals_running: bool,
+    terminals_running: u64,
     modes: Vec<Mode>,
     current_mode: Option<String>,
     available_models: Option<Vec<String>>,
@@ -263,6 +304,7 @@ impl<L: Launcher> Session<L> {
         let (terminal_tx, terminal_rx) = mpsc::unbounded_channel();
         Self {
             launcher,
+            dialect: Box::new(Plain),
             current_mode: settings.mode.clone(),
             current_model: settings.model.clone(),
             thinking: settings.thinking.clone(),
@@ -281,6 +323,11 @@ impl<L: Launcher> Session<L> {
             early: Vec::new(),
             replaying: false,
             turn: None,
+            prompts: VecDeque::new(),
+            ending: None,
+            canceling: false,
+            counted: false,
+            reply: Default::default(),
             started_told: false,
             submitted_text: false,
             turn_usage: None,
@@ -290,7 +337,7 @@ impl<L: Launcher> Session<L> {
             tool_order: Vec::new(),
             permissions: HashMap::new(),
             terminals: Terminals::default(),
-            terminals_running: false,
+            terminals_running: 0,
             modes: Vec::new(),
             available_models: None,
             config_options: Vec::new(),
@@ -299,19 +346,25 @@ impl<L: Launcher> Session<L> {
         }
     }
 
+    pub fn with_dialect(mut self, dialect: impl Dialect) -> Self {
+        self.dialect = Box::new(dialect);
+        self
+    }
+
     // --- output -------------------------------------------------------------
 
     fn emit(&self, event: ProviderEvent) {
         let _ = self.events.send(event);
     }
 
-    /// Says when the agent's terminals start or all stop running: Paseo's
+    /// Says how many of the agent's terminals run, when that changes: Paseo's
     /// ACP agent will not let its runtime go while one runs, nor does Burrow.
     fn report_terminals(&mut self) {
         let running = self.terminals.running();
         if running != self.terminals_running {
             self.terminals_running = running;
-            self.emit(ProviderEvent::BackgroundWork { running });
+            let wakes = running > 0;
+            self.emit(ProviderEvent::BackgroundWork { running, wakes });
         }
     }
 
@@ -329,10 +382,14 @@ impl<L: Launcher> Session<L> {
         });
     }
 
+    fn handle(&self) -> Option<String> {
+        (self.session_id.as_deref()).map(|id| self.dialect.handle(id))
+    }
+
     fn runtime_info(&self) -> Value {
         json!({
             "provider": self.settings.provider,
-            "sessionId": self.session_id,
+            "sessionId": self.handle(),
             "model": self.current_model,
             "thinkingOptionId": self.thinking,
             "modeId": self.shown_mode(),
@@ -423,7 +480,10 @@ impl<L: Launcher> Session<L> {
                 return;
             }
         }
-        let params = initialize_params(self.settings.capability_meta.as_ref());
+        let params = initialize_params(
+            self.settings.capability_meta.as_ref(),
+            self.dialect.client_terminals(),
+        );
         self.request("initialize", params, Pending::Initialize);
         let mut terminal_rx = self.terminal_rx.take().expect("run once");
         let mut error = None;
@@ -503,7 +563,7 @@ impl<L: Launcher> Session<L> {
 
     /// The session cannot open: prompts that waited for it fail.
     fn fail_held(&mut self, error: &str, diagnostic: Option<String>) {
-        for command in std::mem::take(&mut self.held) {
+        for (_, command) in std::mem::take(&mut self.held) {
             if let Command::Prompt { turn_id, .. } = command {
                 self.emit(ProviderEvent::TurnFailed {
                     turn: Some(turn_id),
@@ -532,13 +592,13 @@ impl<L: Launcher> Session<L> {
     fn on_command(&mut self, command: Command) {
         if self.stage != Stage::Ready {
             let Command::Interrupt { expected } = command else {
-                self.held.push_back(command);
+                self.held.push_back((Instant::now(), command));
                 return;
             };
             // A prompt that was not sent yet is simply dropped: the one
             // the interrupt names, or every one when it names none.
             let mut canceled = Vec::new();
-            self.held.retain(|held| match held {
+            self.held.retain(|(_, held)| match held {
                 Command::Prompt { turn_id, .. }
                     if expected.as_ref().is_none_or(|expected| expected == turn_id) =>
                 {
@@ -562,15 +622,12 @@ impl<L: Launcher> Session<L> {
                 text,
                 images,
             } => self.prompt(turn_id, message_id, &text, &images),
-            // ACP has no way to add to a running turn; the daemon never
-            // sends this to a provider without `steer`.
-            Command::Steer { message_id, .. } => {
-                warn!("ACP agents cannot steer a running turn");
-                self.emit(ProviderEvent::Steered {
-                    message_id,
-                    answer: SteerAnswer::Refused("ACP agents cannot steer a running turn".into()),
-                });
-            }
+            Command::Steer {
+                expected,
+                message_id,
+                text,
+                images,
+            } => self.steer(expected, message_id, &text, &images),
             Command::Interrupt { expected } => {
                 // `session/cancel` names the session, not a turn, so the
                 // check is made here: an interrupt meant for a turn that
@@ -580,9 +637,7 @@ impl<L: Launcher> Session<L> {
                     return;
                 }
                 self.cancel_permissions();
-                if self.turn.is_some() {
-                    self.notify("session/cancel", self.session_params());
-                }
+                self.cancel_turn();
             }
             Command::SetMode(mode) => self.set_mode(mode, false),
             Command::SetModel(Some(model)) => self.set_model(model, false),
@@ -597,11 +652,56 @@ impl<L: Launcher> Session<L> {
     fn prompt(&mut self, turn: String, message_id: String, text: &str, images: &[Image]) {
         self.flush_user_message();
         self.turn = Some(turn.clone());
+        self.prompts.clear();
+        self.ending = None;
+        self.canceling = false;
+        self.reply = Default::default();
         self.started_told = false;
         self.fallback_message_id = None;
         self.submitted_text = !text.trim().is_empty();
+        self.counted = false;
         // Started once the agent works on it ([`Self::accepted`]): one it
         // answers with an error before anything else was refused.
+        self.send_prompt(turn, message_id, text, images, None);
+    }
+
+    fn steer(
+        &mut self,
+        expected: Option<String>,
+        message_id: String,
+        text: &str,
+        images: &[Image],
+    ) {
+        let refused = |why: &str| SteerAnswer::Refused(why.into());
+        let turn = (self.turn.clone())
+            .filter(|turn| !self.canceling && expected.is_none_or(|expected| expected == *turn));
+        let answer = match turn {
+            _ if !self.dialect.steers() => refused("This agent cannot steer a running turn"),
+            None => SteerAnswer::TurnChanged,
+            Some(turn) => {
+                self.submitted_text |= !text.trim().is_empty();
+                let steer = Some(message_id.clone());
+                return self.send_prompt(turn, message_id, text, images, steer);
+            }
+        };
+        self.emit(ProviderEvent::Steered { message_id, answer });
+    }
+
+    fn cancel_turn(&mut self) {
+        if self.turn.is_some() {
+            self.canceling = true;
+            self.notify("session/cancel", self.session_params());
+        }
+    }
+
+    fn send_prompt(
+        &mut self,
+        turn: String,
+        message_id: String,
+        text: &str,
+        images: &[Image],
+        steer: Option<String>,
+    ) {
         let mut prompt = Vec::new();
         if !text.is_empty() {
             prompt.push(json!({"type": "text", "text": text}));
@@ -611,10 +711,16 @@ impl<L: Launcher> Session<L> {
         }
         let params =
             json!({"sessionId": self.session_id, "messageId": message_id, "prompt": prompt});
-        self.request("session/prompt", params, Pending::Prompt { turn });
+        let request = self.next_id;
+        self.prompts.push_back(Sent { request, steer });
+        self.request("session/prompt", params, Pending::Prompt { turn, request });
     }
 
     fn set_mode(&mut self, mode: String, setup: bool) {
+        if self.dialect.fixed_mode().is_some() {
+            self.emit_mode();
+            return self.next_setup(setup);
+        }
         // Full access is how the CLI was started, not a mode it can be put
         // in: in a CLI started for it, it is the agent's mode that stands
         // for it; in any other, it is refused, and the real mode reported
@@ -733,6 +839,9 @@ impl<L: Launcher> Session<L> {
     }
 
     fn set_thinking(&mut self, value: String, setup: bool) {
+        if self.dialect.effort_in_model() {
+            return self.next_setup(setup);
+        }
         let Some(option) = catalog::select_option(&self.config_options, "thought_level", None)
         else {
             warn!(
@@ -781,8 +890,8 @@ impl<L: Launcher> Session<L> {
             None => json!({"outcome": "cancelled"}),
         };
         self.reply(&permission.rpc, json!({"outcome": outcome}));
-        if response["behavior"] == "deny" && response["interrupt"] == true && self.turn.is_some() {
-            self.notify("session/cancel", self.session_params());
+        if response["behavior"] == "deny" && response["interrupt"] == true {
+            self.cancel_turn();
         }
     }
 
@@ -821,8 +930,14 @@ impl<L: Launcher> Session<L> {
             Some(Setup::Thinking(value)) => self.set_thinking(value, true),
             None => {
                 self.stage = Stage::Ready;
-                while let Some(command) = self.held.pop_front() {
-                    self.on_command(command);
+                while let Some((since, command)) = self.held.pop_front() {
+                    match command {
+                        Command::Steer { message_id, .. } if since.elapsed() > STEER_HELD => {
+                            let answer = SteerAnswer::Refused("The session opened too late".into());
+                            self.emit(ProviderEvent::Steered { message_id, answer });
+                        }
+                        command => self.on_command(command),
+                    }
                 }
             }
         }
@@ -869,7 +984,7 @@ impl<L: Launcher> Session<L> {
                     return Err(self.fail_open("initialize", &error));
                 }
                 self.agent_capabilities = result["agentCapabilities"].clone();
-                self.open();
+                return self.open();
             }
             Pending::NewSession => {
                 if let Some(error) = error {
@@ -882,12 +997,26 @@ impl<L: Launcher> Session<L> {
                 }
             }
             Pending::LoadSession | Pending::ResumeSession => {
+                let resumed = matches!(pending, Pending::ResumeSession);
                 self.flush_user_message();
                 self.replaying = false;
                 // Replayed calls are history, not running work.
                 self.tools.clear();
                 self.tool_order.clear();
                 if let Some(error) = error {
+                    if self.dialect.must_resume() {
+                        // Loading replays the whole conversation, so it is
+                        // only for when resuming would not do.
+                        if resumed && self.agent_capabilities["loadSession"] == true {
+                            self.load_session();
+                            return Ok(());
+                        }
+                        let step = match resumed {
+                            true => "session/resume",
+                            false => "session/load",
+                        };
+                        return Err(self.fail_open(step, &error));
+                    }
                     // The agent lost the session: carry on in a new one.
                     let (message, _, _) = summarize_error(&error);
                     warn!(%message, "the ACP agent could not resume; starting a new session");
@@ -897,35 +1026,10 @@ impl<L: Launcher> Session<L> {
                 }
                 self.opened(&result);
             }
-            Pending::Prompt { turn } => {
-                if self.turn.as_ref() != Some(&turn) {
-                    return Ok(()); // a turn already ended (the process exited)
-                }
-                if let Some(error) = error {
-                    let (message, code, diagnostic) = summarize_error(&error);
-                    self.finish_turn(ProviderEvent::TurnFailed {
-                        turn: Some(turn),
-                        error: message,
-                        code,
-                        diagnostic,
-                    });
-                    return Ok(());
-                }
-                if let Some(usage) = usage_of(&result["usage"]) {
-                    self.turn_usage = Some(usage);
-                }
-                self.accepted();
-                if result["stopReason"] == "cancelled" {
-                    self.synthesize_canceled_tools();
-                    self.finish_turn(ProviderEvent::TurnCanceled {
-                        turn: Some(turn),
-                        reason: "Interrupted".into(),
-                    });
-                } else {
-                    self.finish_turn(ProviderEvent::TurnCompleted {
-                        turn: Some(turn),
-                        usage: self.turn_usage.clone(),
-                    });
+            Pending::Prompt { turn, request } => {
+                // Otherwise its turn already ended (the process exited).
+                if self.turn.as_ref() == Some(&turn) {
+                    self.answered(turn, request, &result, error.as_ref());
                 }
             }
             Pending::SetMode { mode, setup } => {
@@ -1004,30 +1108,127 @@ impl<L: Launcher> Session<L> {
         Ok(())
     }
 
+    /// The agent answered one of the running turn's prompts.
+    fn answered(&mut self, turn: String, request: u64, result: &Value, error: Option<&Value>) {
+        let Some(at) = self.prompts.iter().position(|sent| sent.request == request) else {
+            return;
+        };
+        let canceled = result["stopReason"] == "cancelled";
+        let steer = self.prompts.remove(at).and_then(|sent| sent.steer);
+        let refused = steer.is_some() && error.is_some();
+        if let Some(message_id) = steer {
+            let answer = match error {
+                Some(error) => SteerAnswer::Refused(summarize_error(error).0),
+                None if canceled => SteerAnswer::TurnChanged,
+                None => SteerAnswer::Joined,
+            };
+            self.emit(ProviderEvent::Steered { message_id, answer });
+        }
+        if let Some(usage) = usage_of(&result["usage"]) {
+            match &mut self.turn_usage {
+                Some(total) if self.counted => add_usage(total, &usage),
+                total => *total = Some(usage),
+            }
+            self.counted = true;
+        }
+        if error.is_none() {
+            self.accepted();
+        }
+        // A refused steer was never the turn's.
+        let latest = (self.ending.as_ref()).is_none_or(|(of, _)| *of < request);
+        if latest && !refused {
+            let ending = self.ending_of(turn, canceled, error);
+            self.ending = Some((request, ending));
+        }
+        if !self.prompts.is_empty() {
+            // A later prompt took the turn over, or the agent had finished
+            // and begins again with it. To the daemon it is one turn either
+            // way: ended here, it would tell whoever waits on the agent that
+            // it is done when it is not.
+            if error.is_none() && !canceled {
+                self.join_next();
+            }
+            return;
+        }
+        let Some((_, mut ending)) = self.ending.take() else {
+            return;
+        };
+        match &mut ending {
+            ProviderEvent::TurnCanceled { .. } => self.synthesize_canceled_tools(),
+            ProviderEvent::TurnCompleted { usage, .. } if self.counted => {
+                usage.clone_from(&self.turn_usage);
+            }
+            _ => {}
+        }
+        self.finish_turn(ending);
+    }
+
+    /// The agent is on the oldest prompt it has not answered: a message
+    /// steered in by it is in the turn.
+    fn join_next(&mut self) {
+        if let Some(message_id) = self.prompts.front_mut().and_then(|next| next.steer.take()) {
+            self.fallback_message_id = None;
+            let answer = SteerAnswer::Joined;
+            self.emit(ProviderEvent::Steered { message_id, answer });
+        }
+    }
+
+    /// How `turn` ends if this answer to one of its prompts is the last.
+    fn ending_of(&self, turn: String, canceled: bool, error: Option<&Value>) -> ProviderEvent {
+        let turn = Some(turn);
+        if let Some(error) = error {
+            let (message, code, diagnostic) = summarize_error(error);
+            return ProviderEvent::TurnFailed {
+                turn,
+                error: self.dialect.error(message),
+                code,
+                diagnostic,
+            };
+        }
+        if canceled {
+            return ProviderEvent::TurnCanceled {
+                turn,
+                reason: "Interrupted".into(),
+            };
+        }
+        match self.dialect.failure(&self.reply.1) {
+            Some(error) => ProviderEvent::TurnFailed {
+                turn,
+                error: self.dialect.error(error),
+                code: None,
+                diagnostic: None,
+            },
+            None => ProviderEvent::TurnCompleted { turn, usage: None },
+        }
+    }
+
     /// The session could not open. Returns the error it ends with.
     fn fail_open(&mut self, step: &str, error: &Value) -> String {
         let (message, _, diagnostic) = summarize_error(error);
         let message = format!("{} {step} failed: {message}", self.settings.provider);
+        let message = self.dialect.error(message);
         self.fail_held(&message, diagnostic);
         message
     }
 
     /// After `initialize`: opens a new session, or resumes the configured one.
-    fn open(&mut self) {
+    fn open(&mut self) -> Result<(), String> {
         let Some(session_id) = self.settings.resume.clone() else {
-            return self.new_session();
+            self.new_session();
+            return Ok(());
         };
-        // Some agents insist on all three parameters, even an empty list.
-        let servers = mcp_servers(&self.settings.mcp_servers, &self.agent_capabilities);
-        let params =
-            json!({"sessionId": session_id, "cwd": self.settings.cwd, "mcpServers": servers});
-        if self.agent_capabilities["loadSession"] == true {
+        let loads = self.agent_capabilities["loadSession"] == true;
+        let resumes = !self.agent_capabilities["sessionCapabilities"]["resume"].is_null();
+        if resumes && (!loads || self.dialect.must_resume()) {
             self.session_id = Some(session_id);
-            self.replaying = true;
-            self.request("session/load", params, Pending::LoadSession);
-        } else if !self.agent_capabilities["sessionCapabilities"]["resume"].is_null() {
-            self.session_id = Some(session_id);
+            let params = self.open_params();
             self.request("session/resume", params, Pending::ResumeSession);
+        } else if loads {
+            self.session_id = Some(session_id);
+            self.load_session();
+        } else if self.dialect.must_resume() {
+            let error = json!({"message": "the agent resumes no sessions"});
+            return Err(self.fail_open("session/resume", &error));
         } else {
             warn!(
                 "{} does not support ACP session resume; starting a new session",
@@ -1035,11 +1236,34 @@ impl<L: Launcher> Session<L> {
             );
             self.new_session();
         }
+        Ok(())
+    }
+
+    fn load_session(&mut self) {
+        self.replaying = true;
+        let params = self.open_params();
+        self.request("session/load", params, Pending::LoadSession);
+    }
+
+    /// What opens a session: the one named by `session_id`, if any. Some
+    /// agents insist on `mcpServers`, even an empty list.
+    fn open_params(&self) -> Value {
+        let servers = &self.settings.mcp_servers;
+        let mut params = json!({
+            "cwd": self.settings.cwd,
+            "mcpServers": mcp_servers(servers, &self.agent_capabilities),
+        });
+        if let Some(id) = &self.session_id {
+            params["sessionId"] = id.clone().into();
+        }
+        if let Some(meta) = self.dialect.session_meta(servers) {
+            params["_meta"] = meta;
+        }
+        params
     }
 
     fn new_session(&mut self) {
-        let servers = mcp_servers(&self.settings.mcp_servers, &self.agent_capabilities);
-        let params = json!({"cwd": self.settings.cwd, "mcpServers": servers});
+        let params = self.open_params();
         self.request("session/new", params, Pending::NewSession);
     }
 
@@ -1050,9 +1274,13 @@ impl<L: Launcher> Session<L> {
             .cloned()
             .unwrap_or_default();
         let (modes, current) = catalog::modes(&state["modes"], &self.config_options);
-        self.modes = modes;
-        if current.is_some() {
-            self.current_mode = current;
+        if let Some(mode) = self.dialect.fixed_mode() {
+            self.current_mode = Some(mode.id);
+        } else {
+            self.modes = modes;
+            if current.is_some() {
+                self.current_mode = current;
+            }
         }
         self.available_models = state["models"]["availableModels"].as_array().map(|models| {
             models
@@ -1064,10 +1292,12 @@ impl<L: Launcher> Session<L> {
             .as_str()
             .map(str::to_string)
             .or_else(|| catalog::current_value(&self.config_options, "model"));
-        if let Some(thinking) = catalog::current_value(&self.config_options, "thought_level") {
+        if !self.dialect.effort_in_model()
+            && let Some(thinking) = catalog::current_value(&self.config_options, "thought_level")
+        {
             self.thinking = Some(thinking);
         }
-        if let Some(session_id) = self.session_id.clone() {
+        if let Some(session_id) = self.handle() {
             self.emit(ProviderEvent::SessionStarted {
                 session_id,
                 model: self.current_model.clone(),
@@ -1135,12 +1365,21 @@ impl<L: Launcher> Session<L> {
         ];
         if WORK.contains(&kind) {
             self.accepted();
+            // An earlier prompt failed, yet the agent works: on the next.
+            if self.ending.is_some() && !self.canceling {
+                self.join_next();
+            }
         }
         self.flush_user_message();
         match kind {
             "agent_message_chunk" => {
                 let text = tools::block_text(&update["content"]);
                 if !text.is_empty() {
+                    let id = update["messageId"].as_str();
+                    if self.reply.0.as_deref() != id {
+                        self.reply = (id.map(str::to_string), String::new());
+                    }
+                    self.reply.1.push_str(&text);
                     let message_id = match update["messageId"].as_str() {
                         Some(id) => {
                             self.fallback_message_id = None;
@@ -1171,12 +1410,15 @@ impl<L: Launcher> Session<L> {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                if !self.dialect.shows_call(&id) {
+                    return;
+                }
                 // A `tool_call` starts over; an update merges.
                 let previous = (kind == "tool_call_update")
                     .then(|| self.tools.get(&id))
                     .flatten();
                 let snapshot = tools::merge(&id, update, previous);
-                let item = tools::item(&snapshot, &self.mcp_names(), &|t| self.terminals.view(t));
+                let item = self.tool_item(&snapshot);
                 if !self.tools.contains_key(&id) {
                     self.tool_order.push(id.clone());
                 }
@@ -1187,6 +1429,7 @@ impl<L: Launcher> Session<L> {
                 self.fallback_message_id = None;
                 self.item(tools::plan(update));
             }
+            "current_mode_update" if self.dialect.fixed_mode().is_some() => {}
             "current_mode_update" => {
                 if let Some(mode) = update["currentModeId"].as_str() {
                     self.current_mode = Some(mode.to_string());
@@ -1198,9 +1441,17 @@ impl<L: Launcher> Session<L> {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let (modes, mode) = catalog::modes(&Value::Null, &self.config_options);
-                let model = catalog::current_value(&self.config_options, "model");
-                let thinking = catalog::current_value(&self.config_options, "thought_level");
+                let (modes, mode) = match self.dialect.fixed_mode() {
+                    Some(_) => (Vec::new(), None),
+                    None => catalog::modes(&Value::Null, &self.config_options),
+                };
+                let (model, thinking) = match self.dialect.effort_in_model() {
+                    true => (None, None),
+                    false => (
+                        catalog::current_value(&self.config_options, "model"),
+                        catalog::current_value(&self.config_options, "thought_level"),
+                    ),
+                };
                 self.modes = modes;
                 let mode_changed = mode.is_some();
                 if mode.is_some() {
@@ -1291,7 +1542,7 @@ impl<L: Launcher> Session<L> {
     }
 
     /// The agent works on the running turn's prompt: it is told started,
-    /// once. ACP answers `session/prompt` only at the turn's end, so the
+    /// once. ACP answers `session/prompt` only once it is done with it, so the
     /// agent's first output for it, or a permission it asks, or that
     /// answer, is the sign it took the prompt; an error answered before any
     /// of them is a refusal.
@@ -1317,12 +1568,13 @@ impl<L: Launcher> Session<L> {
             self.cancel_permissions();
         }
         self.turn = None;
+        self.prompts.clear();
+        self.ending = None;
         self.fallback_message_id = None;
         self.submitted_text = false;
         self.emit(event);
     }
 
-    /// Calls still running when a turn ends are shown as canceled.
     /// The names of the MCP servers the session gave the agent.
     fn mcp_names(&self) -> Vec<String> {
         (self.settings.mcp_servers.iter())
@@ -1330,8 +1582,18 @@ impl<L: Launcher> Session<L> {
             .collect()
     }
 
-    fn synthesize_canceled_tools(&mut self) {
+    fn tool_item(&self, call: &Snapshot) -> Value {
         let servers = self.mcp_names();
+        let mut item = tools::item(call, &servers, &|t| self.terminals.view(t));
+        if let Some((name, detail)) = self.dialect.call(call, &servers) {
+            item["name"] = name.into();
+            item["detail"] = detail;
+        }
+        item
+    }
+
+    /// Calls still running when a turn ends are shown as canceled.
+    fn synthesize_canceled_tools(&mut self) {
         for id in &self.tool_order {
             let Some(snapshot) = self.tools.get(id) else {
                 continue;
@@ -1339,7 +1601,7 @@ impl<L: Launcher> Session<L> {
             if tools::status(snapshot) != "running" {
                 continue;
             }
-            let mut item = tools::item(snapshot, &servers, &|t| self.terminals.view(t));
+            let mut item = self.tool_item(snapshot);
             item["status"] = "canceled".into();
             item["error"] = Value::Null;
             self.item(item);
@@ -1356,6 +1618,7 @@ impl<L: Launcher> Session<L> {
                 match self.terminals.create(
                     params,
                     &self.settings.cwd,
+                    &self.settings.unset,
                     &self.settings.env,
                     self.terminal_tx.clone(),
                 ) {
@@ -1550,9 +1813,9 @@ mod tests {
 
     #[test]
     fn initialize_carries_the_vendor_meta() {
-        let plain = initialize_params(None);
+        let plain = initialize_params(None, true);
         assert!(plain["clientCapabilities"].get("_meta").is_none());
-        let cursor = initialize_params(Some(&json!({"parameterizedModelPicker": true})));
+        let cursor = initialize_params(Some(&json!({"parameterizedModelPicker": true})), true);
         assert_eq!(
             cursor["clientCapabilities"]["_meta"]["parameterizedModelPicker"],
             true

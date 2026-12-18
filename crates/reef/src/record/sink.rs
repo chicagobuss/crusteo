@@ -230,7 +230,12 @@ async fn jsonl(dir: PathBuf, mut rx: mpsc::Receiver<Batch>, report: impl Fn(u64,
 /// Appends to today's file (UTC), one line per record, synced to disk.
 fn append(dir: &std::path::Path, records: &[Value]) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::create_dir_all(dir)?;
+    // A folder made here is its owner's alone. One that was there keeps its
+    // mode: a log shipper that runs as someone else may read it.
+    let mut folder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.recursive(true).create(dir)?;
     let today = &fleet::clock::now_iso()[..10];
     let path = dir.join(format!("{today}.jsonl"));
     let mut file = std::fs::OpenOptions::new()

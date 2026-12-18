@@ -18,8 +18,8 @@ use tokio::sync::oneshot;
 use tracing::debug;
 
 use super::cell::{ActiveRun, AgentCell};
-use super::envelope::combine;
-use super::inbox::{Batch, BatchKind, Dispatch, Facts};
+use super::envelope::{Body, combine};
+use super::inbox::{Batch, BatchKind, Dispatch, Facts, Prompt, Sender};
 use super::live::{
     Holding, Live, abandon_turn, active_run, ensure_live, interrupt_turn, session_exited,
 };
@@ -95,7 +95,7 @@ pub(super) async fn run(
     // the agent's modes may have changed since (another CLI). It becomes
     // the agent's with the batch's turn, not before ([`set_mode`]).
     if let Some(mode) = &batch.mode
-        && let Err(error) = takes_mode(daemon, agent_id, Some(&live.info), mode)
+        && let Err(error) = takes_mode(daemon, agent_id, Some(&live.provider.info()), mode)
     {
         return Dispatch::Failed(error);
     }
@@ -129,6 +129,10 @@ pub(super) async fn open(daemon: &Arc<Daemon>, agent_id: &str) -> Result<Arc<Liv
     }
     session_exited(daemon, agent_id, &live);
     ensure_live(daemon, agent_id)
+}
+
+fn only_notices(prompts: &[Prompt<Body>]) -> bool {
+    (prompts.iter()).all(|prompt| matches!(prompt.from, Sender::Notice { .. }))
 }
 
 /// Starts a turn with the batch, in one step under the run: nothing runs,
@@ -177,6 +181,7 @@ pub(super) fn begin_with(
     state.turn_counter += 1;
     let turn_id = live.provider.foreground_turn_id(state.turn_counter);
     let mut run = ActiveRun::new(turn_id.clone());
+    run.notice_only = only_notices(&prompts);
     // What a Stop gives back, should it cancel the turn before the CLI
     // says it started: every prompt of a queued batch, a person's and the
     // daemon's own included (Paseo keeps a batch's messages until the
@@ -456,7 +461,7 @@ fn send_steer(
     let rows = (prompts.iter())
         .map(|prompt| prompt.body.user_message.clone())
         .collect();
-    let answer = run.steer(batch.lead.clone(), rows);
+    let answer = run.steer(batch.lead.clone(), rows, only_notices(&prompts));
     set_mode(live, batch);
     let (text, images) = combine(&prompts);
     let sent = live.commands.send(Command::Steer {

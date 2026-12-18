@@ -204,7 +204,7 @@ fn execute(
         process.args(["-c", command]);
         process
     };
-    process
+    burrow_provider::withhold_password(&mut process)
         .current_dir(cwd)
         .env_remove("BASH_ENV")
         .stdin(Stdio::null())
@@ -337,6 +337,43 @@ mod tests {
         std::fs::write(dir.join("paseo.json"), "not json").unwrap();
         assert_eq!(teardown_timeout(&dir), TEARDOWN_TIMEOUT, "unreadable");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run by the test below, in a process whose environment has a password.
+    #[test]
+    #[ignore = "a part of setup_scripts_and_git_hooks_get_no_password"]
+    fn what_a_script_and_a_hook_see() {
+        assert_eq!(std::env::var("PASEO_PASSWORD").as_deref(), Ok("hunter2"));
+        let script = if cfg!(windows) {
+            "echo \"[$env:PASEO_PASSWORD]\""
+        } else {
+            "echo \"[$PASEO_PASSWORD]\""
+        };
+        let dir = std::env::temp_dir();
+        let (output, _) = execute(script, &dir, &[], Duration::from_secs(30));
+        assert_eq!(output.trim(), "[]");
+        // git runs a hook and an alias the same way.
+        let alias = ["-c", "alias.seen=!echo \"[$PASEO_PASSWORD]\"", "seen"];
+        let seen = crate::git::run(&dir, &alias, &[], Duration::from_secs(30)).unwrap();
+        assert_eq!(seen.stdout.trim(), "[]", "{}", seen.stderr);
+    }
+
+    #[test]
+    fn setup_scripts_and_git_hooks_get_no_password() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "setup::tests::what_a_script_and_a_hook_see",
+            ])
+            .env("PASEO_PASSWORD", "hunter2")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
     }
 
     #[cfg(unix)]

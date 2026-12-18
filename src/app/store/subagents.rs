@@ -31,6 +31,12 @@ impl FleetStore {
         }
     }
 
+    /// Whether the filter keeps a provider subagent off, by what it is called
+    /// or said to be doing.
+    pub fn hides_subagent(&self, sub: &fleet::subagents::Subagent) -> bool {
+        self.hides_name(&sub.label()) || sub.detail().is_some_and(|it| self.hides_name(&it))
+    }
+
     pub fn provider_subagent_hidden(&self, host: &HostId, parent: &str, id: &str) -> bool {
         self.hidden_provider_subagents
             .contains(&(host.clone(), parent.to_string(), id.to_string()))

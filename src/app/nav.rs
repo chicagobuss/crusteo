@@ -121,6 +121,13 @@ pub struct Picked {
     pub serial: u64,
 }
 
+/// The workspace selected, each workspace's tabs, and the one in front.
+type Place = (
+    Option<Selection>,
+    BTreeMap<String, Vec<Tab>>,
+    BTreeMap<String, Tab>,
+);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub host: HostId,
@@ -244,6 +251,9 @@ pub struct Nav {
     pub filters: Filters,
     pub tabs: BTreeMap<String, Vec<Tab>>,
     pub focused: BTreeMap<String, Tab>,
+    /// The place from before a filter, whose tabs on what it hides would
+    /// otherwise be gone for good: this is what is saved meanwhile.
+    before_filter: Option<Box<Place>>,
     pub hidden_agents: BTreeMap<String, BTreeSet<String>>,
     pub layout: String,
     pub command_open: bool,
@@ -447,6 +457,7 @@ impl Nav {
             reveal_agent: None,
             picked: None,
             popouts: BTreeMap::new(),
+            before_filter: None,
             workspace_choices: ui.workspace_choices,
             add_project_host: ui.add_project_host,
             agent_choices: ui.agent_choices,
@@ -492,10 +503,11 @@ impl Nav {
     }
 
     pub fn save(&self) {
+        let (selection, tabs, focused) = self.unfiltered();
         let ui = UiState {
             layout: Some(self.layout.clone()),
-            host: self.selection.as_ref().map(|s| s.host.clone()),
-            workspace: self.selection.as_ref().map(|s| s.workspace.clone()),
+            host: selection.as_ref().map(|s| s.host.clone()),
+            workspace: selection.as_ref().map(|s| s.workspace.clone()),
             sidebar_width: Some(self.sidebar_width),
             sidebar_open: Some(self.sidebar_open),
             history_docked: self.history_docked,
@@ -506,8 +518,7 @@ impl Nav {
             collapsed_pinned: self.collapsed_pinned,
             host_filter: self.filters.hosts.clone(),
             show_background: Some(self.show_background()),
-            tabs: self
-                .tabs
+            tabs: tabs
                 .iter()
                 .map(|(k, tabs)| {
                     (
@@ -519,8 +530,7 @@ impl Nav {
                     )
                 })
                 .collect(),
-            focused_tab: self
-                .focused
+            focused_tab: focused
                 .iter()
                 .filter(|(_, t)| matches!(t, Tab::Agent(_) | Tab::Terminal(_)))
                 .map(|(k, t)| (k.clone(), t.key()))
@@ -564,6 +574,37 @@ impl Nav {
             agent_choices: self.agent_choices.clone(),
         };
         config::save_ui(&ui);
+    }
+
+    /// The filter changed. Back to the place from before it, with the tabs
+    /// opened since; that is then kept aside while one is on.
+    pub fn follow_filter(&mut self, filtered: bool) {
+        let place = self.unfiltered();
+        (self.selection, self.tabs, self.focused) = place.clone();
+        self.before_filter = filtered.then(|| Box::new(place));
+        if filtered && matches!(self.screen, Screen::NewWorkspace { .. }) {
+            // Its form keeps the host and project it was opened for.
+            self.screen = Screen::Workspace;
+        }
+    }
+
+    /// The place as it is without a filter: what that closed is there still.
+    fn unfiltered(&self) -> Place {
+        let now = (&self.selection, &self.tabs, &self.focused);
+        let Some((selection, mut tabs, mut focused)) = self.before_filter.as_deref().cloned()
+        else {
+            return (now.0.clone(), now.1.clone(), now.2.clone());
+        };
+        for (key, opened) in now.1 {
+            let kept = tabs.entry(key.clone()).or_default();
+            for tab in opened {
+                if !kept.contains(tab) {
+                    kept.push(tab.clone());
+                }
+            }
+        }
+        focused.extend(now.2.clone());
+        (now.0.clone().or(selection), tabs, focused)
     }
 
     pub fn set_layout(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -668,6 +709,11 @@ impl Nav {
         let tabs = self.tabs.get_mut(key)?;
         let index = tabs.iter().position(|t| t == tab)?;
         tabs.remove(index);
+        if let Some((_, before, _)) = self.before_filter.as_deref_mut()
+            && let Some(before) = before.get_mut(key)
+        {
+            before.retain(|t| t != tab);
+        }
         if self.focused.get(key) == Some(tab) {
             let next = tabs
                 .get(index)
@@ -699,11 +745,10 @@ impl Nav {
 
     /// Directory disappearance clears selection regardless of which client
     /// archived or removed the workspace; archive actions do not own navigation.
-    pub fn reconcile_selection(&mut self, fleet: &Fleet) -> bool {
-        let gone = self
-            .selection
-            .as_ref()
-            .is_some_and(|selection| selection_is_gone(fleet, selection));
+    pub fn reconcile_selection(&mut self, store: &crate::app::FleetStore) -> bool {
+        let gone = self.selection.as_ref().is_some_and(|selection| {
+            selection_is_gone(&store.fleet, selection) || store.hides_host(&selection.host)
+        });
         if gone {
             self.selection = None;
         }

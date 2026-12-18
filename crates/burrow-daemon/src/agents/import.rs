@@ -275,6 +275,8 @@ fn imported(
         archived_at: None,
         // Filled from the timeline when Burrow next starts.
         last_reply_preview: None,
+        background_work: None,
+        waiting_on: None,
         cli: None,
         last_activity_at: None,
     }

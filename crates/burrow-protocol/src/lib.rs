@@ -27,6 +27,7 @@ pub mod queue;
 pub mod reply;
 pub mod routing;
 pub mod server_info;
+pub mod synced;
 pub mod terminal;
 pub mod timeline;
 

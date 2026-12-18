@@ -121,7 +121,7 @@
   },
   {
     "account": null,
-    "binding": "argon-weekly",
+    "binding": "gemini-weekly",
     "failure": null,
     "groups": [
       {
@@ -142,13 +142,13 @@
     ],
     "key": "gemini:personal",
     "label": "personal",
-    "needle": 18,
+    "needle": -12,
     "plan": "AI Pro",
     "provider": "gemini",
     "retained": false,
     "served_at": 1799999940,
-    "severity": "on_pace",
-    "slack": "-9",
+    "severity": "surplus",
+    "slack": "+15",
     "stale": false,
     "status": "ok",
     "use_before": {
@@ -158,7 +158,7 @@
     },
     "windows": [
       {
-        "binding": false,
+        "binding": true,
         "key": "gemini-weekly",
         "length": 604800,
         "name": "Gemini models (weekly) Gemini Flash, Gemini Pro",
@@ -184,7 +184,7 @@
         "used": 0.0
       },
       {
-        "binding": true,
+        "binding": false,
         "key": "argon-weekly",
         "length": 604800,
         "name": "Gemini 4 Argon (weekly)",

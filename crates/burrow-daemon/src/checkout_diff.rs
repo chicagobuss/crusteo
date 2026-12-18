@@ -595,6 +595,10 @@ fn branch_name(reference: &str) -> String {
 /// Paseo's `resolveBestComparisonBaseRef`: a qualified ref is itself, a bare
 /// name prefers `origin/<name>` when that remote-tracking ref exists.
 fn best_ref(cwd: &Path, base: &str) -> Result<String, String> {
+    // git would take it for an option.
+    if base.trim().starts_with('-') {
+        return Err(format!("Base ref not found: {base}"));
+    }
     if base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") {
         if git::succeeds(cwd, &["show-ref", "--verify", "--quiet", base]) {
             return Ok(base.to_string());

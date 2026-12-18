@@ -117,6 +117,7 @@ fn report_pool(host: &str, entry: &Value, now: i64) -> Option<Pool> {
         status: "ok".into(),
         windows,
         failure,
+        pace: None,
     })
 }
 
@@ -194,6 +195,7 @@ pub fn parse_providers(host: &str, payload: &Value, now_unix: i64) -> Option<Rea
                 fingerprint: String::new(),
                 windows,
                 failure,
+                pace: None,
             })
         })
         .collect();
@@ -233,6 +235,7 @@ fn window(value: &Value) -> Option<Window> {
             .and_then(crate::parse_unix)
             .map_or(0., |at| at as f64),
         scope: String::new(),
+        pace: None,
     })
 }
 

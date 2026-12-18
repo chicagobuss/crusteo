@@ -74,6 +74,11 @@ impl HostSync {
         self.epoch
     }
 
+    /// Connected, and reading the lists again.
+    pub fn bootstrapping(&self) -> bool {
+        self.online && self.bootstrapping
+    }
+
     /// Connected and past bootstrap: the directory is whole.
     pub fn settled(&self) -> bool {
         self.online && !self.bootstrapping

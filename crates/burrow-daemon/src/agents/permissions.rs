@@ -22,6 +22,11 @@ pub(super) fn attention(daemon: &Daemon, agent: &AgentSnapshot, reason: Attentio
     {
         return;
     }
+    // One that handed work off and waits to hear back alerts with its
+    // reply after, not now (Paseo #13128). It is unread either way.
+    if reason == AttentionReason::Finished && crate::mcp::finish::awaited(daemon, &agent.id) > 0 {
+        return;
+    }
     let (reason_name, title, fallback) = match reason {
         AttentionReason::Finished => ("finished", "Agent finished", "Finished working."),
         AttentionReason::Permission => (
@@ -62,7 +67,13 @@ pub(super) fn attention(daemon: &Daemon, agent: &AgentSnapshot, reason: Attentio
     // One present client shows it, or else the phones get a push; an
     // error is never pushed.
     let pushable = !matches!(reason, AttentionReason::Error);
-    let plan = daemon.clients.plan(&agent.id, pushable, clock::now_ms());
+    let now = clock::now_ms();
+    let plan = match (reason, &agent.attention_timestamp) {
+        (AttentionReason::Finished, Some(unread_at)) => {
+            daemon.clients.plan_finish(&agent.id, unread_at, now)
+        }
+        _ => daemon.clients.plan(&agent.id, pushable, now),
+    };
     let mut payload = json!({
         "agentId": agent.id,
         "reason": reason_name,

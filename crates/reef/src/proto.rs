@@ -81,6 +81,9 @@ pub mod code {
     pub const BAD_REQUEST: &str = "bad_request";
     pub const UNKNOWN_VIEW: &str = "unknown_view";
     pub const NOT_FOUND: &str = "not_found";
+    /// A conversation a filter ([`fleet::filter`]) keeps off phones: the
+    /// phone closes it.
+    pub const NOT_SHOWN: &str = "not_shown";
     pub const TOO_MANY: &str = "too_many_subscriptions";
     pub const NOT_YET: &str = "not_yet";
     pub const UPSTREAM: &str = "upstream";

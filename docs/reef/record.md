@@ -108,6 +108,9 @@ sink's cursor starts at the beginning and moves as the sink takes batches.
 
 ### `jsonl`
 
+A folder Reef makes is readable only by the user it runs as; one that is there keeps its mode, for a
+log shipper that runs as someone else.
+
 Appends each record as one line to `<dir>/<YYYY-MM-DD>.jsonl` (UTC), a file a day, synced to disk
 before the batch counts. `dir` is relative to the data dir unless absolute. Tools that tail files
 (Vector, Fluent Bit, Promtail) can read it from there.
@@ -207,7 +210,7 @@ A program sees each record at least once. Records are upserts by `id`: keep the 
   "partial": false,
   "tool": { "name": "Bash", "status": "completed", "input": { "command": "cargo build" } },
   "body": "Bash\ncargo build",
-  "redaction": "builtin/1+5e2a9c01"
+  "redaction": "builtin/2+5e2a9c01"
 }
 ```
 
@@ -222,12 +225,28 @@ A program sees each record at least once. Records are upserts by `id`: keep the 
 | `tool` | A tool call: `name`, `status`, `input` and `output` (strings cut to 4000 characters), `error`. |
 | `todo` | A task list's items. |
 | `body` | The record's searchable text in one field, whatever its kind (below). Always there, an empty string when there is nothing to search. |
-| `redaction` | Which rules scrubbed it: `builtin/1`, plus a hash of any custom rules. |
+| `redaction` | Which rules scrubbed it: `builtin/2`, plus a hash of any custom rules. |
 
-A `turn_finished` record sums a turn up: `prompt`, `reply` (the last), `tools` (calls by name),
-`started`, `time` (ended), and `whole`, false when the turn began before Reef read it. A `gap`
-record says the daemon's timeline started again (a new `epoch`), so records may be missing
+A `turn_finished` record sums a turn up: `prompt` (what began it), `prompt_from`, `reply` (the last),
+`tools` (calls by name), `started`, `time` (ended), and `whole`, false when the turn began before
+Reef read it. A turn that goes on after it was summed up is summed up again under the same `id`.
+A `gap` record says the daemon's timeline started again (a new `epoch`), so records may be missing
 before it.
+
+`prompt_from` says whose words the prompt is, so an agent's are not taken for a person's:
+
+| `prompt_from` | The prompt is |
+|---|---|
+| `person` | What a person wrote. It is the turn's prompt even when something else began the turn. |
+| `agent` | A message from another agent. Its sender is in the conversation, not here. |
+| `notice` | News of another agent: it finished, failed, was closed, or needs a permission. |
+| `schedule` | A schedule's prompt. |
+| `change_request` | News of a pull request the agent follows. |
+| `null` | There is none: the turn began by itself (a background command ended, say), or before Reef read it (`whole` is false). |
+
+Messages that waited together and began a turn together are one prompt, a blank line between, under
+the first one's `prompt_from`. In the conversation's own records, what is not from a person is a
+`tool_call` (`agent_message`, `agent_finished`, `heartbeat`), as the daemon has it, not a `prompt`.
 
 ### `body`: one field to search
 
@@ -291,6 +310,9 @@ same event when their keys match and their times are close (30 s).
 
 On by default, as the session hook scrubs: PEM blocks, JWTs, AWS access keys, `sk-` API keys,
 GitHub, Slack and Google tokens, `Bearer` tokens, values of `*SECRET*`, `*TOKEN*`, `*PASSWORD*`,
-`*APIKEY*` and `*PRIVATE_KEY*` settings, credentials in URLs, and email addresses. Patterns apply
-to what agents and people wrote (`text`, `prompt`, `reply`, `body`, every string in `tool` and
-`todo`), before any sink's own; Reef's own fields, such as `id` and `source`, are left as they are.
+`*APIKEY*` and `*PRIVATE_KEY*` settings (as `NAME=value`, and as JSON or a field of a tool's input or
+output, where a token's name must end in `token`), credentials in URLs, and email addresses. Patterns apply to what agents and people wrote
+(`text`, `prompt`, `reply`, `body`, every string in `tool` and `todo`, and the agent's and the
+workspace's `title`), before any sink's own; Reef's other fields, such as `id` and `source`, are left
+as they are. Long tool strings are cut after they are scrubbed, so a secret is not cut in two. It is
+a list of patterns, not a guarantee: a secret that looks like an ordinary word gets through.

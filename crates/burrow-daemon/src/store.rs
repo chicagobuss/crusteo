@@ -19,6 +19,8 @@ use burrow_protocol::directory::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::archive_lists::Heads;
+use crate::clock;
 use crate::git::GitFacts;
 use crate::ids;
 use crate::labels::{LabelChange, Labels};
@@ -197,6 +199,14 @@ pub struct WorkspaceRecord {
     /// When it was archived; an archived workspace is out of the directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// What a worktree Burrow made had checked out when it was archived and
+    /// its folder removed: `refs/heads/<branch>`, or a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The agents archived along with it, to bring back with it. Absent from
+    /// one archived before 0.3.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_agents: Option<Vec<String>>,
     /// When it was made. Absent for one made before Burrow kept it: its
     /// first agent's creation stands in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +244,11 @@ impl WorkspaceRecord {
 
     pub fn name(&self) -> &str {
         self.title.as_deref().unwrap_or(&self.display_name)
+    }
+
+    /// The branch checked out, as last seen.
+    pub fn branch(&self) -> Option<&str> {
+        self.git.as_ref()?.branch.as_deref()
     }
 }
 
@@ -284,11 +299,11 @@ pub enum StoreEvent {
         plain: Value,
         compact: Value,
     },
-    /// An agent's queue changed (`agent.queue.update`), as its cell
-    /// published it under its own lock, in its own sequence.
-    Queue {
-        agent_id: String,
-        change: crate::agents::QueueChange,
+    /// A synced collection changed (`<prefix>.update`), in its own sequence,
+    /// published under its owner's lock: an agent's cell, or the store.
+    Synced {
+        resource: crate::synced::Resource,
+        change: crate::synced::Change,
     },
 }
 
@@ -350,6 +365,8 @@ pub struct Store {
     pub labels: Labels,
     /// Archived agents: out of the active directory, still readable.
     pub archived: BTreeMap<String, AgentSnapshot>,
+    /// The archive as clients sync it ([`crate::archive_lists`]).
+    pub(crate) heads: Heads,
     /// Provider settings per agent, kept with its record.
     provider_configs: HashMap<String, Value>,
     timelines: HashMap<String, Timeline>,
@@ -397,6 +414,7 @@ impl Store {
             agents: Collection::default(),
             labels: Labels::default(),
             archived: BTreeMap::new(),
+            heads: Heads::default(),
             provider_configs: HashMap::new(),
             timelines: HashMap::new(),
             persist: None,
@@ -497,7 +515,13 @@ impl Store {
     fn save_agent(&self, snapshot: &AgentSnapshot) {
         if let Some(persist) = &self.persist {
             persist.agent(AgentRecord {
-                snapshot: snapshot.clone(),
+                // A stop ends the background work, and the next start counts
+                // the rest again.
+                snapshot: AgentSnapshot {
+                    background_work: None,
+                    waiting_on: None,
+                    ..snapshot.clone()
+                },
                 last_status: None,
                 provider_config: self.provider_configs.get(&snapshot.id).cloned(),
             });
@@ -509,6 +533,26 @@ impl Store {
         self.agents
             .get(agent_id)
             .or_else(|| self.archived.get(agent_id))
+    }
+
+    /// Every agent, active ones first.
+    pub fn all_agents(&self) -> impl Iterator<Item = &AgentSnapshot> {
+        (self.agents.iter().map(|(agent, _)| agent)).chain(self.archived.values())
+    }
+
+    /// Any workspace, active or archived.
+    pub fn workspace(&self, id: &str) -> Option<&WorkspaceRecord> {
+        (self.workspaces.get(id)).or_else(|| self.archived_workspaces.get(id))
+    }
+
+    /// Every workspace, active ones first.
+    pub fn all_workspaces(&self) -> impl Iterator<Item = &WorkspaceRecord> {
+        (self.workspaces.iter().map(|(workspace, _)| workspace))
+            .chain(self.archived_workspaces.values())
+    }
+
+    fn workspace_of(&self, agent: &AgentSnapshot) -> Option<&WorkspaceRecord> {
+        self.workspace(agent.workspace_id.as_deref()?)
     }
 
     pub fn project_descriptor(&self, project: &ProjectRecord) -> ProjectDescriptor {
@@ -549,10 +593,7 @@ impl Store {
 
     /// Whether an agent is in a background workspace.
     pub fn in_background(&self, agent: &AgentSnapshot) -> bool {
-        agent
-            .workspace_id
-            .as_deref()
-            .and_then(|id| self.workspaces.get(id))
+        self.workspace_of(agent)
             .is_some_and(|workspace| workspace.background)
     }
 
@@ -576,6 +617,7 @@ impl Store {
             .map(agent_bucket)
             .min_by_key(|bucket| bucket_rank(*bucket))
             .unwrap_or(StateBucket::Done);
+        let waiting_on = members().filter_map(|agent| agent.waiting_on).sum::<u64>();
         let activity_at = members().map(|agent| agent.updated_at.clone()).max();
         let last_user_message_at = members()
             .filter_map(|agent| agent.last_user_message_at.clone())
@@ -604,6 +646,7 @@ impl Store {
             background: workspace.background,
             archiving_at: None,
             status,
+            waiting_on: (waiting_on > 0).then_some(waiting_on),
             status_entered_at: None,
             activity_at,
             created_at,
@@ -636,11 +679,7 @@ impl Store {
 
     /// Where an agent sits in the project tree.
     pub fn agent_placement(&self, agent: &AgentSnapshot) -> ProjectPlacement {
-        match agent
-            .workspace_id
-            .as_deref()
-            .and_then(|id| self.workspaces.get(id))
-        {
+        match self.workspace_of(agent) {
             Some(workspace) => ProjectPlacement {
                 checkout: workspace.checkout(&agent.cwd),
                 ..self.workspace_placement(workspace)
@@ -659,6 +698,7 @@ impl Store {
         let descriptor = self.project_descriptor(&project);
         let seq = self.projects.upsert(&id, project);
         self.save_projects();
+        self.heads.touch();
         vec![StoreEvent::Project {
             seq,
             change: ProjectChange::Upsert(ProjectDescriptor {
@@ -686,6 +726,7 @@ impl Store {
         workspace.archived_at = Some(archived_at.to_string());
         self.archived_workspaces.insert(id.to_string(), workspace);
         self.save_workspaces();
+        self.heads.touch();
         let remaining = |include_background: bool| {
             self.workspaces
                 .iter()
@@ -706,6 +747,74 @@ impl Store {
                 removed_project_id: None,
             },
         }]
+    }
+
+    /// Puts an archived workspace back in the directory, its checkout as
+    /// `git` now is, with the agents that were archived along with it.
+    pub fn unarchive_workspace(
+        &mut self,
+        id: &str,
+        git: Option<GitFacts>,
+    ) -> Result<Vec<StoreEvent>, String> {
+        let workspace = (self.archived_workspaces.get(id))
+            .ok_or_else(|| format!("Workspace not archived: {id}"))?;
+        if self.projects.get(&workspace.project_id).is_none() {
+            return Err(format!("Unknown project: {}", workspace.project_id));
+        }
+        let back = WorkspaceRecord {
+            git,
+            archived_at: None,
+            head: None,
+            archived_agents: None,
+            ..workspace.clone()
+        };
+        // Agents are saved first: a crash before the workspace is saved
+        // leaves it archived, to be unarchived again. The other way round it
+        // would be back without them. Clients hear of the workspace first.
+        let mut agents = Vec::new();
+        let along = self.archived_along(workspace);
+        // The agents' placement is read from it as they go out.
+        if let Some(workspace) = self.archived_workspaces.get_mut(id) {
+            workspace.git = back.git.clone();
+        }
+        for agent_id in along {
+            agents.extend(self.unarchive_agent(&agent_id));
+        }
+        self.archived_workspaces.remove(id);
+        self.heads.touch();
+        let mut events = self.upsert_workspace(back);
+        events.extend(agents);
+        Ok(events)
+    }
+
+    /// The agents to bring back with a workspace. For one archived before
+    /// 0.3.1, which did not list them, those archived in the minute before
+    /// it, as Paseo guesses for its own old archives
+    /// (`unarchiveWorkspaceAgents`).
+    fn archived_along(&self, workspace: &WorkspaceRecord) -> Vec<String> {
+        let at = |agent: &AgentSnapshot| agent.archived_at.as_deref().and_then(clock::parse_iso_ms);
+        let Some(all) = workspace
+            .archived_at
+            .as_deref()
+            .and_then(clock::parse_iso_ms)
+        else {
+            return Vec::new();
+        };
+        let here =
+            |agent: &&AgentSnapshot| agent.workspace_id.as_ref() == Some(&workspace.workspace_id);
+        let along: Vec<&AgentSnapshot> = match &workspace.archived_agents {
+            // One archived again since is meant to stay so.
+            Some(ids) => (ids.iter())
+                .filter_map(|id| self.archived.get(id))
+                .filter(here)
+                .filter(|agent| at(agent).is_some_and(|one| one <= all))
+                .collect(),
+            None => (self.archived.values())
+                .filter(here)
+                .filter(|agent| at(agent).is_some_and(|one| (0..=60_000).contains(&(all - one))))
+                .collect(),
+        };
+        along.into_iter().map(|agent| agent.id.clone()).collect()
     }
 
     /// `project.remove`: archives the project's workspaces still in the
@@ -752,6 +861,7 @@ impl Store {
                 },
             });
         }
+        self.heads.touch();
         if let Some((_, seq)) = self.projects.remove(project_id) {
             self.save_projects();
             events.push(StoreEvent::Project {
@@ -782,7 +892,10 @@ impl Store {
         let workspace_id = agent.workspace_id.clone();
         let project = self.agent_placement(&agent);
         let background = self.in_background(&agent);
-        self.archived.remove(&id);
+        if self.archived.remove(&id).is_some() {
+            self.heads.touch();
+        }
+        self.touch_archive_of(&agent);
         self.save_agent(&agent);
         let seq = self.agents.upsert(&id, agent.clone());
         self.ensure_timeline(&id);
@@ -798,11 +911,30 @@ impl Store {
         events
     }
 
+    /// An archived workspace lists its agents, one that a message brought
+    /// back on its own among them.
+    fn touch_archive_of(&mut self, agent: &AgentSnapshot) {
+        let shown = |a: &AgentSnapshot| {
+            (
+                a.title.clone(),
+                a.provider.clone(),
+                a.last_user_message_at.clone(),
+            )
+        };
+        // At work it is written many times a second, with nothing there new.
+        let same = (self.agents.get(&agent.id)).is_some_and(|was| shown(was) == shown(agent));
+        let workspace = agent.workspace_id.as_deref().unwrap_or_default();
+        if !same && self.archived_workspaces.contains_key(workspace) {
+            self.heads.touch();
+        }
+    }
+
     /// Takes an agent out of the active directory.
     pub fn remove_agent(&mut self, agent_id: &str) -> Vec<StoreEvent> {
         let Some((agent, seq)) = self.agents.remove(agent_id) else {
             return Vec::new();
         };
+        self.touch_archive_of(&agent);
         let mut events = vec![StoreEvent::Agent {
             seq,
             change: AgentChange::Remove {
@@ -828,13 +960,27 @@ impl Store {
         agent.attention_reason = None;
         agent.attention_timestamp = None;
         agent.active_turn = None;
+        agent.background_work = None;
+        agent.waiting_on = None;
         if agent.status == AgentStatus::Running || agent.status == AgentStatus::Initializing {
             agent.status = AgentStatus::Closed;
         }
         let events = self.remove_agent(agent_id);
         self.save_agent(&agent);
         self.archived.insert(agent_id.to_string(), agent);
+        self.heads.touch();
         events
+    }
+
+    /// Puts an archived agent back in the directory, closed.
+    pub fn unarchive_agent(&mut self, agent_id: &str) -> Vec<StoreEvent> {
+        let Some(mut agent) = self.archived.get(agent_id).cloned() else {
+            return Vec::new();
+        };
+        agent.archived_at = None;
+        agent.status = AgentStatus::Closed;
+        agent.updated_at = clock::after(&agent.updated_at);
+        self.upsert_agent(agent)
     }
 
     /// Forgets an agent, active or archived, with its timeline and its
@@ -844,6 +990,7 @@ impl Store {
         let events = self.remove_agent(agent_id);
         let found = archived || !events.is_empty();
         if found {
+            self.heads.touch();
             self.timelines.remove(agent_id);
             self.provider_configs.remove(agent_id);
             if let Some(persist) = &self.persist {
@@ -859,6 +1006,7 @@ impl Store {
         let id = agent.id.clone();
         self.save_agent(&agent);
         self.archived.insert(id.clone(), agent);
+        self.heads.touch();
         self.ensure_timeline(&id);
     }
 
@@ -946,17 +1094,12 @@ impl Store {
         if is_full_agent_id(key) {
             return None;
         }
-        let all = || {
-            self.agents
-                .iter()
-                .map(|(agent, _)| agent)
-                .chain(self.archived.values())
-        };
-        let mut by_prefix = all().filter(|agent| agent.id.starts_with(key));
+        let mut by_prefix = self.all_agents().filter(|agent| agent.id.starts_with(key));
         if let (Some(agent), None) = (by_prefix.next(), by_prefix.next()) {
             return Some(agent);
         }
-        all().find(|agent| agent.title.as_deref() == Some(key))
+        self.all_agents()
+            .find(|agent| agent.title.as_deref() == Some(key))
     }
 }
 
@@ -980,6 +1123,8 @@ pub fn agent_bucket(agent: &AgentSnapshot) -> StateBucket {
         StateBucket::Failed
     } else if agent.status == AgentStatus::Running {
         StateBucket::Running
+    } else if agent.waiting() {
+        StateBucket::Waiting
     } else if agent.requires_attention {
         StateBucket::Attention
     } else {
@@ -992,8 +1137,9 @@ fn bucket_rank(bucket: StateBucket) -> u8 {
         StateBucket::NeedsInput => 0,
         StateBucket::Failed => 1,
         StateBucket::Running => 2,
-        StateBucket::Attention => 3,
-        StateBucket::Done => 4,
+        StateBucket::Waiting => 3,
+        StateBucket::Attention => 4,
+        StateBucket::Done => 5,
     }
 }
 
@@ -1075,6 +1221,8 @@ mod tests {
             background: false,
             base_branch: None,
             archived_at: None,
+            head: None,
+            archived_agents: None,
             created_at: None,
             setup_status: None,
         }

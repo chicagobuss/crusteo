@@ -59,6 +59,7 @@ pub fn models(binary: &Path) -> Result<Vec<Model>, String> {
     for key in crate::PARENT_SESSION_ENV {
         command.env_remove(key);
     }
+    burrow_provider::withhold_password(&mut command);
     command.env("CLAUDE_CODE_ENTRYPOINT", crate::ENTRYPOINT);
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = std::path::PathBuf::from(home);

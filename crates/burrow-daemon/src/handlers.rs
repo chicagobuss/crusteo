@@ -11,14 +11,15 @@ use std::sync::Arc;
 
 use burrow_protocol::codes::rpc;
 use burrow_protocol::directory::{
-    AgentEntry, AgentScope, AgentSnapshot, FetchAgentRequest, FetchAgentsRequest,
-    FetchWorkspacesRequest, PageInfo, PageRequest, ProjectListRequest, SortDirection, SortKey,
-    SubscribeRequest, SyncCursor, WorkspaceDescriptor,
+    AgentEntry, AgentFilter, AgentScope, AgentSnapshot, FetchAgentRequest, FetchAgentsRequest,
+    FetchWorkspacesRequest, PageInfo, PageRequest, ProjectListRequest, ProjectPlacement,
+    SortDirection, SortKey, SubscribeRequest, SyncCursor, WorkspaceDescriptor,
 };
 use burrow_protocol::envelope::{request_id, rpc_error, session, status_error};
 use burrow_protocol::labels::{LabelColor, LabelDefinition};
-use burrow_protocol::queue;
+use burrow_protocol::queue::{self, QueueArgs};
 use burrow_protocol::routing;
+use burrow_protocol::synced::{self, Cursor, NoArgs, SyncRequest, SyncResponse, WorkspaceArgs};
 use burrow_protocol::timeline::{
     Direction, FetchTimelineRequest, FetchTimelineResponse, Projection,
     TimelineSubscriptionRequest, TimelineWindow,
@@ -28,11 +29,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::agent_requests::{self, ClientShape, Late};
+use crate::archive_lists::{self, Archive};
 use crate::clock;
 use crate::daemon::Daemon;
 use crate::labels::LabelError;
 use crate::store::Store;
 use crate::subscriptions::{AgentView, SESSION_EVENTS, Subscription, Subscriptions};
+use crate::synced::Read;
+use crate::text_match::match_class;
 use crate::{daemon_requests, workspace_requests};
 
 /// Session messages that never get a reply, and that Burrow ignores.
@@ -107,7 +111,35 @@ pub fn handle(
         "workspace.setup.subscribe.request" => {
             parse(&message).map(|r| setup_subscription(daemon, subs, r))
         }
-        queue::SYNC_REQUEST => parse(&message).map(|r| queue_sync(daemon, subs, shape, r)),
+        queue::SYNC_REQUEST => parse(&message).map(|r: SyncRequest<QueueArgs>| {
+            sync(subs, shape, &kind, r, |args, cursor| {
+                crate::agents::read_queue(daemon, &args.agent_id, cursor)
+            })
+        }),
+        synced::ARCHIVED_WORKSPACES_SYNC_REQUEST => {
+            parse(&message).map(|r: SyncRequest<NoArgs>| {
+                sync(subs, shape, &kind, r, |_, cursor| {
+                    archive_sync(daemon, Archive::Workspaces, cursor)
+                })
+            })
+        }
+        synced::ARCHIVED_AGENTS_SYNC_REQUEST => {
+            parse(&message).map(|r: SyncRequest<WorkspaceArgs>| {
+                sync(
+                    subs,
+                    shape,
+                    &kind,
+                    r,
+                    |WorkspaceArgs { workspace_id }, cursor| {
+                        if daemon.read(|store| store.workspace(&workspace_id).is_none()) {
+                            return Err("Workspace not found".into());
+                        }
+                        archive_sync(daemon, Archive::Agents { workspace_id }, cursor)
+                    },
+                )
+            })
+        }
+        "workspace.archive.list.request" => parse(&message).and_then(|r| archive_list(daemon, r)),
         "file_explorer_request" => parse(&message).map(|r| read_file(daemon, r)),
         "client_heartbeat" => parse(&message).map(|r| heartbeat(daemon, subs, r)),
         "register_push_token" => parse(&message).map(|r| register_push(daemon, subs, r)),
@@ -299,7 +331,11 @@ fn agent_order(name: &str, a: &AgentSnapshot, b: &AgentSnapshot) -> Ordering {
         "status_priority" => agent_priority(a).cmp(&agent_priority(b)),
         "created_at" => a.created_at.cmp(&b.created_at),
         "updated_at" => a.updated_at.cmp(&b.updated_at),
-        "title" => a.title.cmp(&b.title),
+        "title" => {
+            let title = |agent: &AgentSnapshot| agent.title.as_ref().map(|t| t.to_lowercase());
+            title(a).cmp(&title(b))
+        }
+        "archived_at" => a.archived_at.cmp(&b.archived_at),
         _ => Ordering::Equal,
     }
 }
@@ -307,6 +343,7 @@ fn agent_order(name: &str, a: &AgentSnapshot, b: &AgentSnapshot) -> Ordering {
 fn agent_priority(agent: &AgentSnapshot) -> u8 {
     agent.status.priority(
         !agent.pending_permissions.is_empty(),
+        agent.waiting(),
         agent.requires_attention,
     )
 }
@@ -352,7 +389,9 @@ fn fetch_agents(daemon: &Daemon, subs: &mut Subscriptions, request: FetchAgentsR
             .collect();
         // `includeArchived` (`paseo ls -a`): archived agents too, which a
         // sequenced read never asks for.
-        let archived = (request.filter.as_ref()).is_some_and(|f| f.include_archived == Some(true));
+        let archived = request.scope != Some(AgentScope::Active)
+            && (view.archived_only
+                || (request.filter.as_ref()).is_some_and(|f| f.include_archived == Some(true)));
         if archived && plan.is_none() {
             matching.extend(
                 (store.archived.values())
@@ -442,20 +481,20 @@ fn setup_subscription(
     )]
 }
 
-/// `agent.queue.sync.request` (Paseo 0.19.1's `handleSyncRequest`,
-/// `sync/handler.ts:58-103`): the agent's queue, as the changes after the
-/// client's cursor or a snapshot, and with `subscribe` its changes from
-/// then on as `agent.queue.update`. The read and the subscription happen
-/// together on this socket, so the updates start right after the response's
-/// head. An unknown or archived agent is the response's `error`, and so is
-/// a subscription id a client that owns its subscriptions chose itself
-/// (`begin`, `owned-subscriptions/index.ts:280-293` at v0.19.1); an older
-/// client's is kept as its subscription's id, as Paseo keeps it.
-fn queue_sync(
-    daemon: &Daemon,
+/// `<prefix>.sync.request` (Paseo's `handleSyncRequest`,
+/// `sync/handler.ts:58-103`): a synced collection, as the changes after the
+/// client's cursor or a snapshot, and with `subscribe` its changes from then
+/// on as `<prefix>.update`, starting right after the response's head. A read
+/// that fails is the response's `error`, and so is a subscription id a client
+/// that owns its subscriptions chose itself (`begin`,
+/// `owned-subscriptions/index.ts:280-293` at v0.19.1); an older client's is
+/// kept as its subscription's id, as Paseo keeps it.
+fn sync<A>(
     subs: &mut Subscriptions,
     shape: ClientShape,
-    request: queue::SyncRequest,
+    kind: &str,
+    request: SyncRequest<A>,
+    read: impl FnOnce(A, Option<&Cursor>) -> Result<Read, String>,
 ) -> Vec<Value> {
     let chosen = (request.subscribe.as_ref())
         .and_then(|subscribe| subscribe.subscription_id.clone())
@@ -464,37 +503,58 @@ fn queue_sync(
         Some(_) if shape.owned_subscriptions => {
             Err("Subscription IDs are assigned by the host".to_string())
         }
-        _ => crate::agents::read_queue(daemon, &request.args.agent_id, request.sync.as_ref()),
+        _ => read(request.args, request.sync.as_ref()),
     };
     let response = match read {
-        Ok(read) => queue::SyncResponse {
+        Ok(read) => SyncResponse {
             request_id: request.request_id,
+            sync: read.body.get("sync").cloned(),
+            snapshot: read.body.get("snapshot").cloned(),
+            delta: read.body.get("delta").cloned(),
             subscription_id: request.subscribe.is_some().then(|| {
-                let subscription = Subscription::Queue {
-                    agent_id: read.agent_id,
+                if !shape.owned_subscriptions {
+                    subs.release_synced(&read.resource);
+                }
+                let subscription = Subscription::Synced {
+                    resource: read.resource,
                     epoch: read.epoch,
                     last_seq: read.head,
+                    watch: read.watch,
                 };
                 match chosen {
                     Some(id) => subs.open_as(id.trim(), subscription),
                     None => subs.open(subscription),
                 }
             }),
-            sync: Some(read.read["sync"].clone()),
-            snapshot: read.read.get("snapshot").cloned(),
-            delta: read.read.get("delta").cloned(),
             error: None,
         },
-        Err(error) => queue::SyncResponse {
+        Err(error) => SyncResponse {
             request_id: request.request_id,
-            subscription_id: None,
-            sync: None,
-            snapshot: None,
-            delta: None,
             error: Some(error),
+            ..SyncResponse::default()
         },
     };
-    vec![session(queue::SYNC_RESPONSE, response)]
+    vec![session(&kind.replace(".request", ".response"), response)]
+}
+
+fn archive_sync(
+    daemon: &Daemon,
+    archive: Archive,
+    cursor: Option<&Cursor>,
+) -> Result<Read, String> {
+    Ok(daemon.apply(|store| (archive_lists::read(store, archive, cursor), Vec::new())))
+}
+
+/// `workspace.archive.list.request`.
+fn archive_list(daemon: &Daemon, request: archive_lists::ListRequest) -> Outcome {
+    if !(1..=burrow_protocol::codes::DIRECTORY_PAGE_MAX).contains(&request.limit) {
+        return Err(Failure::Schema);
+    }
+    let (workspaces, more) = daemon.read(|store| archive_lists::list(store, &request));
+    Ok(vec![session(
+        "workspace.archive.list.response",
+        json!({"requestId": request.request_id, "workspaces": workspaces, "hasMore": more}),
+    )])
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,29 +562,73 @@ fn queue_sync(
 struct AgentHistoryRequest {
     request_id: String,
     #[serde(default)]
+    filter: Option<AgentFilter>,
+    /// Words of an agent's title or of where it is.
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    sort: Option<Vec<SortKey>>,
+    #[serde(default)]
     page: Option<PageRequest>,
 }
 
-/// `fetch_agent_history_request`: every agent, archived ones and those of
-/// background workspaces too, newest first, a page at a time. `paseo
-/// delete --all` and `--cwd` read it.
+/// `fetch_agent_history_request`: every agent, archived ones too, newest
+/// first, a page at a time; those of background workspaces only when asked
+/// for. `paseo delete --all` and `--cwd` read it, and Paseo's app lists a
+/// workspace's archived agents with it.
 fn agent_history(daemon: &Daemon, request: AgentHistoryRequest) -> Outcome {
+    let view = AgentView::new(None, request.filter.as_ref());
+    let active_only = !view.archived_only
+        && (request.filter.as_ref()).is_some_and(|f| f.include_archived == Some(false));
+    let background = (request.filter.as_ref()).is_some_and(|f| f.include_background == Some(true));
+    let search = request.search.as_deref().unwrap_or_default();
+    let sort = (request.sort).unwrap_or_else(|| default_sort("updated_at"));
     let mut payload = daemon.read(|store| -> Result<Value, Failure> {
-        let mut agents: Vec<&AgentSnapshot> = (store.agents.iter())
-            .map(|(agent, _)| agent)
-            .chain(store.archived.values())
+        let mut agents: Vec<(&AgentSnapshot, ProjectPlacement)> = (store.all_agents())
+            .filter(|agent| !active_only || agent.archived_at.is_none())
+            .filter(|agent| background || !store.in_background(agent))
+            .map(|agent| (agent, store.agent_placement(agent)))
+            .filter(|(agent, project)| {
+                view.matches(agent, project)
+                    && history_matches(search, agent, project, view.workspace_id.is_some())
+            })
             .collect();
-        agents.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        agents
+            .sort_by(|(a, _), (b, _)| compare_by(&sort, *a, *b, agent_order).then(a.id.cmp(&b.id)));
         let total = agents.len();
         let (start, limit) = page_window(request.page.as_ref(), total)?;
         let entries: Vec<Value> = (agents.into_iter().skip(start).take(limit))
-            .map(|agent| json!({"agent": agent, "project": store.agent_placement(agent)}))
+            .map(|(agent, project)| json!({"agent": agent, "project": project}))
             .collect();
         let info = page_info(start, entries.len(), total);
         Ok(json!({"entries": entries, "pageInfo": info}))
     })?;
     payload["requestId"] = request.request_id.into();
     Ok(vec![session("fetch_agent_history_response", payload)])
+}
+
+/// `matchesAgentHistoryQuery`. Within one workspace only the title says
+/// anything: every row has the rest.
+fn history_matches(
+    search: &str,
+    agent: &AgentSnapshot,
+    project: &ProjectPlacement,
+    one_workspace: bool,
+) -> bool {
+    let title = agent.title.as_deref().unwrap_or_default();
+    let found = match one_workspace {
+        true => match_class(search, &[title]),
+        false => match_class(
+            search,
+            &[
+                project.workspace_name.as_deref().unwrap_or_default(),
+                title,
+                (project.checkout.current_branch.as_deref()).unwrap_or_default(),
+                &project.project_name,
+            ],
+        ),
+    };
+    found.is_some()
 }
 
 fn fetch_agent(daemon: &Daemon, request: FetchAgentRequest) -> Vec<Value> {

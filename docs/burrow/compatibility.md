@@ -99,7 +99,7 @@ to Burrow lost messages to each other.
 | What | Paseo | Burrow |
 |---|---|---|
 | An agent's environment | `PASEO_AGENT_ID`, `PASEO_AGENT_CWD`, `PASEO_WORKSPACE_ID` for an agent in a workspace, and the daemon's `PASEO_HOME` | The ids, `PASEO_WORKSPACE_ID` too, and `PASEO_HOST` at Burrow's own loopback address in place of `PASEO_HOME` (both set makes the CLI refuse to choose). `PASEO_HOME` and what a Paseo agent, terminal or the desktop app sets are taken out, as Paseo takes them out. On macOS, the Paseo app's CLI folder is put on `PATH` when no `paseo` is on it. Burrow's own folder is put on `PATH` when no `burrow` is on it, so an agent's `burrow` command is the Burrow it runs under |
-| What that changes for a `paseo` command an agent runs | It reaches its daemon with no `--host`; `send` is from that agent (since 0.17 it waits for a busy target's turn to end, unless told to steer or interrupt); `run` makes a child of it in its workspace; `heartbeat` works | The same. An agent's send with no behavior steers a busy target on Claude, Codex and Pi, and waits on providers that cannot steer, as Paseo 0.19.1's does (0.17 and 0.18 waited); a steer the turn will not take waits for its end instead of replacing it. Without the ids a send arrived from nobody and *interrupted* a busy target's turn, and `run` made an unparented agent in a new workspace |
+| What that changes for a `paseo` command an agent runs | It reaches its daemon with no `--host`; `send` is from that agent (since 0.17 it waits for a busy target's turn to end, unless told to steer or interrupt); `run` makes a child of it in its workspace; `heartbeat` works | The same. An agent's send with no behavior steers a busy target on Claude, Codex, Pi and Antigravity, and waits on providers that cannot steer, as Paseo 0.19.1's does (0.17 and 0.18 waited); a steer the turn will not take waits for its end instead of replacing it. Without the ids a send arrived from nobody and *interrupted* a busy target's turn, and `run` made an unparented agent in a new workspace |
 | `paseo run --env K=V` | Set in the agent's environment | The same from 0.3.0, kept with the agent for its next start. Before, Burrow read only `config.env`, where `burrow run` put it and Paseo's CLI does not: Paseo's `--env` was dropped, and so was `burrow run --env` against Paseo's daemon. Burrow now reads the request's own `env`, and `burrow run` sends it there (`COMPAT(configEnv)`: also in `config`, for a Burrow before 0.3.0) |
 | The desktop's session bus (`DBUS_SESSION_BUS_ADDRESS`), which a CLI keeping its login in the desktop keyring needs (Antigravity's `agy`) | Inherited from wherever the daemon started: the desktop app or a login shell has it | Looked up for each CLI as it starts (Linux): Burrow's own while its socket exists, else `$XDG_RUNTIME_DIR/bus`, else the user's running keyring's or desktop session's. So a Burrow started at boot, or before the latest desktop login, still gives `agy` the live bus. `burrow status` shows it. With nobody logged in to the desktop there is none |
 | `$PASEO_HOME/paseo.pid` | Written by the supervisor; every CLI command without `--host` finds the daemon through it (0.13 on) | Written while Burrow runs, in Paseo's format, and removed when it stops ([install.md](install.md#paseos-daemon-lock)). Never over a live Paseo daemon's lock. Without it every bare command said "Daemon is not running … Start with: `paseo daemon start`" |
@@ -153,29 +153,25 @@ made a child with `create_agent` and was told mid-session when it finished.
   Codex by `config.mcp_servers` on `thread/start` and `thread/resume`, pi by an extension that
   registers the server for that session (`pi.registerMcpServer`, as Paseo's own pi extension
   does; the user's `mcp.json` is left alone).
-- **ACP agents** (Cursor, OpenCode, Gemini) get it in `mcpServers` on `session/new` and
-  `session/load`, where Paseo's ACP client sends none: over HTTP when the agent's
+- **ACP agents** (Cursor, OpenCode, Gemini, Antigravity) get it in `mcpServers` on `session/new`,
+  `session/load` and `session/resume`, where Paseo's ACP client sends none: over HTTP when the agent's
   `mcpCapabilities.http` says it takes that, else as a stdio server, `burrow mcp-bridge`, which
   relays each JSON-RPC line to the HTTP server with the agent's token (passed in its environment,
   not its arguments). Gemini CLI connects MCP servers only in folders it trusts
   (`~/.gemini/trustedFolders.json`) and asks permission before each tool call, as it does for its
   own servers; Cursor asks too.
-- **Antigravity** reads MCP servers only from its global `mcp_config.json` and from installed
-  plugins, with no per-session way to add one, so Paseo gives it none. Burrow keeps a plugin,
-  `~/.gemini/config/plugins/burrow/`, written when an agy agent first starts and its
-  `mcp_config.json` rewritten whenever Burrow's path changes. It runs `burrow mcp-bridge`, which
-  takes the server and token from the environment Burrow starts `agy` with. Started any other way
-  (`agy` by hand) the bridge has no tools, so agy runs as before. The file holds no token; the
-  agent's shell does see `BURROW_MCP_URL` and `BURROW_MCP_TOKEN` (its own token), since agy hands
-  its whole environment to its servers. `agy plugin disable burrow` turns it off, and Burrow
-  leaves a disabled plugin disabled.
+- **Antigravity** names the server in `_meta.antigravity.eagerMcpServers` too, so that agy loads
+  the tools up front. Otherwise it reads a file about each tool before first calling it. Before
+  Burrow ran agy over ACP the tools came from a plugin, `~/.gemini/config/plugins/burrow/`.
+  Burrow removes the two files it wrote there, if they are as it wrote them. A plugin that was
+  turned off (`agy plugin disable burrow`) stays, and agy agents still get no tools.
 - **Tool rows:** an MCP call by Cursor, OpenCode, Gemini or Antigravity is named
   `mcp__<server>__<tool>`, with the tool's arguments as its input and `{output}` as Claude's
   detail has them, so clients show "List hosts" with Paseo's context rather than "Other" or
   "call_mcp_tool". ACP has no field for it: the name is read from
   Cursor's `rawInput`, Gemini's title `<tool> (<server> MCP Server)` and OpenCode's `<server>_<tool>`
-  (for a server the session was given), and from agy's `call_mcp_tool` parameters, where its plugin
-  prefix (`burrow_`) is dropped.
+  (for a server the session was given), and from agy's tool name, `mcp_<server>_<tool>`, or its
+  `call_mcp_tool` parameters.
 - **pi's extension** is `<home>/pi/burrow-mcp-servers.mjs`, written by Burrow; it holds no token.
   The servers come in `BURROW_PI_MCP_SERVERS`, which it removes, so the commands pi runs do not
   inherit it. pi reaches the tools through its `codemode` tool, as for any server it is given
@@ -189,8 +185,7 @@ made a child with `create_agent` and was told mid-session when it finished.
   across restarts). A request with no token, or one Burrow did not issue, is refused. Before 0.2.0
   a request with no token was a top-level client, so any program on the host could create and prompt
   agents; 0.3.0 removed the `--mcp-tokenless` switch that brought that back. No client Burrow supports called it with no token, which was checked before it was
-  required: every provider's entry carries the agent's own token (the pi extension's servers and
-  Antigravity's plugin too, through `burrow mcp-bridge`, which is only given one); Paseo's apps and
+  required: every provider's entry carries the agent's own token (the pi extension's servers too); Paseo's apps and
   CLI use the WebSocket, and these protocol notes list no use of this server by them; and its
   address, new at every start, is in no file they read (the daemon lock holds the WebSocket's).
   Only Burrow's own tests called it that way. The file keeps out other users of the host and
@@ -464,13 +459,12 @@ Paseo 0.19.1's switch (`agent-manager.ts` `switchAgentProvider`, `provider-switc
   so none is sent or saved without them; a switch's image that cannot be written refuses it.
 - **Started means taken.** Each adapter says a prompt's turn started only once its CLI has the
   prompt: Codex once `turn/start` is answered (or `turn/started` names it), Claude once the
-  prompt is in its input, pi once it answers `prompt` (or starts a run), Antigravity once the
-  prompt is written, and an ACP agent once it works on it (output, a tool call, a plan, a
+  prompt is in its input, pi once it answers `prompt` (or starts a run), and an ACP agent once it works on it (output, a tool call, a plan, a
   permission, or its answer); a prompt refused or lost before then fails without starting. A
   queued batch whose turn fails or closes before it started stays queued, held, as Paseo keeps a
   message whose turn start was rejected.
 - **The move.** The new provider's session opens first, and one whose CLI opens a session by
-  itself (Codex, ACP) is waited for until it names it, or until it fails, with its CLI's own
+  itself (Codex, ACP agents) is waited for until it names it, or until it fails, with its CLI's own
   error; one that fails, or ends before the commit, leaves the chat as it was, its session
   untouched. A session let go of earlier is waited for to exit, as any opening waits. Then, under
   the old session's event lock, the agent is looked at a last time (idle, asking nothing, not
@@ -507,7 +501,7 @@ Paseo 0.19.1's switch (`agent-manager.ts` `switchAgentProvider`, `provider-switc
   old session goes, with where its timeline ended (read from disk if it is not loaded); at the
   next start, one with a `provider_switch` row after that moves the record to the new provider
   (closed), and one without is dropped, the chat where it was.
-- **Differences.** A provider whose CLI opens no session by itself (Claude, pi, Antigravity) names
+- **Differences.** A provider whose CLI opens no session by itself (Claude, pi) names
   its session once its first turn runs, so the row's `toSessionId` is null for it; Burrow has no
   rewinds, so nothing is said of them; provider options are passed on to nothing. A new session
   that does not name itself within 60 seconds fails the switch. An ACP agent's error answered
@@ -660,8 +654,6 @@ Beyond what each section above says:
   `providerSwitchHandoff` field can lose its history handoff, and a queued switch saved by one
   can refuse an identical retry (`agent_request_key_conflict`). 0.2.x has no switches, so an
   upgrade from a release is not affected.
-- **Antigravity's "started means taken"** (its turn starts once the prompt is written) has no
-  replay test; the other adapters' do.
 
 ### Crash windows
 
@@ -683,6 +675,30 @@ work, each needing the process to stop between two writes. A clean stop (SIGTERM
   it again.
 - **A switch's history handoff** is cleared by an agent save that is not awaited once the new
   provider takes its first turn; killed in between, the next prompt carries the history again.
+
+## Paseo 0.21.x (followed to 0.21.5)
+
+What of it Burrow has, from Paseo's source: the Waiting state, finish notices
+([agent tools](#agent-tools-mcp)), the archive and unarchiving
+([below](#projects-and-workspaces)), and these fixes: history keeps a streamed reply whole across a
+notice, Codex's sleeps and all its models, Pi's turns when an extension speaks first, top-level
+clients that queue, `supportsActiveTurnSteering`, and a Stop that ends a CLI which ignores it.
+
+How it was checked: read from Paseo's source at `v0.21.5`, cited by file and line, and covered by
+`burrow-daemon` and `reef` tests. Paseo's 0.21 app was used against Burrow by hand, but not walked
+through the table [above](#paseos-app-against-burrow), and crusteo's clients were last run against
+a real Paseo daemon at 0.20.3 ([below](#crusteos-clients-against-a-real-0203)).
+
+Differences:
+- **A forced Stop** is every provider's, not only Codex's: 10 seconds after a Stop, or at once on
+  another 2 seconds later, the CLI is ended with its turn.
+- **Between a turn and the queued prompt that follows it** the agent is shown idle for a moment.
+  Paseo hides that since 0.21.4.
+- **Not served:** the background-work panel (`agent.background_work.*`) and undoing an archive.
+- **Nothing to port:** Claude's system prompt on resume (#13170, Burrow never asks for a new one),
+  Claude's tools in-process (#13427, Burrow passes them in a file every version reads), replayed
+  Claude subagents (#12802, Burrow has no provider subagents), and a keyed create cut off by a
+  restart (#13262, Burrow keeps no journal of them).
 
 ## Paseo 0.20.x (checked against 0.20.3)
 
@@ -853,6 +869,9 @@ Advertised: `projectAdd`, `stableProjectIdentity` (Paseo's app adds projects onl
 | `paseo_worktree_list_request {cwd? \| repoRoot?}` | `.response {worktrees, error}` | Burrow's worktrees of a repository |
 | `workspace_setup_status_request {workspaceId}` | `.response {workspaceId, snapshot}` | The last setup snapshot |
 | `archive_workspace_request {workspaceId}` | `.response {workspaceId, archivedAt, error}` | Archives a workspace and removes its worktree |
+| `workspace.archive.list.request {limit, query?, workspaceId?, includeBackground?, before?}` | `.response {workspaces, hasMore}` | Archived workspaces, the latest first |
+| `workspace.recovery.inspect.request {workspaceId}` | `.response {state}` | What unarchiving a workspace takes, or why it cannot be done |
+| `workspace.recovery.restore.request {workspaceId}` | `.response {workspaceId, accepted, error}` | Unarchives a workspace |
 | `project.remove.request {projectId}` | `.response {projectId, accepted, removedWorkspaceIds, error}` | Archives the project's open workspaces, then forgets the project |
 
 **Projects.**
@@ -978,6 +997,27 @@ fails or runs out of time leaves the folder and logs why; the workspace stays ar
 comes after the teardown, and Paseo's 0.17 app and CLI wait for it with no limit of their own. Archiving again answers the first `archivedAt`; an unknown id answers `Workspace not
 found: <id>`.
 
+**Unarchiving** (`workspace.recovery.*`, Paseo 0.21.5's `workspace-recovery-service.ts`) puts the
+workspace back in the directory, and with it the agents archived along with it (it lists them; for
+one archived before 0.3.1, those of the minute before), not ones archived before or since. A
+worktree that was removed is made again at the same path, on the branch (or at the commit) it had
+checked out when it was archived; a commit on no branch is kept meanwhile under
+`refs/burrow/archived/<workspace id>`. Refused, with Paseo's words, when the branch is checked out
+elsewhere or gone, or when a folder Burrow did not make is missing. A restore waits for an archive
+of the same folder to finish.
+
+Archiving deletes only the worktree Burrow made, which its metadata file tells from one made by hand
+in the same place. Anything else is left on disk, as is a worktree that git cannot read or whose
+checkout changed while it was torn down. A new worktree never takes the folder of an archived
+workspace.
+
+**The archive** (`archivedAgentsFilter`, `workspaceArchiveList`, `archiveHeads`) is what Paseo
+0.21's app shows in place of History: `workspace.archive.list`, `fetch_agent_history_request` with
+`archivedOnly`, `excludeSubagents`, `search` and the `archived_at` sort, and two synced collections,
+`workspace.archive` and `agent.archive`, of the latest 100. Searches match as Paseo's do, typos
+included. The flags and `workspaceRecovery` go together: the app's archived rows offer to unarchive
+whatever the host says about recovery.
+
 **Removing a project** (`project.remove.request`) follows `handleProjectRemoveRequest`, which is
 the same in Paseo 0.10.0, 0.11.0 and 0.12.0 (the request dates from 0.1.97, behind `projectRemove`):
 - **Open workspaces are archived first, not refused.** Each of the project's workspaces still in the
@@ -1022,7 +1062,14 @@ Differences:
   `workspaceRequestReceipts` is therefore not advertised, and `creation.subscribe.request` is not
   served.
 - **Archiving** does not first push the workspace with `archivingAt`. `paseo_worktree_archive_request`
-  (archive by path or by worktree) and workspace recovery (`workspace.recovery.*`) are not served.
+  (archive by path or by worktree) and undoing an archive (`workspace.archive.undo`, which can stop
+  one halfway) are not served; the app offers the undo only where `workspaceArchiveUndo` is set.
+  Without `force`, Burrow also keeps a worktree with another one inside it, where Paseo deletes both
+  if git ignores the inner one; checks for uncommitted changes before the teardown commands too, and
+  runs none in a worktree it keeps; and does not count the `paseo.json` it copied in as a change. A
+  worktree kept because its teardown failed is named in `directoryLeftBehind`; Paseo only logs it.
+- **`archivedOnly` on `fetch_agents_request`** filters the read, but its subscription says nothing of
+  agents archived later. Paseo's app reads archived agents from history and the synced collections.
 - The folder search keeps no listing cache between keystrokes, and compares paths exactly, where
   Paseo folds case on Windows.
 - An `agent.create.request` with a `workspaceId` keeps its own `cwd`; Paseo 0.12 moves the agent
@@ -1160,54 +1207,46 @@ Differences that remain:
 
 ## Antigravity
 
-The `antigravity` provider (`crates/burrow-provider-antigravity`) follows two pieces of Paseo
-0.12.0:
-- the bundled `antigravity-provider` plugin (`plugins/antigravity-provider/server/`);
-- the bridge that turns plugin events into agent events
-  (`packages/server/src/server/agent/plugin-provider.ts`).
+The `antigravity` provider (`crates/burrow-provider-antigravity`) runs the user's `agy acp`, as
+Paseo's bundled plugin has since 0.17.0, through the ACP client Cursor's agent runs through
+(`crates/burrow-provider-acp`). Until 0.3.1 Burrow drove agy's stream-json print mode, as Paseo did
+before, which could not take a message during a turn.
 
-The daemon offers it when `agy --version` prints `x.y.z`, 1.1.15 or later (`--agy-bin`,
-`--no-agy`).
+The daemon offers it when `agy --version` prints `x.y.z`, 1.5.31 or later (`--agy-bin`,
+`--no-agy`). Paseo asks for 1.5.1.
 
-| | Paseo 0.12 | Burrow |
+| | Paseo 0.21.5 | Burrow |
 |---|---|---|
 | Provider | `antigravity`, "Antigravity", "Antigravity CLI on your host" | Same |
-| Launch | `agy --input-format stream-json --output-format stream-json --add-dir <cwd> --disable-slash-commands --dangerously-skip-permissions [--model <id>] [--conversation <id>]`, in its own process group | Same |
-| Models | `agy models` (`id<TAB>label`), none default, no thinking options: effort is part of the id | Same. Read at startup, and again when a session starts while there are none (not signed in yet) |
-| Modes | One, `full-access` (`ShieldOff`, `dangerous`, `isUnattended`) | Same, without `isUnattended`, which Burrow's mode type lacks. Any other mode is refused |
-| Permissions and questions | None. The CLI cannot ask when another app drives it, so every tool runs | Same |
-| Opening notice | A warning `notification` each time a session opens ("Antigravity is running with full access") | None: full access is how agy runs when an app drives it, so saying so on every session was noise. The mode's description still says it |
-| Text | `assistant_message` deltas, `messageId` `<turn key>:<step index>` | Same |
-| Tools | `tool_call`, `callId` `<turn key>:<step index>`. Details `shell`, `read`, `write`, `edit`, `sub_agent`, `plain_text`, `unknown`. Tools still running end with the turn | Same, except that an MCP call is named `mcp__<server>__<tool>` with its arguments as input (Paseo: `call_mcp_tool`) |
-| Agent tools (MCP) | None | Burrow's `paseo` server, through its plugin ([Agent tools](#agent-tools-mcp)); checked with agy 1.4.11 |
-| Denials by agy's own policy | One notification per new denial set: `Shell command denied`, `Action denied` or `N actions denied` | Same |
-| Interrupt | `SIGINT` to the group, `SIGTERM` after 1 s, `SIGKILL` after 2 s. `turn_canceled` with "Canceled by provider". The next prompt restarts the CLI on the conversation | Same |
-| Model change | Applied at the next prompt, by restarting the CLI | Same |
-| Persistence | `sessionId` `plugin:{"version":1,"data":{"conversationId":"…"}}` | The same id. `persistence.metadata` is Burrow's (provider, cwd, mode, model), not `pluginProviderPersistence` |
-| Usage | `usage_updated` after each finished generation, summed per turn; `turn_completed` has no usage | The per-turn sum comes on `turn_completed.usage` and `lastUsage`. No `usage_updated` |
+| Launch | `agy acp`, in its own process group | `agy --dangerously-skip-permissions acp`, the same |
+| A message during a turn | Joins only while the agent has replied and waits on a background command; otherwise it is refused, and an agent's message waits for the turn's end | Joins the turn at any point. agy reads it after its current step: a running command finishes first, and so does a reply being written |
+| Models | The session's, with thinking levels beside them | `agy models`: effort is part of the id (`gemini-4-neon-high`), as before, so saved agents and scripts keep their model. Read at startup, and again when a session starts while there are none (not signed in yet) |
+| Model change | At once | Same |
+| Modes | agy's own (`default`, `plan`, `accept-edits`, `auto`) and `full-access`, the default, in which Paseo says yes to each request | `full-access` only: skipping the requests is how the CLI was started. Any other mode is refused |
+| Questions | Question cards (`elicitation`) | None: agy asks in its reply |
+| Text | `assistant_message` deltas, `messageId` agy's step | Same |
+| Tools | `tool_call`, with details read from agy's own tool names | The same details, under agy's name for the tool; an MCP call is named `mcp__<server>__<tool>`. An `edit` has the text replaced and its replacement, where agy's diff has the whole file twice. A subagent's own calls, which agy relays, are left out, as in Paseo |
+| Agent tools (MCP) | Paseo's server, in `mcpServers` | Burrow's, the same way ([Agent tools](#agent-tools-mcp)) |
+| System prompt | Appended to agy's own (`_meta.antigravity.systemPrompt`) | Same |
+| Interrupt | `session/cancel`; `turn_canceled` | Same. The CLI runs on, so the next prompt does not wait for a new one |
+| Resuming | `session/load` | `session/resume`, which replays nothing, then `session/load` if that fails. If both fail the prompt fails with the reason; the agent never carries on in a new, empty conversation |
+| Persistence | `sessionId` is agy's id. The `plugin:{"version":1,"data":{"conversationId":"…"}}` of before 0.17.0 is still read | The `plugin:` form is still written, and both are read, so agents made before carry on and an older Burrow can open newer ones |
+| An internal error, which agy tells as text in a turn that ends well | Fails the turn | Same |
+| Usage | Per turn, on `turn_completed`; the context meter from `usage_update` | Same, summed over the messages that joined the turn |
 | Turn ids | A UUID per turn | `foreground-turn-N`, as for Claude. Clients treat turn ids as opaque |
-| After a daemon restart | The timeline becomes the provider's history. agy replays nothing, so that is only the new notice | The timeline is kept, and the new notice is appended |
-| Images | Saved as private files, named on `Attached image: <path>` lines | Same |
-| `agy` not signed in | Opening the session fails, so the create fails | The agent is created and its first prompt fails with Paseo's sign-in message (0.12's rule for a failed first prompt) |
-| A frame it cannot parse | Fails the session | Ignored |
+| `agy` not signed in | Opening the session fails, so the create fails | The agent is created and its first prompt fails with Paseo's sign-in message |
 
-The notice and the mode description keep Paseo's wording, "Paseo starts it with
---dangerously-skip-permissions", so they read the same in every client.
+**How a steer ends a turn.** agy answers the running `session/prompt` with `end_turn` the moment
+another joins it, and goes on under the new one. Burrow takes that answer as word that the message
+was read into the turn, and ends the turn with the last prompt's answer. Ending it with the first
+would send a finish notice for an agent still at work.
 
-**Smoke test.** This ran in WSL on agy 1.4.2 with `gemini-3.8-flash-low`, on a scratch home and a
-loopback port, with `smoke.rs agy` and then `resume`. It used eight model turns over two runs.
-What it covered:
-- a plain answer;
-- a shell command that ran without a prompt and wrote its file, shown as a `shell` tool call;
-- a refused `plan` mode, an accepted `full-access`, and a model change to
-  `gemini-3.8-flash-medium`, which restarted the CLI on the same conversation;
-- an interrupted turn, ending in `turn_canceled`;
-- a daemon restart with the same epoch, then a turn that remembered the first answer.
-
-No `agy` process was left running afterwards.
-
-The two recorded transcripts are replay fixtures. No Paseo daemon was run for comparison; the
-table above comes from reading Paseo's sources.
+**Live test.** On agy 1.5.32 and 1.6.0 with a Gemini 4 Neon model, `agy acp` by itself: two
+messages during a command, one during a long reply, one as the turn ended, one with a background
+command open, and a stop just after one. Then on 1.5.32 through a throwaway Burrow: an agent made by the
+build before, carrying on with its memory; an agent steering another with `send_agent_prompt`,
+which skipped the rest of its commands; a stop during a command, which ended the command, and a
+turn after it.
 
 ## Cursor (ACP)
 
@@ -1387,14 +1426,14 @@ them, on purpose:
   Paseo's format, and `import-paseo` brings Paseo's over. `--push-url` sends elsewhere and
   `--no-push` sends none. Terminals' attention, which Paseo also pushes, is not sent: Burrow
   does not track terminal activity.
-- **Not offered yet:** ACP agents other than Cursor, OpenCode and Gemini, checking out
+- **Not offered yet:** ACP agents other than Cursor, OpenCode, Gemini and Antigravity, checking out
   change requests and
   forge search ([above](#projects-and-workspaces)), `list_commands` content, search in the agent
   history list (it lists every agent, unfiltered), rewind and fork, commit, branch and
   pull-request diffs, file editing, voice, connected hosts and relay pairing.
-- **Antigravity:** the differences in [the table above](#antigravity): no `usage_updated`,
-  Burrow turn ids, and no `isUnattended` on its mode. Antigravity's child conversations show only
-  as `sub_agent` tool calls, as in Paseo.
+- **Antigravity:** the differences in [the table above](#antigravity): one mode, Burrow turn ids,
+  and no question cards. Antigravity's child conversations show only as `sub_agent` tool calls, as
+  in Paseo 0.21.5.
 - **Mode name.** Claude Code 2.1.303 no longer lists `default` as a `--permission-mode` choice.
   Burrow leaves the flag out for `default`. At runtime it falls back to `manual` if the CLI
   refuses `default`; Paseo 0.12 still sends `default`, and the CLI accepted it in testing.

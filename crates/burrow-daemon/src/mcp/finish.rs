@@ -17,7 +17,9 @@
 //! `finished` with the reply, at once, naming the work still pending, and
 //! the watch follows the child until it settles, or 24 hours pass. A turn
 //! the child reported itself (it messaged its caller and started no tool
-//! since, #11583) is not told. A turn that ends while a newer prompt of the
+//! since, #11583) is not told. A prompt its child was archived or deleted
+//! before getting is told as such, on its own, whatever else of the pair is
+//! watched (#13284). A turn that ends while a newer prompt of the
 //! pair waits to be dispatched is decided only once that prompt is: if it
 //! is dispatched, its watch tells what comes next instead.
 //!
@@ -40,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use burrow_protocol::directory::{AgentSnapshot, AgentStatus};
-use burrow_protocol::notices::{self, Body, Decision, Notice, Reason, Work};
+use burrow_protocol::notices::{self, Body, Closure, Decision, Notice, Reason, Seen, Work};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -74,6 +76,10 @@ pub struct Record {
     /// The prompt whose dispatch accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// The child was archived or deleted before it got that prompt: the
+    /// caller is still to be told so, after a restart too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered_reason: Option<Closure>,
 }
 
 /// A saved subscription of any of Burrow's forms: 0.2's (with a `turnId`,
@@ -94,6 +100,8 @@ struct SavedRecord {
     #[serde(default)]
     message_id: Option<String>,
     #[serde(default)]
+    undelivered_reason: Option<Closure>,
+    #[serde(default)]
     messages: Vec<String>,
 }
 
@@ -110,6 +118,7 @@ impl SavedRecord {
             require_parent_ownership: self.require_parent_ownership,
             following_since: self.following_since.clone(),
             message_id,
+            undelivered_reason: self.undelivered_reason,
         };
         if self.message_id.is_some() || self.messages.len() <= 1 {
             let message_id = (self.message_id.clone()).or(self.messages.first().cloned());
@@ -204,8 +213,6 @@ struct Watch {
     records: Vec<Record>,
     /// Its prompt is not dispatched yet.
     pending: bool,
-    /// Accepted (true) or rejected (false), once decided.
-    decided: Option<bool>,
     /// The watches of its key it replaces once accepted.
     predecessors: Vec<u64>,
     /// The child is on another host: the Reef follows it.
@@ -214,8 +221,14 @@ struct Watch {
     /// (Paseo opens the observation as it decides; Codex's M6b review 6,
     /// Gemini's 7). None: from when it starts observing.
     from: Option<u64>,
-    /// Something outside the child's own happenings may have settled it.
-    recheck: bool,
+}
+
+impl Watch {
+    /// Its prompt never got to the child: it only tells that, and nothing
+    /// of the pair's takes its place.
+    fn undelivered(&self) -> bool {
+        (self.records.iter()).any(|r| r.undelivered_reason.is_some())
+    }
 }
 
 #[derive(Default)]
@@ -262,7 +275,8 @@ impl State {
 pub struct Finish {
     store: Store,
     state: Mutex<State>,
-    /// Moves when a watch is decided, stopped, or asked to look again.
+    /// Moves when a watch is decided or ends: every other looks again, as it
+    /// may be what its child waited on.
     changed: watch::Sender<u64>,
     /// The routed notices being told, by caller and notice id: the request
     /// of the Reef's that waits for each (a number), and the last number
@@ -377,7 +391,10 @@ impl Finish {
     }
 
     /// Stops the watch `serial`: it goes, its task ends.
-    fn stop(&self, state: &mut State, serial: u64) {
+    fn stop(&self, daemon: &Daemon, state: &mut State, serial: u64) {
+        if let Some(watch) = state.watch(serial) {
+            daemon.waiting.changed(&watch.key.0);
+        }
         state.watches.retain(|w| w.serial != serial);
     }
 }
@@ -408,6 +425,7 @@ pub fn register(
         require_parent_ownership: require_parent_ownership.then_some(true),
         following_since: None,
         message_id: message_id.map(str::to_string),
+        undelivered_reason: None,
     };
     let registration = {
         let mut state = finish.lock();
@@ -463,16 +481,15 @@ fn attach(daemon: &Arc<Daemon>, state: &mut State, records: Vec<Record>, pending
     let serial = state.next;
     let key = key_of(&records[0]);
     let remote = key.2.is_some();
+    daemon.waiting.changed(&key.0);
     state.watches.push(Watch {
         serial,
         key,
         records,
         pending,
-        decided: (!pending).then_some(true),
         predecessors: Vec::new(),
         remote,
         from: None,
-        recheck: false,
     });
     if !remote {
         tokio::spawn(run(daemon.clone(), serial));
@@ -506,13 +523,15 @@ impl Registration {
             return;
         }
         watch.pending = false;
-        watch.decided = Some(true);
         watch.from = from;
         let predecessors = std::mem::take(&mut watch.predecessors);
         for serial in predecessors {
+            if state.watch(serial).is_some_and(Watch::undelivered) {
+                continue;
+            }
             let ids = Finish::ids(&state, serial);
             state.routes_ended(serial);
-            finish.stop(&mut state, serial);
+            finish.stop(daemon, &mut state, serial);
             finish.remove_or_log(&mut state, &ids);
         }
         drop(state);
@@ -549,7 +568,7 @@ impl Registration {
         let end = |state: &mut State, serial: u64| {
             let ids = Finish::ids(state, serial);
             state.routes_ended(serial);
-            finish.stop(state, serial);
+            finish.stop(daemon, state, serial);
             finish.remove_or_log(state, &ids);
         };
         if !followed {
@@ -593,7 +612,6 @@ impl Registration {
         // at once never both stand (Codex's M7b review 9).
         if let Some(watch) = state.watch_mut(self.0) {
             watch.pending = false;
-            watch.decided = Some(true);
             watch.from = None;
         }
         for serial in others {
@@ -601,6 +619,8 @@ impl Registration {
         }
         drop(state);
         finish.bump();
+        // Routes still unanswered share one key, so its agent counted once.
+        daemon.waiting.changed(caller);
         if let Err(err) = saved {
             warn!(%err, "a remote subscription's agent is not saved; trying again");
             let (daemon, serial) = (daemon.clone(), self.0);
@@ -616,11 +636,9 @@ impl Registration {
     }
 
     /// The prompt was not dispatched (refused, withdrawn, or it failed):
-    /// the watch goes, and its key's earlier ones stay. Who watches the
-    /// caller looks again: it may wait on nothing now (Paseo's withdrawal,
-    /// `index.ts:549-563`; Codex's M6b review 23, Gemini's 5). It goes from
-    /// the file first, and only then from memory; a write that fails is
-    /// tried again until it is saved (Codex's M6c review 19).
+    /// the watch goes, and its key's earlier ones stay. It goes from the
+    /// file first, and only then from memory; a write that fails is tried
+    /// again until it is saved (Codex's M6c review 19).
     pub fn reject(&self, daemon: &Arc<Daemon>) {
         let Err(error) = reject_now(daemon, self.0) else {
             return;
@@ -648,8 +666,12 @@ impl Registration {
     pub fn accept_on_dispatch(self, daemon: &Arc<Daemon>, child: &str, message_id: &str) {
         let (daemon, child, message_id) =
             (daemon.clone(), child.to_string(), message_id.to_string());
+        // Taken now: a child deleted before the task runs would give it a
+        // new cell, which knows of no prompt.
+        let mut follow = Follow::from_now(&daemon, &child);
         tokio::spawn(async move {
-            let mut follow = Follow::from_now(&daemon, &child);
+            // For tests: the prompt was sent, and nobody looked at it yet.
+            daemon.pause("prompt-watch");
             let mut changed = daemon.finish.changed.subscribe();
             loop {
                 if daemon.finish.lock().watch(self.0).is_none() {
@@ -671,8 +693,16 @@ impl Registration {
                         return self.accept(&daemon);
                     }
                     PromptAt::Ended { .. } => return self.reject(&daemon),
+                    PromptAt::Cleared(closure) => {
+                        // For tests: only whoever cleared it has said so yet.
+                        daemon.pause("prompt-cleared");
+                        follow.queue_saved().await;
+                        return undelivered(&daemon, self.0, &message_id, closure);
+                    }
+                    // Deleted before this looked, and what became of the
+                    // prompt with it: the watch tells the child is gone.
                     PromptAt::Unknown if observe::snapshot(&daemon, &child).is_none() => {
-                        return self.reject(&daemon);
+                        return self.accept(&daemon);
                     }
                     PromptAt::Bound { .. } | PromptAt::Waiting | PromptAt::Unknown => {}
                 }
@@ -689,13 +719,12 @@ impl Registration {
 fn reject_now(daemon: &Daemon, serial: u64) -> Result<(), String> {
     let finish = &daemon.finish;
     let mut state = finish.lock();
-    let Some(caller) = state.watch(serial).map(|w| w.key.0.clone()) else {
+    if state.watch(serial).is_none_or(Watch::undelivered) {
         return Ok(());
-    };
+    }
     let ids = Finish::ids(&state, serial);
     finish.remove(&mut state, &ids)?;
-    finish.stop(&mut state, serial);
-    recheck_watchers_of(&mut state, &caller);
+    finish.stop(daemon, &mut state, serial);
     drop(state);
     finish.bump();
     Ok(())
@@ -727,20 +756,9 @@ fn resave(daemon: &Daemon, serial: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks the watchers of `agent` (as a child) to look again: something it
-/// waited on went.
-fn recheck_watchers_of(state: &mut State, agent: &str) {
-    for watcher in &mut state.watches {
-        if watcher.key.1 == agent && !watcher.remote {
-            watcher.recheck = true;
-        }
-    }
-}
-
 /// The message `message_id` was withdrawn from its recipient's queue: the
 /// subscriptions waiting on it go, from the file first, before the
-/// withdrawal is answered; a watch left with none stops, and who watches
-/// its caller looks again (Paseo's `withdraw`, `index.ts:549-564`, awaited
+/// withdrawal is answered; a watch left with none stops (Paseo's `withdraw`, `index.ts:549-564`, awaited
 /// by the withdrawal, `delivery.ts:1438`; Codex's M6b review 16, Gemini's
 /// 12).
 pub fn withdrawn(daemon: &Daemon, message_id: &str) -> Result<(), String> {
@@ -759,12 +777,11 @@ pub fn withdrawn(daemon: &Daemon, message_id: &str) -> Result<(), String> {
         let before = watch.records.len();
         watch.records.retain(|r| !ids.contains(&r.id));
         if watch.records.len() != before && watch.records.is_empty() {
-            emptied.push((watch.serial, watch.key.0.clone()));
+            emptied.push(watch.serial);
         }
     }
-    for (serial, caller) in emptied {
-        finish.stop(&mut state, serial);
-        recheck_watchers_of(&mut state, &caller);
+    for serial in emptied {
+        finish.stop(daemon, &mut state, serial);
     }
     drop(state);
     finish.bump();
@@ -787,12 +804,66 @@ pub fn withdrawn_later(daemon: &Arc<Daemon>, message_id: &str) {
     });
 }
 
+/// An agent was archived or deleted with the prompts `message_ids` in its
+/// queue: the subscriptions waiting on them tell their callers so
+/// (`recipientClosed`, `index.ts:676-722` at v0.21.4). Called once the queue
+/// is saved without them, or a start could still send one told as lost;
+/// saved before the archive or the delete is answered.
+pub fn recipient_closed(daemon: &Daemon, message_ids: &[String], closure: Closure) {
+    let of = |record: &Record| (record.message_id.clone()).filter(|id| message_ids.contains(id));
+    let waiting: Vec<(u64, String)> = (daemon.finish.lock().watches.iter())
+        .filter(|w| !w.remote)
+        .filter_map(|w| Some((w.serial, w.records.iter().find_map(of)?)))
+        .collect();
+    for (serial, message_id) in waiting {
+        undelivered(daemon, serial, &message_id, closure);
+    }
+}
+
+/// The prompt `message_id` of the pending watch `serial` never got to its
+/// child: the watch is to tell that. It does even when that cannot be
+/// saved; only a restart before then would lose it.
+fn undelivered(daemon: &Daemon, serial: u64, message_id: &str, closure: Closure) {
+    let finish = &daemon.finish;
+    let mut state = finish.lock();
+    let Some(watch) = state.watch_mut(serial).filter(|w| w.pending) else {
+        return;
+    };
+    watch.pending = false;
+    for record in &mut watch.records {
+        record.undelivered_reason = Some(closure);
+        // A creation's names none.
+        (record.message_id).get_or_insert_with(|| message_id.to_string());
+    }
+    let mine = watch.records.clone();
+    for record in &mut state.records {
+        if let Some(now) = mine.iter().find(|r| r.id == record.id) {
+            *record = now.clone();
+        }
+    }
+    if let Err(error) = finish.store.write(&state.records) {
+        warn!(message_id, %error, "an undelivered prompt's subscription is not saved; telling it anyway");
+    }
+    drop(state);
+    finish.bump();
+}
+
 /// Whether `agent` waits on a subscription of its own, being registered,
 /// observed or told: its CLI is kept through an idle release, to hear it
 /// (`hasPendingForCaller`, `index.ts:514-516`, `bootstrap.ts:1641-1646`;
 /// Codex's M6b review 29).
 pub fn protects(daemon: &Daemon, agent: &str) -> bool {
     (daemon.finish.lock().watches.iter()).any(|w| w.key.0 == agent)
+}
+
+/// How many agents, on any host, `agent` is to be told of (`awaitedCount`,
+/// `index.ts:149-157` at v0.21.4).
+pub fn awaited(daemon: &Daemon, agent: &str) -> usize {
+    (daemon.finish.lock().watches.iter())
+        .filter(|w| w.key.0 == agent)
+        .map(|w| &w.key)
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// The child messaged its caller itself, the message saved: kept among the
@@ -810,7 +881,20 @@ pub fn reported(daemon: &Daemon, caller: &str, child: &str) {
 pub fn resume(daemon: &Arc<Daemon>) {
     let finish = &daemon.finish;
     let mut groups: Vec<(Key, Vec<Record>)> = Vec::new();
-    for record in finish.records() {
+    let saved = finish.records();
+    let records: Vec<Record> = (saved.iter())
+        .map(|record| clear_at_start(daemon, record.clone()))
+        .collect();
+    if records != saved {
+        // The child may be running again by the next start, and a look then
+        // would not find this out.
+        let mut state = finish.lock();
+        if let Err(error) = finish.store.write(&records) {
+            warn!(%error, "what a stop cleared is not saved as such");
+        }
+        state.records = records.clone();
+    }
+    for record in records {
         let key = key_of(&record);
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, records)) => records.push(record),
@@ -829,6 +913,8 @@ pub fn resume(daemon: &Arc<Daemon>) {
             finish.remove_or_log(&mut finish.lock(), &ids);
             continue;
         }
+        let (cleared, records): (Vec<Record>, Vec<Record>) =
+            (records.into_iter()).partition(|r| r.undelivered_reason.is_some());
         let (queued, accepted): (Vec<Record>, Vec<Record>) = records.into_iter().partition(|r| {
             r.server_id.is_none()
                 && r.message_id.as_deref().is_some_and(|m| {
@@ -836,17 +922,44 @@ pub fn resume(daemon: &Arc<Daemon>) {
                 })
         });
         let mut state = finish.lock();
+        for record in cleared {
+            attach(daemon, &mut state, vec![record], false);
+        }
         if !accepted.is_empty() {
             attach(daemon, &mut state, accepted, false);
         }
-        for record in queued {
-            let (child, message) = (record.child_agent_id.clone(), record.message_id.clone());
-            let registration = attach_pending(daemon, &mut state, record);
+        let queued: Vec<_> = (queued.into_iter())
+            .map(|record| {
+                let (child, message) = (record.child_agent_id.clone(), record.message_id.clone());
+                (attach_pending(daemon, &mut state, record), child, message)
+            })
+            .collect();
+        // Let go of first: following a child takes the agents' registry.
+        drop(state);
+        for (registration, child, message) in queued {
             if let Some(message) = message {
                 registration.accept_on_dispatch(daemon, &child, &message);
             }
         }
     }
+}
+
+/// `record` as a start finds it: one whose prompt is neither in its archived
+/// child's queue nor in its timeline was cleared as Burrow stopped, before
+/// that was saved. A deleted child has no timeline left to say whether the
+/// prompt ever got there.
+fn clear_at_start(daemon: &Daemon, mut record: Record) -> Record {
+    let child = &record.child_agent_id;
+    let cleared = record.undelivered_reason.is_none()
+        && record.server_id.is_none()
+        && record.following_since.is_none()
+        && daemon.read(|store| store.archived.contains_key(child))
+        && (record.message_id.as_deref())
+            .is_some_and(|m| observe::prompt_at(daemon, child, m) == PromptAt::Unknown);
+    if cleared {
+        record.undelivered_reason = Some(Closure::Archived);
+    }
+    record
 }
 
 /// What one look at the child brought.
@@ -864,8 +977,10 @@ struct Outcome {
     last_message: Option<String>,
     /// Its background work changed with no turn ending.
     work_changed: bool,
-    /// The turn's own report state, when its end carried one.
-    reported: Option<bool>,
+    /// The child had told its caller itself by then, and done no more.
+    reported: bool,
+    /// The turn completed with nothing but finish notices in it.
+    notice_only: bool,
     /// The permission requests asked.
     requests: Vec<Value>,
 }
@@ -889,6 +1004,15 @@ impl Outcome {
             return Reason::WasCanceled;
         }
         Reason::Finished
+    }
+
+    fn seen(&self) -> Seen {
+        Seen {
+            reason: self.reason(),
+            work_changed: self.work_changed,
+            reported: self.reported,
+            notice_only: self.notice_only,
+        }
     }
 
     /// The child asking `requests`: its status is `permission`, whatever its
@@ -921,7 +1045,8 @@ impl Outcome {
             canceled: false,
             last_message: observe::reply_of(daemon, child, None),
             work_changed: false,
-            reported: None,
+            reported: false,
+            notice_only: false,
             requests: Vec::new(),
         }
     }
@@ -1035,10 +1160,22 @@ impl Observation {
         }
     }
 
-    /// Reads what happened to the child since.
-    fn read(&mut self, daemon: &Daemon) {
-        let (happened, missed) = self.follow.read();
+    /// Reads what happened to the child since; whether it runs a turn now.
+    /// Read together: a turn that ended is seen as its end, never only as a
+    /// child that is idle.
+    fn read(&mut self, daemon: &Daemon) -> bool {
+        let (child, follow) = (&self.child, &mut self.follow);
+        let (running, (happened, missed)) = observe::under_run(daemon, child, || {
+            let running = observe::snapshot(daemon, child).is_some_and(|a| observe::busy(&a));
+            (running, follow.read())
+        });
         self.absorb(daemon, happened, missed);
+        running
+    }
+
+    /// Whether the child runs no turn and nothing about it is left to tell.
+    fn quiet(&mut self, daemon: &Daemon) -> bool {
+        !self.read(daemon) && self.terminal.is_none() && self.permissions.is_empty()
     }
 
     fn absorb(&mut self, daemon: &Daemon, happened: Vec<(u64, Happened)>, missed: bool) {
@@ -1058,11 +1195,18 @@ impl Observation {
                 self.push(outcome);
             }
             if !ended && !snapshot.as_ref().is_some_and(observe::busy) {
-                let mut outcome = Outcome::of(daemon, &self.child, snapshot);
-                outcome.reported = Some(self.tracker.is_reported());
+                let outcome = self.idle(daemon, snapshot);
                 self.push(outcome);
             }
         }
+    }
+
+    /// The child as it is, no turn's end having said so.
+    fn idle(&mut self, daemon: &Daemon, snapshot: Option<AgentSnapshot>) -> Outcome {
+        let mut outcome = Outcome::of(daemon, &self.child, snapshot);
+        outcome.reported = self.tracker.is_reported();
+        self.tracker.turn_completed();
+        outcome
     }
 
     /// Takes in one happening; whether it was an end the watch tells.
@@ -1098,14 +1242,19 @@ impl Observation {
                 if snapshot.as_ref().is_some_and(idle) {
                     let mut outcome = Outcome::of(daemon, &child, snapshot);
                     outcome.work_changed = true;
-                    outcome.reported = Some(self.tracker.is_reported());
+                    outcome.reported = self.tracker.is_reported();
                     self.push(outcome);
                 }
             }
             // A turn that another took the place of left the agent running:
             // it has not ended (`isTerminal`; Codex's M6c review 15).
             Happened::TurnEnded { running: true, .. } => return false,
-            Happened::TurnEnded { outcome, upto, .. } => {
+            Happened::TurnEnded {
+                outcome,
+                upto,
+                notice_only,
+                ..
+            } => {
                 let mut ended = Outcome::of(daemon, &child, now());
                 // The reply as the turn left it, not one a later turn
                 // began since (`assistant-message.ts`; Codex's M6b
@@ -1128,7 +1277,8 @@ impl Observation {
                     TurnOutcome::Completed { .. } => {
                         ended.error = false;
                         ended.closed = false;
-                        ended.reported = Some(self.tracker.is_reported());
+                        ended.reported = self.tracker.is_reported();
+                        ended.notice_only = notice_only;
                         self.tracker.turn_completed();
                     }
                     // As the failure left the child, erroring: a close read
@@ -1198,8 +1348,7 @@ impl Observation {
         if self.ended || observe::busy(&agent) {
             return;
         }
-        let mut outcome = Outcome::of(daemon, &self.child, snapshot);
-        outcome.reported = Some(self.tracker.is_reported());
+        let outcome = self.idle(daemon, snapshot);
         self.push(outcome);
     }
 
@@ -1228,6 +1377,9 @@ enum Next {
     Outcome(Box<Outcome>),
     /// The follow limit passed while the child still had work pending.
     FollowLimit,
+    /// The prompt never got to the child, which is not looked at: it may be
+    /// running again by now, for others.
+    Undelivered,
     /// The watch was stopped.
     Stopped,
 }
@@ -1238,10 +1390,10 @@ async fn run(daemon: Arc<Daemon>, serial: u64) {
     let mut changed = finish.changed.subscribe();
     // Until its prompt's dispatch decides it.
     loop {
-        match finish.lock().watch(serial).map(|w| w.decided) {
-            None | Some(Some(false)) => return,
-            Some(Some(true)) => break,
-            Some(None) => {}
+        match finish.lock().watch(serial).map(|w| w.pending) {
+            None => return,
+            Some(false) => break,
+            Some(true) => {}
         }
         if changed.changed().await.is_err() {
             return;
@@ -1260,27 +1412,37 @@ async fn run(daemon: Arc<Daemon>, serial: u64) {
     };
     let child = record.child_agent_id.clone();
     let pair = (record.caller_agent_id.as_str(), child.as_str());
-    // For tests: accepted, and not yet observing.
-    daemon.pause("watch-opening");
-    let mut observation = Observation::open(&daemon, pair, from);
+    let mut observation: Option<Observation> = None;
     let mut following = since;
     let mut latest: Option<Outcome> = None;
     let mut told: HashSet<String> = HashSet::new();
     let mut retries = 0u32;
-    // One outcome and how far it got: a retry resumes it.
-    let mut current: Option<(Next, Option<Decision>, bool)> = None;
+    // One outcome, and what it means once decided: a retry resumes it.
+    let mut current: Option<(Next, Option<Decision>)> = record.undelivered_reason.map(|closure| {
+        let told = Decision {
+            notice: Some(Notice::plain(closure.reason())),
+            follow: false,
+            done: true,
+        };
+        (Next::Undelivered, Some(told))
+    });
     loop {
         if finish.lock().watch(serial).is_none() {
             return;
         }
         if !active(&daemon, &record.caller_agent_id) {
-            return ended(&daemon, serial, false).await;
+            return ended(&daemon, serial).await;
         }
         if current.is_none() {
+            let observation = observation.get_or_insert_with(|| {
+                // For tests: accepted, and not yet observing.
+                daemon.pause("watch-opening");
+                Observation::open(&daemon, pair, from)
+            });
             let next = next(
                 &daemon,
                 serial,
-                &mut observation,
+                observation,
                 following.as_deref(),
                 &latest,
                 &mut changed,
@@ -1289,45 +1451,47 @@ async fn run(daemon: Arc<Daemon>, serial: u64) {
             if matches!(next, Next::Stopped) {
                 return;
             }
-            current = Some((next, None, false));
+            current = Some((next, None));
         }
-        let Some((next, decision, sent)) = current.as_mut() else {
+        let Some((next, decision)) = current.as_mut() else {
             continue;
         };
         if decision.is_none() {
             let permission = matches!(next, Next::Outcome(o) if o.permission);
             let pending = (finish.lock().watch(serial)).is_some_and(|w| w.pending);
-            if (!permission || pending) && !decisions(&daemon, serial, &mut changed).await {
-                return;
+            if !permission || pending {
+                if matches!(next, Next::Outcome(o) if o.work_changed) {
+                    // For tests: it may have settled, and that is not decided.
+                    daemon.pause("watch-settling");
+                }
+                if !decisions(&daemon, serial, &mut changed).await {
+                    return;
+                }
             }
             let outcome = match next {
                 Next::Outcome(outcome) => Some(&**outcome),
                 _ => None,
             };
             if suppressed(&daemon, &record, outcome) {
-                return ended(&daemon, serial, false).await;
+                return ended(&daemon, serial).await;
             }
             let decided = match next {
                 Next::FollowLimit => notices::at_follow_limit(),
                 Next::Outcome(outcome) => {
-                    let reason = outcome.reason();
-                    latest = Some((**outcome).clone());
-                    let reported = outcome
-                        .reported
-                        .unwrap_or_else(|| observation.tracker.is_reported());
-                    if reason == Reason::Finished && !outcome.work_changed {
-                        observation.tracker.turn_completed();
-                    }
                     let pending = pending_work(&daemon, &child);
-                    notices::decide(
-                        reason,
-                        outcome.work_changed,
-                        following.is_some(),
-                        reported,
-                        &pending,
-                    )
+                    // That the child settled is true only if nothing happened
+                    // to it since, a turn that failed least of all. Looked for
+                    // once its work is read, as in [`next`].
+                    if outcome.work_changed
+                        && observation.as_mut().is_some_and(|o| !o.quiet(&daemon))
+                    {
+                        current = None;
+                        continue;
+                    }
+                    latest = Some((**outcome).clone());
+                    notices::decide(outcome.seen(), following.is_some(), &pending)
                 }
-                Next::Stopped => return,
+                Next::Undelivered | Next::Stopped => return,
             };
             // Following is saved before it is told, as Paseo's `follow`
             // commits it first: a failure decides again (Codex's M6b
@@ -1349,27 +1513,25 @@ async fn run(daemon: Arc<Daemon>, serial: u64) {
         let Some(decided) = decision.clone() else {
             continue;
         };
-        if let (Some(notice), false) = (&decided.notice, *sent) {
+        if let Some(notice) = &decided.notice {
             let result = match next {
                 Next::Outcome(outcome) => Some(&**outcome),
                 _ => latest.as_ref(),
             };
-            match deliver(&daemon, serial, &record, notice, result, &mut told).await {
-                Ok(()) => *sent = true,
-                Err(error) => {
-                    if finish.lock().watch(serial).is_none() {
-                        return;
-                    }
-                    warn!(caller = record.caller_agent_id, child, %error,
-                          "retrying a finish notice");
-                    tokio::time::sleep(retry_delay(retries)).await;
-                    retries += 1;
-                    continue;
+            let sent = deliver(&daemon, serial, &record, notice, result, &mut told).await;
+            if let Err(error) = sent {
+                if finish.lock().watch(serial).is_none() {
+                    return;
                 }
+                warn!(caller = record.caller_agent_id, child, %error,
+                      "retrying a finish notice");
+                tokio::time::sleep(retry_delay(retries)).await;
+                retries += 1;
+                continue;
             }
         }
         if decided.done {
-            return ended(&daemon, serial, decided.notice.is_some()).await;
+            return ended(&daemon, serial).await;
         }
         current = None;
         retries = 0;
@@ -1387,8 +1549,11 @@ fn active(daemon: &Daemon, agent: &str) -> bool {
     daemon.read(|store| store.agents.get(agent).is_some())
 }
 
-/// Waits for the watch's next outcome: the child's, the follow limit, or
-/// a look again asked from outside (`following.next`, `following.ts:76-101`).
+/// Waits for the watch's next outcome: the child's, the follow limit, or a
+/// followed child having settled with no turn of its own to say so
+/// (`following.next`, `following.ts:76-101`). Paseo has whatever may settle
+/// one ask its watches to look again (`recheck`); here each looks whenever
+/// anything changed, so nothing has to know whom to ask.
 async fn next(
     daemon: &Arc<Daemon>,
     serial: u64,
@@ -1404,25 +1569,28 @@ async fn next(
         tokio::time::Instant::now() + Duration::from_millis(left as u64)
     });
     loop {
-        {
-            let mut state = daemon.finish.lock();
-            let Some(watch) = state.watch_mut(serial) else {
-                return Next::Stopped;
-            };
-            // A look again: the child's last idle outcome, decided again.
-            if std::mem::take(&mut watch.recheck)
-                && following.is_some()
-                && let Some(latest) = latest.as_ref().filter(|l| !l.error && !l.permission)
-            {
-                let mut again = latest.clone();
-                again.work_changed = true;
-                return Next::Outcome(Box::new(again));
-            }
+        if daemon.finish.lock().watch(serial).is_none() {
+            return Next::Stopped;
         }
-        observation.read(daemon);
+        // Looked at before its happenings are read: whatever took the last
+        // of its work (a turn's end, its CLI's close) is among them then,
+        // and comes first.
+        let nothing_left =
+            following.is_some() && pending_work(daemon, &observation.child).is_empty();
+        let running = observation.read(daemon);
         observation.initial(daemon);
         if let Some(outcome) = observation.take() {
             return Next::Outcome(Box::new(outcome));
+        }
+        // A turn that runs decides it by its end instead, a turn of notices
+        // too, which `pending_work` does not count.
+        if nothing_left
+            && !running
+            && let Some(latest) = latest.as_ref().filter(|l| !l.error && !l.permission)
+        {
+            let mut settled = latest.clone();
+            settled.work_changed = true;
+            return Next::Outcome(Box::new(settled));
         }
         let far = tokio::time::Instant::now() + Duration::from_secs(24 * 3600);
         tokio::select! {
@@ -1502,22 +1670,14 @@ fn follow(daemon: &Daemon, serial: u64) -> Result<String, String> {
     Ok(since)
 }
 
-/// Ends the watch: its subscriptions go, from the file first; one that
-/// told nothing asks its caller's own watchers to look again (`end`,
-/// `recheckCallerOf`, `index.ts:183-193`, `:442-447`). An error leaves it.
-fn end(daemon: &Daemon, serial: u64, notified: bool) -> Result<(), String> {
+/// Ends the watch: its subscriptions go, from the file first (`end`,
+/// `index.ts:442-447`). An error leaves it.
+fn end(daemon: &Daemon, serial: u64) -> Result<(), String> {
     let finish = &daemon.finish;
     let mut state = finish.lock();
-    let Some(watch) = state.watch(serial) else {
-        return Ok(());
-    };
-    let caller = watch.key.0.clone();
     let ids = Finish::ids(&state, serial);
     finish.remove(&mut state, &ids)?;
-    finish.stop(&mut state, serial);
-    if !notified {
-        recheck_watchers_of(&mut state, &caller);
-    }
+    finish.stop(daemon, &mut state, serial);
     drop(state);
     finish.bump();
     Ok(())
@@ -1525,9 +1685,9 @@ fn end(daemon: &Daemon, serial: u64, notified: bool) -> Result<(), String> {
 
 /// [`end`], tried again until its subscriptions are gone from the file, as
 /// Paseo's watch retries only the commit (`index.ts:483-484`).
-async fn ended(daemon: &Daemon, serial: u64, notified: bool) {
+async fn ended(daemon: &Daemon, serial: u64) {
     let mut attempt = 0;
-    while let Err(error) = end(daemon, serial, notified) {
+    while let Err(error) = end(daemon, serial) {
         warn!(%error, "a finished subscription is still saved; trying again");
         tokio::time::sleep(retry_delay(attempt)).await;
         attempt += 1;
@@ -1565,12 +1725,9 @@ fn awaits_delegates(daemon: &Daemon, agent: &str, chain: &mut HashSet<String>) -
         if chain.contains(delegate) {
             return false;
         }
-        if !observe::pending_work(daemon, delegate).is_empty()
+        !observe::pending_work(daemon, delegate).is_empty()
             || delegations(daemon, delegate).is_empty()
-        {
-            return true;
-        }
-        awaits_delegates(daemon, delegate, chain)
+            || awaits_delegates(daemon, delegate, chain)
     })
 }
 
@@ -1626,6 +1783,7 @@ async fn deliver(
             title: &title,
             last_message: result.and_then(|r| r.last_message.as_deref()),
             permission: request.as_ref(),
+            undelivered: (record.undelivered_reason).and(record.message_id.as_deref()),
         }
         .text(notice);
         let event = notice.reason.event();
@@ -1675,6 +1833,7 @@ fn acknowledged(at: &PromptAt) -> Option<Result<(), String>> {
         | PromptAt::Recorded
         | PromptAt::Ended { error: None } => Some(Ok(())),
         PromptAt::Ended { error: Some(error) } => Some(Err(error.clone())),
+        PromptAt::Cleared(_) => Some(Err("the caller is gone".into())),
         PromptAt::Bound { .. } | PromptAt::Waiting | PromptAt::Unknown => None,
     }
 }
@@ -1706,7 +1865,7 @@ async fn queue(
     match observe::prompt_at(daemon, caller, id) {
         // Withdrawn by the caller's user: told.
         PromptAt::Ended { error: None } => {}
-        PromptAt::Ended { .. } | PromptAt::Unknown => {
+        PromptAt::Ended { .. } | PromptAt::Cleared(_) | PromptAt::Unknown => {
             if !live() {
                 return Err("the watch ended".into());
             }
@@ -1806,6 +1965,7 @@ pub fn routed(daemon: &Arc<Daemon>, message: &Value, late: &crate::agent_request
             title,
             last_message: message["lastMessage"].as_str(),
             permission,
+            undelivered: None,
         }
         .text(&notice);
         // The Reef is answered once the caller's CLI took it up, as a local
@@ -1916,9 +2076,8 @@ fn end_remote(
     finish.remove(&mut state, &ids)?;
     for serial in serials {
         state.routes_ended(serial);
-        finish.stop(&mut state, serial);
+        finish.stop(daemon, &mut state, serial);
     }
-    recheck_watchers_of(&mut state, caller);
     drop(state);
     finish.bump();
     Ok(())
@@ -1994,6 +2153,7 @@ mod tests {
             require_parent_ownership: Some(true),
             following_since: None,
             message_id: Some("m1".into()),
+            undelivered_reason: Some(Closure::Deleted),
         };
         store.write(std::slice::from_ref(&record)).unwrap();
         assert!(!home.join("finish-subscriptions.json.tmp").exists());

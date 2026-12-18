@@ -313,6 +313,10 @@ impl Shell {
                     window,
                     cx,
                 ),
+                FleetEvent::Filtered => {
+                    window.clear_notifications(cx);
+                    window.close_all_dialogs(cx);
+                }
                 FleetEvent::Changed => {}
             },
         )
@@ -356,6 +360,7 @@ impl Shell {
                 .extend(parts.workspace_actions);
             contributed.needs.extend(parts.needs);
             contributed.settings.extend(parts.settings);
+            contributed.toggles.extend(parts.toggles);
             usage_sources.extend(parts.usage);
         }
         core.usage

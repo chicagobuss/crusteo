@@ -20,7 +20,7 @@ A 76-second overview video:
 
 https://github.com/user-attachments/assets/f5af6fcf-6d1e-4ad6-b496-8fcaaa0aaa2d
 
-> **Status: 0.3.0. Early, and moving fast; expect rough edges.** Crusteo is not affiliated
+> **Status: 0.3.1. Early, and moving fast; expect rough edges.** Crusteo is not affiliated
 > with or endorsed by the Paseo project. Everything speaks Paseo's daemon protocol (version 1), so
 > Paseo's own apps and CLI work with Burrow, and Crusteo and Reef work with Paseo's daemons. See
 > [docs/burrow/compatibility.md](docs/burrow/compatibility.md) for exactly which versions were
@@ -115,7 +115,7 @@ pocket:
   Fleet and Lanes cards.
 - **Composer.** Send, **steer** a running turn (Enter), **queue** a message for when the turn ends
   (Ctrl/Cmd+Enter), and **interrupt** (Escape). Mode, model and thinking pickers, slash commands,
-  and pasted screenshots (up to eight images, 20 MB).
+  and images pasted or dropped anywhere on the conversation (up to eight, 20 MB).
 - **Prompt scroll index.** Ticks along the conversation's edge mark each of your prompts; hover to
   preview, click to jump.
 - **Built-in terminals** on the daemon's host, next to your agents.
@@ -286,7 +286,8 @@ Crusteo can be extended in two ways:
   An extension implements `crusteo::extensions::Extension`, and every part is optional: toolbar
   items; commands with default keys (in the command palette, the help panel and the macOS menu
   bar); a panel beside the layout; results for find on the Lanes board; buttons in a workspace's
-  header; items for the Needs-you strip; numbers for the usage gauges; and settings of its own.
+  header; items for the Needs-you strip; numbers for the usage gauges; settings of its own; and
+  a filter that keeps hosts and agents off the screen.
   A toolbar item can add entries to its right-click menu, such as one that opens its settings.
   The module docs in `src/extensions/mod.rs` describe each.
 
@@ -311,7 +312,7 @@ crusteo saves them in `integrations.json` and tells the extension.
 | Ctrl/Cmd+W | Close tab (archives the agent, as in Paseo) |
 | Ctrl/Cmd+N | New workspace |
 | Ctrl/Cmd+L | Focus the composer |
-| Ctrl/Cmd+V | Paste text or attach a clipboard image in the composer |
+| Ctrl/Cmd+V | Paste text, or attach a copied image or image file, in the composer |
 | Ctrl/Cmd+, | Settings, sliding in over the layout |
 | Ctrl+H (⇧⌘H on a Mac) | History, docked at the right, the cursor in its Grep box; again to hide it. Up and Down in Grep move a ring through the agents, Enter opens the ringed one, Esc empties Grep and then closes History |
 | Ctrl/Cmd+Shift+L | Cycle layouts |

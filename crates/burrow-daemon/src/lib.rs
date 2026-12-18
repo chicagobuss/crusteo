@@ -8,6 +8,7 @@
 
 pub mod agent_requests;
 pub mod agents;
+pub mod archive_lists;
 pub mod attachments;
 pub mod auth;
 pub mod checkout_diff;
@@ -24,6 +25,7 @@ pub mod git;
 pub mod handlers;
 pub mod handoff;
 pub mod home;
+pub mod home_lock;
 pub mod ids;
 pub mod import_sessions;
 pub mod labels;
@@ -44,7 +46,9 @@ pub mod store;
 pub mod subscriptions;
 pub mod suggest;
 pub mod suggestions;
+pub mod synced;
 pub mod terminals;
+pub mod text_match;
 pub mod timeline;
 pub mod workspace_requests;
 pub mod worktrees;

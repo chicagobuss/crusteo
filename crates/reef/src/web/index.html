@@ -98,6 +98,7 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
    how fresh it is (--age, set per tile). */
 .mboard .tile { background: linear-gradient(135deg, var(--st) 50%, var(--age, var(--st)) 50%); }
 .tile.s-needs_input { --st: var(--warn); } .tile.s-failed { --st: var(--bad); } .tile.s-running { --st: var(--run); }
+.tile.s-waiting, .mbox.s-waiting { --st: color-mix(in srgb, var(--run) 45%, var(--surface2)); }
 .tile.s-done { --st: color-mix(in srgb, var(--idle) 55%, var(--surface2)); }
 .tile.s-running { animation: pulse 1.6s ease-in-out infinite; }
 /* The agent just left, on coming back out to the whole map. */
@@ -231,6 +232,7 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .row .ask { color: var(--warn); }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--faint); }
 .s-needs_input { background: var(--warn); } .s-failed { background: var(--bad); } .s-running { background: var(--run); }
+.dot.s-waiting { background: none; border: 1.5px dashed var(--run); }
 .empty, .note { color: var(--muted); text-align: center; padding: 24px 0; }
 .more { display: block; margin: 8px auto; }
 
@@ -389,8 +391,9 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .assistant th { background: var(--surface2); font-weight: 600; white-space: nowrap; }
 .assistant pre, .detail pre { background: var(--surface2); border-radius: 8px; padding: 8px; overflow-x: auto;
   font: 12.5px/1.4 var(--mono); white-space: pre; max-width: 100%; }
-/* A thought is prose, not code: wrap it instead of scrolling sideways. */
-.detail.prose pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Wrapped, as a sideways drag belongs to the swipes between views. The half
+   line says there is more below: phones hide the scrollbar. */
+.detail pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden auto; max-height: calc(6.5 * 1.4em + 16px); cursor: text; }
 .assistant code { font: 13px var(--mono); background: var(--surface2); padding: 0 3px; border-radius: 4px; }
 .tool { display: flex; gap: 6px; align-items: baseline; color: var(--muted); font-size: 13px; width: 100%;
   text-align: left; padding: 2px 0; cursor: pointer; border-radius: 4px; }
@@ -423,6 +426,7 @@ select, input, textarea { font: inherit; color: inherit; background: var(--surfa
 .queued .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .field { position: relative; display: flex; align-items: flex-end; background: var(--surface); border: 1px solid var(--border);
   border-radius: 18px; padding: 4px 4px 4px 12px; }
+#convpane.dropping .field { border-color: var(--accent); }
 .field .send, .field .steer { align-self: flex-end; }
 .field textarea { flex: 1; border: none; background: none; padding: 6px 0; resize: none; outline: none; max-height: 40vh;
   line-height: 1.4; min-height: calc(1.4em + 12px); align-self: center; }
@@ -677,13 +681,15 @@ const forms = {};          // ask id -> {selected, other}
 let ws = null, open = null, backoff = 1000, nextReq = 0, hosts = [], settings = {}, tiers = { values: {}, places: [], palette: [] };
 // The conversation last opened: the middle of the views' round (currentAgent).
 let lastAgent = null;
+// Reef's last word on hiding agents: undefined until its first.
+let hiddenAt;
 // The Reef this page talks to: its version and commit, for About.
 let reefInfo = {};
 // Turns the open conversation shows, asked for again on a reconnect, and
 // whether the reader is at its end, so it follows what comes.
 let convTurns = 3, following = true;
 
-const STATES = { needs_input: "Needs input", failed: "Failed", running: "Working", done: "Done" };
+const STATES = { needs_input: "Needs input", failed: "Failed", running: "Working", waiting: "Waiting", done: "Done" };
 // By lane is by tiers, as crusteo's Lanes: each agent's crusteo_t1,
 // crusteo_t2, … together, under bands of the tiers they share.
 const GROUPS = { none: "No groups", state: "By state", host: "By host", label: "By lane", workspace: "By workspace" };
@@ -828,9 +834,19 @@ function signIn(problem) {
   status("");
 }
 
+// Drops all this page holds. Blank first: what it shows stays painted until
+// the new page has loaded.
+function startOver() {
+  document.documentElement.replaceChildren();
+  location.reload();
+}
+
 function receive(m) {
   switch (m.type) {
     case "welcome":
+      // Reef hid agents while this page was away, and it still holds them.
+      if (hiddenAt !== undefined && m.hidden && m.hidden !== hiddenAt) return startOver();
+      hiddenAt = m.hidden || null;
       backoff = 1000; status(""); hosts = m.hosts; settings = m.settings || {}; tiers = m.tiers || tiers;
       reefInfo = m.hub || {};
       // What Find has: whether this Reef offers Ask.
@@ -843,10 +859,14 @@ function receive(m) {
       send({ type: "subscribe", id: "usage", view: "usage" });
       return drawAll();
     case "hosts": hosts = m.hosts; tiers = m.tiers || tiers; fillSelects(); drawChrome(); drawMap(); drawRecent(); if (sheet === "hosts") drawSheet();
-      // Not under a finger that is typing: rebuilding would close the keyboard.
-      if (panel && panel.kind === "create" && !composing()) drawPanel();
+      if (panel && panel.kind === "create") refreshPanel();
       return sheet && !composing() && drawSheet();
     case "settings": settings = m.settings; if (fillSelects()) refilter(); drawChrome(); return drawSheet();
+    case "hidden":
+      if (m.at && m.at !== hiddenAt) return startOver();
+      hiddenAt = m.at;
+      return;
+    case "search": searchOffer = m.search || {}; return drawFind();
     case "notification": return notify(m);
     case "snapshot":
       // One the previous agent's view sent before Reef had the new
@@ -863,11 +883,12 @@ function receive(m) {
         ws.onclose = null; ws.close(); ws = null;
         return signIn(had ? "That token was not accepted. Paste a current one." : null);
       }
+      if (m.id === "conv" && m.code === "not_shown") return closeConv();
       if (m.id) status(m.message);
       return;
     default: return;
   }
-  if (m.id === "conv") { drawConv(); seenWhileOpen(); if (panel && panel.kind === "details") drawPanel(); }
+  if (m.id === "conv") { drawConv(); seenWhileOpen(); if (panel && panel.kind === "details") refreshPanel(); }
   else if (m.id === "map") { drawMap(); drawCounts(); }
   else if (m.id === "usage") drawUsage(); else if (m.id === "recent") drawRecent();
 }
@@ -959,7 +980,7 @@ function openAgent(agent) {
   details = {};
   convTurns = 3; following = true;
   $("draft").value = ""; sizeDraft();
-  attached = []; drawAttached();
+  attached = []; shrinking = 0; draftNo++; delete failed.send; drawAttached();
   open = agent; firstDraw = true;
   if (agent) lastAgent = { host: agent.host, id: agent.id, title: agent.title };
   // A selection in the last conversation would hold this one's first draw.
@@ -1528,7 +1549,8 @@ function fillSelects() {
   // while chosen, so the filter does not quietly change.
   const places = (tiers.places || []).map((p) => [p.key, " ".repeat(p.path.length - 1) + p.path[p.path.length - 1]]);
   if (prefs.label && ![UNPLACED, BG_LABEL].includes(prefs.label) && !places.some(([k]) => k === prefs.label)) {
-    places.push([prefs.label, placeTitle(prefs.label)]);
+    // While agents are hidden it may be one of theirs.
+    places.push([prefs.label, hiddenAt ? "Another lane" : placeTitle(prefs.label)]);
   }
   // Background goes with them when they are hidden.
   const dropped = prefs.label === BG_LABEL && !showsBackground();
@@ -2026,7 +2048,7 @@ function drawConv() {
   }
   const pane = $("convpane");
   // Nor while text in it is selected: redrawn, the selection would go.
-  if (held(pane) || selectingIn($("convbody"))) return later(drawConv);
+  if (held(pane) || boxMoving || selectingIn($("convbody"))) return later(drawConv);
   const v = views.conv;
   const agent = (v && v.fields.agent) || open;
   // Its state as a dot before its name, as on the map and in the list; a
@@ -2071,7 +2093,8 @@ function drawConv() {
     body.dataset.agent = showing;
     return body.append(el("div", "note", "Loading..."));
   }
-  const anchor = following ? null : readingAt(scroller);
+  const anchor = following ? null : tappedAt(body) || readingAt(scroller);
+  tapped = null;
   body.innerHTML = "";
   body.dataset.agent = showing;
   if (v.fields.error) body.append(el("div", "note", v.fields.error));
@@ -2099,6 +2122,7 @@ function drawConv() {
     }
     body.append(t);
   }
+  for (const box of body.querySelectorAll(".detail pre")) box.scrollTop = box.section.top || 0;
   for (const a of v.fields.asks || []) body.append(askCard(a));
   if (failed.archive) body.append(el("div", "error", failed.archive));
   // A hit asked to open at its entry. Load earlier turns until that time
@@ -2139,6 +2163,15 @@ function drawConv() {
   if (!jumping && (firstDraw || following || !back)) scroller.scrollTop = scroller.scrollHeight;
   else if (!jumping) scroller.scrollTop += back.getBoundingClientRect().top - anchor.top;
   firstDraw = false;
+}
+
+// The row whose detail was just opened or closed. It is kept still rather
+// than the top of the screen: another detail closing above would move it out
+// from under the finger.
+let tapped = null;
+function tappedAt(body) {
+  const node = tapped && body.querySelector('[data-id="' + CSS.escape(tapped) + '"]');
+  return node ? { id: tapped, top: node.getBoundingClientRect().top } : null;
 }
 
 // The first item showing at the top of the conversation, and where.
@@ -2526,6 +2559,22 @@ function windowLine(w, retained) {
   return line;
 }
 
+// A redraw makes every box anew, so where each was scrolled to is kept on its
+// section. Redraws wait while one scrolls: the finger may have let go already,
+// and a new box would lose the rest of the glide.
+let boxMoving = null;
+function detailBox(section) {
+  const box = el("pre", "", section.text);
+  box.section = section;
+  box.addEventListener("scroll", () => {
+    if (Math.abs(box.scrollTop - (section.top || 0)) < 1) return;
+    section.top = box.scrollTop;
+    clearTimeout(boxMoving);
+    boxMoving = setTimeout(() => { boxMoving = null; payOwed(); }, 150);
+  }, { passive: true });
+  return box;
+}
+
 function renderItem(item) {
   switch (item.kind) {
     case "user": {
@@ -2559,33 +2608,40 @@ function renderItem(item) {
       if (a) {
         // The agent opens on a tap; the rest of the row unfolds.
         const who = el("span", "who" + (a.known ? " link" : ""), a.title);
-        if (a.known) who.onclick = (e) => { e.stopPropagation(); openAgent({ host: open.host, id: a.id, title: a.title }); };
+        if (a.known) who.onclick = (e) => { e.stopPropagation(); openAgent({ host: a.host || open.host, id: a.id, title: a.title }); };
         if (a.lead) b.append(who, name); else b.append(name, who);
       } else b.append(name);
       if (item.summary) b.append(el("span", "sum" + (a ? " prose" : ""), item.summary));
       wrap.append(b);
       const key = detailKey(item);
-      const fetchDetail = () => {
+      const fetchDetail = (again) => {
         const askedChars = item.chars;
         ask({ type: "detail", id: "conv", item: item.id }, (r) => {
-          // Kept only if the same agent's conversation is still open.
-          if (r.ok && detailKey(item) === key) details[key] = Object.assign(r.detail, { chars: askedChars });
+          // Kept only if the same agent's conversation is still open, and a
+          // detail read again only if it was not closed meanwhile.
+          const was = details[key];
+          if (r.ok && detailKey(item) === key && (was || !again)) {
+            if (was) r.detail.sections.forEach((s, i) => { s.top = was.sections[i] && was.sections[i].top; });
+            details = { [key]: Object.assign(r.detail, { chars: askedChars }) };
+            if (!again) tapped = item.id;
+          }
           drawConv();
         });
       };
       const shown = details[key];
       // A thought that has grown since it was read (it was streaming) is read again.
-      if (shown && item.kind === "thought" && shown.chars !== item.chars && !shown.stale) { shown.stale = true; fetchDetail(); }
+      if (shown && item.kind === "thought" && shown.chars !== item.chars && !shown.stale) { shown.stale = true; fetchDetail(true); }
       if (shown) {
-        const d = el("div", "detail" + (item.kind === "thought" ? " prose" : ""));
-        for (const s of shown.sections) { if (s.title) d.append(el("h4", "", s.title)); d.append(el("pre", "", s.text)); }
+        const d = el("div", "detail");
+        for (const s of shown.sections) { if (s.title) d.append(el("h4", "", s.title)); d.append(detailBox(s)); }
         wrap.append(d);
       }
       if (item.detail) {
         const unfold = () => {
-          if (details[key]) { delete details[key]; return drawConv(); }
+          if (details[key]) { delete details[key]; tapped = item.id; return drawConv(); }
           fetchDetail();
         };
+        b.classList.add("unfolds");
         // Selecting text in the row is not a tap on it.
         b.onclick = () => { if (!selectingIn(b)) unfold(); };
         b.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); unfold(); } };
@@ -2627,7 +2683,7 @@ function drawComposer() {
   const v = views.conv;
   const busyNow = working();
   const staged = open && switchTo[switchKey(open.host, open.id)];
-  const drawn = JSON.stringify([open && open.id, busyNow, v && v.fields.queued, v && v.fields.queue_held, v && v.fields.queues, busy, failed, staged]);
+  const drawn = JSON.stringify([open && open.id, busyNow, v && v.fields.queued, v && v.fields.queue_held, v && v.fields.queues, v && v.fields.steers, busy, failed, staged]);
   if (drawn === composerDrawn) return;
   composerDrawn = drawn;
   const bar = $("working");
@@ -2655,13 +2711,19 @@ function drawComposer() {
   if (waiting.length && v.fields.queue_held) {
     queue.append(el("div", "queued", "Held after Stop: these go with your next message."));
   }
+  // An agent that can't take a message mid-turn has its turn stopped for one.
+  const cutsIn = busyNow && !!v && v.fields.steers === false;
+  const now = cutsIn ? "Interrupt" : "Steer";
+  const what = cutsIn ? "Stop the running turn and start another with this" : "Send into the running turn now";
   for (const m of waiting) {
     const row = el("div", "queued");
     const from = m.from ? m.from + ": " : "";
     row.append(el("span", "t", (m.sending ? "Sending: " : "Next: ") + from + m.text));
     if (!m.sending) {
-      row.append(button("Steer", "plain small", "steer:" + m.id, () =>
-        act("steer:" + m.id, { action: "steer", host: open.host, agent: open.id, message_id: m.id })));
+      const steer = button(now, "plain small", "steer:" + m.id, () =>
+        act("steer:" + m.id, { action: "steer", host: open.host, agent: open.id, message_id: m.id }));
+      steer.title = what;
+      row.append(steer);
       const drop = button("", "icon", "drop:" + m.id, () =>
         act("drop:" + m.id, { action: "unqueue", host: open.host, agent: open.id, message_id: m.id }));
       if (!busy["drop:" + m.id]) drop.innerHTML = icon("close", 14);
@@ -2674,9 +2736,11 @@ function drawComposer() {
   const queues = !!(v && v.fields.queues);
   $("steer").hidden = !busyNow || !queues;
   $("steer").disabled = !!busy.send;
+  $("steer").textContent = now;
+  $("steer").title = what;
   $("send").disabled = !!busy.send || !!shrinking;
-  $("send").title = busyNow ? (queues ? "Queue: send when this turn ends" : "Steer: send into this turn") : "Send";
-  $("send").setAttribute("aria-label", busyNow ? (queues ? "Queue" : "Steer") : "Send");
+  $("send").title = busyNow ? (queues ? "Queue: send when this turn ends" : now + ": " + what.toLowerCase()) : "Send";
+  $("send").setAttribute("aria-label", busyNow ? (queues ? "Queue" : now) : "Send");
   $("send-error").hidden = !failed.send;
   $("send-error").textContent = failed.send || "";
 }
@@ -2693,11 +2757,16 @@ function sendAs(action) {
   // What you send is what you want to see next.
   following = true;
   toEnd();
+  // A reply comes after another conversation, or more typing, may have
+  // started: only what went is taken out of the draft.
+  const from = draftNo, edits = draftEdits, images = attached.slice();
   act("send", message, (r) => {
-    if (r.ok) {
-      $("draft").value = ""; sizeDraft(); attached = []; drawAttached();
-      if (staged) { delete switchTo[key]; composerDrawn = ""; drawComposer(); }
+    if (!r.ok) return;
+    if (from === draftNo) {
+      if (edits === draftEdits) { $("draft").value = ""; sizeDraft(); }
+      attached = attached.filter((a) => !images.includes(a)); drawAttached();
     }
+    if (staged && switchTo[key] === staged) { delete switchTo[key]; composerDrawn = ""; drawComposer(); }
   });
 }
 
@@ -2706,7 +2775,9 @@ function sendAs(action) {
 // so a message stays a few hundred KB rather than many MB.
 
 const MAX_SIDE = 2000, MAX_ATTACHED = 8;
-let attached = [], shrinking = 0;
+// `draftNo` counts the drafts begun, so an image shrunk for another is
+// dropped; `draftEdits` the edits to the text, so a reply clears only what went.
+let attached = [], shrinking = 0, draftNo = 0, draftEdits = 0;
 
 function shrink(file) {
   return new Promise((resolve, reject) => {
@@ -2731,12 +2802,16 @@ function shrink(file) {
 }
 
 async function addFiles(files) {
+  const from = draftNo;
   failed.send = "";
   for (const file of files) {
-    if (!/^image\//.test(file.type)) continue;
+    if (!/^image\//.test(file.type)) { failed.send = file.name + " is not an image. Only images can be attached."; continue; }
     if (attached.length + shrinking >= MAX_ATTACHED) { failed.send = "At most " + MAX_ATTACHED + " images"; break; }
     shrinking++; drawAttached();
-    try { attached.push(await shrink(file)); } catch (e) { failed.send = e.message; }
+    let image = null, error = "";
+    try { image = await shrink(file); } catch (e) { error = e.message; }
+    if (from !== draftNo) return;
+    if (image) attached.push(image); else failed.send = error;
     shrinking--; drawAttached();
   }
   composerDrawn = ""; drawComposer();
@@ -2920,22 +2995,51 @@ function drawSheet() {
 }
 
 // ---- panels: a new agent, an agent's lane, confirmations ----------------------------------
-// Each draws from its own state, kept here, and only when that changes:
-// what is typed is stored as it is typed, so nothing a delta does closes
-// the keyboard or loses it, and a redraw puts the focus back.
+// Each draws from its own state, kept here: what is typed is stored as it
+// is typed, so a redraw loses none of it. A redraw still replaces the
+// fields, which closes an open picker and, on a phone, drops and reopens
+// the keyboard. So one that shows the same is not put up at all, and
+// what Reef sends waits, through refreshPanel, while a field is in use:
+// hosts change their round trip every few seconds, and a running agent
+// sends many updates a second.
 
 let panel = null;          // {kind: "create" | "tiers" | "confirm", key, ...}
+let panelOwed = false;
+// A select counts as in use from focus to its change: on a desktop it keeps
+// the focus after a pick, and Reef's updates should not wait for a click
+// elsewhere.
+let picking = null;
 
 function showPanel(state) { panel = state; drawPanel(); }
 function closePanel() { panel = null; drawPanel(); }
 
+function panelFieldInUse() {
+  const box = document.querySelector(".panel"), a = document.activeElement;
+  return !!(box && a && box.contains(a) && (/^(INPUT|TEXTAREA)$/.test(a.tagName) || a === picking));
+}
+function refreshPanel() {
+  if (panelFieldInUse()) panelOwed = true; else drawPanel();
+}
+document.addEventListener("focusin", (e) => { if (e.target.tagName === "SELECT") picking = e.target; });
+document.addEventListener("focusout", () => setTimeout(() => {
+  if (panelOwed && !panelFieldInUse()) drawPanel();
+}));
+
+// The panel as shown: its markup, and the fields' values, which a select's
+// or an input's markup leaves out.
+function panelShows(wrap) {
+  return wrap.outerHTML + [...wrap.querySelectorAll("input, textarea, select")]
+    .map((f) => "\u0000" + f.value + (f.checked ? "\u0001" : "")).join("");
+}
+
 function drawPanel() {
+  panelOwed = false;
   const old = document.querySelector(".panel");
   if (!panel) { if (old) old.remove(); return; }
   const active = document.activeElement;
   const focused = old && active && old.contains(active) ? active.dataset.f : null;
-  let caret = null;
-  try { caret = focused && active.selectionStart; } catch (e) {}
+  let start = null, end = null;
+  try { if (focused) start = active.selectionStart, end = active.selectionEnd; } catch (e) {}
   const scroll = old ? old.querySelector(".pbody").scrollTop : 0;
   const wrap = el("div", "panel" + (panel.kind === "confirm" ? " small" : ""));
   wrap.onclick = (e) => { if (e.target === wrap && !busy[panel.key]) closePanel(); };
@@ -2955,10 +3059,11 @@ function drawPanel() {
   foot.hidden = !foot.childElementCount;
   box.append(head, body, foot);
   wrap.append(box);
+  if (old && panelShows(old) === panelShows(wrap)) return;
   if (old) old.replaceWith(wrap); else document.body.append(wrap);
   body.scrollTop = scroll;
   const again = focused && wrap.querySelector('[data-f="' + focused + '"]');
-  if (again) { again.focus(); try { if (caret !== null) again.setSelectionRange(caret, caret); } catch (e) {} }
+  if (again) { again.focus(); try { if (start !== null) again.setSelectionRange(start, end); } catch (e) {} }
 }
 
 function field(box, label) { box.append(el("label", "f", label)); }
@@ -2967,7 +3072,7 @@ function select(name, options, value, onchange) {
   s.dataset.f = name;
   for (const [v, label, disabled] of options) { const o = el("option", "", label); o.value = v; o.disabled = !!disabled; s.append(o); }
   s.value = value;
-  s.onchange = () => onchange(s.value);
+  s.onchange = () => { if (picking === s) picking = null; onchange(s.value); };
   return s;
 }
 function textField(tag, name, value, placeholder, oninput) {
@@ -3056,7 +3161,7 @@ function openCreate() {
 function pickHost(host) {
   const r = remembered(host);
   Object.assign(createForm, { host, provider: r.provider || "", model: r.model || "", mode: r.mode || "",
-    thinking: r.thinking || "", workspace: r.workspace || "", cwd: r.cwd || "" });
+    thinking: r.thinking || "", workspace: r.workspace || "", cwd: hiddenAt ? "" : r.cwd || "" });
   if (host) loadOptions(host);
 }
 
@@ -3067,8 +3172,8 @@ function loadOptions(host) {
   createOptions[host] = { loading: true, data: known.data };
   ask({ type: "create_options", host }, (r) => {
     createOptions[host] = r.ok ? { data: r } : { error: (r.error && r.error.message) || "Could not load the choices", data: known.data };
-    if (panel && panel.kind === "create") drawPanel();
-    if (panel && panel.kind === "details" && panel.host === host) drawPanel();
+    if (panel && panel.kind === "create") refreshPanel();
+    if (panel && panel.kind === "details" && panel.host === host) refreshPanel();
     if (open && open.host === host) drawSpec();
   });
 }
@@ -3517,9 +3622,13 @@ function drawDetails(head, body) {
     save.onclick = saveRename;
     head.append(h, save);
     // Focused, with the old name selected, once; later redraws keep focus.
+    // Looked up when it runs: the input built here may not be the one shown.
     if (!panel.focusedRename) {
       panel.focusedRename = true;
-      requestAnimationFrame(() => { input.focus(); input.select(); });
+      requestAnimationFrame(() => {
+        const shown = document.querySelector('.panel [data-f="rename"]');
+        if (shown) { shown.focus(); shown.select(); }
+      });
     }
   } else {
     h.append(agent.title || "Agent");
@@ -4653,6 +4762,19 @@ $("archive").onclick = () => confirmGone("archive");
 $("delete").onclick = () => confirmGone("delete");
 $("labels").onclick = openTiers;
 $("convlabels").onclick = openTiers;
+// A tap elsewhere in the conversation closes an open detail, but not one that
+// lets go of a selection, nor one on something with a use of its own. Outside
+// the conversation nothing does: a reply is typed with the detail in view.
+{
+  const scroll = $("convscroll");
+  let selected = false;
+  scroll.addEventListener("pointerdown", () => { selected = selectingIn($("convbody")); }, true);
+  scroll.addEventListener("click", (e) => {
+    if (selected || selectingIn($("convbody")) || !Object.keys(details).length) return;
+    if (e.target.closest(".detail, .unfolds, .card, a, button, img")) return;
+    details = {}; drawConv();
+  });
+}
 // The left of the header: the agent's details (not when that tap ended a
 // selection of its name).
 {
@@ -4696,7 +4818,7 @@ $("ask").onclick = () => {
   q.focus();
   if (findQuestion(q.value)) findAsk();
 };
-$("draft").addEventListener("input", sizeDraft);
+$("draft").addEventListener("input", () => { draftEdits++; sizeDraft(); });
 $("draft").addEventListener("keydown", (e) => {
   // At a desk, Enter sends and Shift+Enter is a new line; on a phone,
   // Enter is a new line and the arrow sends.
@@ -4710,6 +4832,27 @@ $("draft").addEventListener("paste", (e) => {
   const files = [...((e.clipboardData && e.clipboardData.files) || [])].filter((f) => /^image\//.test(f.type));
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
+// Images dropped on the conversation. A file dropped elsewhere is refused:
+// the browser would open it in place of Skiff.
+{
+  const pane = $("convpane");
+  const holdsFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+  const takes = (e) => !!open && pane.contains(e.target);
+  document.addEventListener("dragover", (e) => {
+    if (!holdsFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = takes(e) ? "copy" : "none";
+    pane.classList.toggle("dropping", takes(e));
+  });
+  // Nothing is entered next when the drag leaves the window.
+  document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) pane.classList.remove("dropping"); });
+  document.addEventListener("drop", (e) => {
+    if (!holdsFiles(e)) return;
+    e.preventDefault();
+    pane.classList.remove("dropping");
+    if (takes(e)) { addFiles([...e.dataTransfer.files]); $("draft").focus(); }
+  });
+}
 $("steer").onclick = () => sendAs("steer");
 document.addEventListener("pointerdown", () => { pressing = true; }, true);
 for (const end of ["pointerup", "pointercancel"]) {

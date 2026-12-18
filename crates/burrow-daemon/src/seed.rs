@@ -56,6 +56,8 @@ pub fn agent(id: &str, cwd: &str, workspace_id: Option<&str>, title: &str) -> Ag
         attention_timestamp: None,
         archived_at: None,
         last_reply_preview: None,
+        background_work: None,
+        waiting_on: None,
         cli: None,
         last_activity_at: Some(now),
     }
@@ -88,6 +90,8 @@ pub fn demo(daemon: &Daemon) -> String {
             background: false,
             base_branch: None,
             archived_at: None,
+            head: None,
+            archived_agents: None,
             created_at: None,
             setup_status: None,
         }));

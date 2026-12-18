@@ -22,9 +22,8 @@
 //!   files), as a new epoch. Cursor and Antigravity replay nothing ahead of
 //!   a session, so theirs start empty; the session itself carries on.
 //! - **Projects and workspaces** keep their ids. A project whose root the
-//!   Burrow already has maps to that one. Burrow cannot archive either,
-//!   so archived ones are left out unless an imported active agent sits in
-//!   one. Their label assignments come with them.
+//!   Burrow already has maps to that one. Archived ones are
+//!   left out unless an imported active agent sits in one. Their label assignments come with them.
 //! - **Labels** keep their names and colours; a label Burrow already has
 //!   by that name keeps Burrow's colour.
 //! - **Skipped:** providers Burrow does not have (OpenCode, custom ACP
@@ -32,8 +31,8 @@
 //!
 //! What Burrow's home already has wins: an id it knows is left alone,
 //! so a second run adds nothing. Burrow's daemon must not be running on
-//! that home, because it rewrites the registries from memory; there is no
-//! lock to check that with.
+//! that home, because it rewrites the registries from memory: the `burrow`
+//! command takes [`crate::home_lock`] first.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -577,7 +576,7 @@ fn import(store: &mut Store, paseo: Paseo, options: &Options, report: &mut Repor
 
     for workspace in workspaces {
         let id = &workspace.workspace_id;
-        if store.workspaces.get(id).is_some() {
+        if store.workspace(id).is_some() {
             report.present(format!("workspace {id} {}", workspace.cwd));
             continue;
         }
@@ -601,6 +600,8 @@ fn import(store: &mut Store, paseo: Paseo, options: &Options, report: &mut Repor
             background: workspace.background,
             base_branch: None,
             archived_at: None,
+            head: None,
+            archived_agents: None,
             created_at: workspace.created_at.clone(),
             setup_status: None,
         });
@@ -817,6 +818,8 @@ fn import_agent(
         archived_at: agent.archived_at.clone(),
         // Filled from the imported timeline when Burrow next starts.
         last_reply_preview: None,
+        background_work: None,
+        waiting_on: None,
         cli: None,
         last_activity_at: None,
     };

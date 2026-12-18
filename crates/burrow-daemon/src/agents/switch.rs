@@ -62,7 +62,7 @@ use super::inbox::{Batch, BatchKind, Dispatch, Switch};
 use super::live::{Holding, active_run, install, interrupt, run_session, session_exited};
 use super::placement::{AGENT_UNSET, agent_env};
 use super::turn::{CancelCause, Retire};
-use super::{capabilities, last_turn_number, modes, record, update};
+use super::{Offered, capabilities, last_turn_number, modes, record, update};
 use crate::clock;
 use crate::daemon::Daemon;
 use crate::handoff;
@@ -219,10 +219,11 @@ pub(super) async fn run(
     if to.provider == from {
         return same_provider(daemon, agent_id, cell, batch, to).await;
     }
-    let provider = match target(daemon, &to.provider) {
-        Ok(provider) => provider,
+    let offered = match target(daemon, &to.provider) {
+        Ok(offered) => offered,
         Err(error) => return Dispatch::Failed(error),
     };
+    let provider = &offered.provider;
     // A session let go of before (an idle release, a close) has its CLI
     // exit first, as any opening waits for it (Codex's M7b review 4).
     super::idle::until_retired(daemon, agent_id).await;
@@ -234,7 +235,7 @@ pub(super) async fn run(
     };
     let (commands, mut events) = (session.commands, session.events);
     // Up, or the chat stays where it was (Codex's M7 review 1).
-    let mut early = match opened(&*provider, &mut events).await {
+    let mut early = match opened(&**provider, &mut events).await {
         Ok(early) => early,
         Err(error) => {
             let _ = commands.send(Command::Shutdown);
@@ -313,7 +314,7 @@ pub(super) async fn run(
         _ => None,
     });
     let moving = Moving {
-        provider: &provider,
+        offered: &offered,
         info: provider.info(),
         to,
         from: &from,
@@ -493,20 +494,20 @@ fn settle(
 
 /// The provider `name`, if the chat can move to it (`requireEnabledProvider`
 /// and `requireAvailableClient`, `:8318-8353`, in their words).
-fn target(daemon: &Daemon, name: &str) -> Result<Arc<dyn Provider>, String> {
+fn target(daemon: &Daemon, name: &str) -> Result<Offered, String> {
     let list = |ids: Vec<String>| match ids.is_empty() {
         true => "none".to_string(),
         false => ids.join(", "),
     };
     let all = daemon.agents.by_id();
-    let Some((_, found)) = all.iter().find(|(id, _)| id == name) else {
+    let Some(found) = daemon.agents.offered(name) else {
         let configured = all.iter().map(|(id, _)| id.clone()).collect();
         return Err(format!(
             "Unknown provider '{name}'. Configured providers: {}.",
             list(configured)
         ));
     };
-    if let Some(reason) = found.unavailable() {
+    if let Some(reason) = found.provider.unavailable() {
         let available = (all.iter())
             .filter(|(_, provider)| provider.unavailable().is_none())
             .map(|(id, _)| id.clone())
@@ -516,7 +517,7 @@ fn target(daemon: &Daemon, name: &str) -> Result<Arc<dyn Provider>, String> {
             list(available)
         ));
     }
-    Ok(found.clone())
+    Ok(found)
 }
 
 /// How the new provider's session starts: in the chat's directory, with
@@ -545,7 +546,7 @@ fn spec_for(daemon: &Daemon, agent_id: &str, snapshot: &AgentSnapshot, to: &Swit
 /// Where a switch moves the chat: the provider, what it offers, the
 /// switch, and the provider it leaves.
 struct Moving<'a> {
-    provider: &'a Arc<dyn Provider>,
+    offered: &'a Offered,
     info: ProviderInfo,
     to: &'a Switch,
     from: &'a str,
@@ -572,7 +573,7 @@ fn commit(
     moving: Moving<'_>,
 ) -> Result<Arc<super::live::Live>, Dispatch> {
     let Moving {
-        provider,
+        offered,
         info,
         to,
         from,
@@ -657,8 +658,10 @@ fn commit(
         }
         (last_turn_number(store, agent_id), events)
     });
-    let live = install(cell, provider, commands, counted);
+    let live = install(cell, offered, commands, counted);
     drop(cells);
+    // The old session's background work went with it, untold.
+    daemon.waiting.changed(agent_id);
     Ok(live)
 }
 
@@ -874,10 +877,9 @@ fn recover(daemon: &Daemon, agent_id: &str) {
                     moved(&mut agent, &to, info.as_ref());
                     agent.status = AgentStatus::Closed;
                     events.extend(store.upsert_agent(agent));
-                } else if let Some(agent) = store.archived.get_mut(agent_id) {
-                    moved(agent, &to, info.as_ref());
-                    let config = config_of(store, agent_id);
-                    store.save_provider_config(agent_id, Value::Object(config));
+                } else if let Some(mut agent) = store.archived.get(agent_id).cloned() {
+                    moved(&mut agent, &to, info.as_ref());
+                    store.insert_archived_agent(agent);
                 }
             }
             _ => {

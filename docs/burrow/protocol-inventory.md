@@ -123,7 +123,7 @@ the agent snapshot (`pendingPermissions`, authoritative) and on `agent_stream`.
 | Message | Purpose | C | Tier |
 |---|---|---|---|
 | `workspace.create.request` (+ `workspace.create.update`*) | Create a directory or worktree workspace, with an initial agent. Served: both sources, background, `callerAgentId`, receipts in memory; not change-request checkouts | yes | P1 |
-| `archive_workspace_request` | Archive a workspace (and its Paseo worktree). Served | yes | P1 |
+| `archive_workspace_request` | Archive a workspace (and its Paseo worktree, which is kept if it has uncommitted changes, unless `force`). Served | yes | P1 |
 | `workspace.pin.set.request` | Pin / unpin | yes | P1 |
 | `workspace.title.set.request` | Rename | yes | P1 |
 | `workspace.clear_attention.request` / `workspace.mark_unread.request` | Read / unread | yes | P1 |

@@ -604,8 +604,10 @@ struct ListWorkspacesArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WorkspaceId {
+struct ArchiveWorkspaceArgs {
     workspace_id: String,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1025,22 +1027,25 @@ impl Cx<'_> {
         Ok(json!({"workspaces": workspaces}))
     }
 
-    async fn archive_workspace(&self, args: WorkspaceId) -> Outcome {
+    async fn archive_workspace(&self, args: ArchiveWorkspaceArgs) -> Outcome {
         let id = args.workspace_id;
-        let (workspace, agents) = self.daemon.read(|store| {
+        let (found, agents) = self.daemon.read(|store| {
             let agents: Vec<String> = (store.agents.iter())
                 .map(|(a, _)| a)
                 .filter(|a| a.workspace_id.as_deref() == Some(&id))
                 .map(|a| a.id.clone())
                 .collect();
-            (store.workspaces.get(&id).cloned(), agents)
+            (store.workspaces.get(&id).is_some(), agents)
         });
-        let workspace = workspace.ok_or_else(|| format!("Workspace {id} not found"))?;
-        crate::workspace_requests::archive_workspace(self.daemon, &id).await?;
-        let removed = (workspace.git.as_ref())
-            .filter(|git| git.paseo_owned)
-            .is_some_and(|git| !Path::new(&git.worktree_root).exists());
-        Ok(json!({"workspaceId": id, "archivedAgentIds": agents, "removedDirectory": removed}))
+        if !found {
+            return Err(format!("Workspace {id} not found"));
+        }
+        let archived =
+            crate::workspace_requests::archive_workspace(self.daemon, &id, args.force).await?;
+        let mut reply = archived.folder.reply();
+        reply["workspaceId"] = id.into();
+        reply["archivedAgentIds"] = agents.into();
+        Ok(reply)
     }
 
     async fn create_agent(&self, args: CreateAgentArgs) -> Outcome {
@@ -1189,10 +1194,6 @@ impl Cx<'_> {
         }
         let asked = args.active_turn_behavior.as_deref();
         let busy = agents::Busy::parse(asked, self.caller.is_some())?;
-        // Other clients steer or interrupt (`ActiveTurnBehaviorSchema`).
-        if self.caller.is_none() && busy == agents::Busy::Queue {
-            return Err("activeTurnBehavior must be steer or interrupt".into());
-        }
         let behavior = busy.name();
         let notify = self.caller.is_some() && args.notify_on_finish.unwrap_or(true);
         let status = |cx: &Self| {
@@ -1214,6 +1215,7 @@ impl Cx<'_> {
                 agents::Asks {
                     behavior: Some(behavior),
                     mode: mode.as_deref(),
+                    at_admission: busy == agents::Busy::Queue,
                     ..agents::Asks::default()
                 },
                 None,
@@ -1225,7 +1227,7 @@ impl Cx<'_> {
                 return Ok(json!({
                     "success": true, "deliveryStatus": "queued", "messageId": sent.message_id,
                     "activeTurnBehavior": receipt.behavior, "status": status(self),
-                    "guidance": receipt.guidance,
+                    "guidance": agents::TOP_LEVEL_QUEUED,
                 }));
             }
             let disposition = match sent.delivery {
@@ -1401,6 +1403,10 @@ impl Cx<'_> {
         });
         let mut guidance = match routed["guidance"].as_str() {
             Some(guidance) => {
+                let guidance = match self.caller {
+                    Some(_) => guidance,
+                    None => agents::TOP_LEVEL_QUEUED,
+                };
                 receipt["deliveryStatus"] = routed["deliveryStatus"].clone();
                 receipt["activeTurnBehavior"] = routed["activeTurnBehavior"].clone();
                 format!("{guidance} ({name} is on {host}.)")

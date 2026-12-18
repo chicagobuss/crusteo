@@ -1,8 +1,8 @@
 //! Pace, severity and the constraining window, against a fixed clock.
 
 use usage_source::{
-    Pool, Severity, Window, constraining_window, needle_degrees, pace, pace_brief, ratio_text,
-    severity,
+    Pool, Severity, USE_BEFORE_SLACK, Window, constraining_window, needle_degrees, pace,
+    pace_brief, ratio_text, severity, use_before_reset,
 };
 
 const NOW: i64 = 1_791_419_140;
@@ -50,18 +50,35 @@ fn codex_burns_too_fast() {
 }
 
 #[test]
-fn the_most_used_on_pace_window_constrains_gemini() {
+fn gemini_headlines_its_own_weekly_models() {
     let gemini = pool(
         "gemini",
         vec![
-            window("gemini-weekly", 69.3, WEEK, 1_791_486_149.),
-            window("gemini-5h", 100., FIVE_HOURS, 1_791_436_462.),
-            window("3p-weekly", 89.69, WEEK, 1_791_936_002.),
-            window("3p-5h", 100., FIVE_HOURS, 1_791_436_462.),
+            window("gemini-weekly", 69., WEEK, NOW as f64 + 0.714 * WEEK),
+            window("gemini-5h", 10., FIVE_HOURS, NOW as f64 + 0.83 * FIVE_HOURS),
+            window("3p-weekly", 50., WEEK, NOW as f64 + 0.859 * WEEK),
         ],
     );
     let binding = constraining_window(&gemini, NOW).unwrap();
-    assert_eq!(binding.key, "3p-weekly");
+    assert_eq!(binding.key, "gemini-weekly");
+    let pace = pace(binding, NOW).unwrap();
+    assert_eq!(pace.slack.round(), -2.);
+    assert_eq!(ratio_text(&pace).unwrap(), "1.1x too fast");
+    assert_eq!(severity(binding, NOW), Severity::OnPace);
+}
+
+#[test]
+fn the_most_used_on_pace_window_constrains_a_pool_without_a_headline() {
+    let claude = pool(
+        "claude",
+        vec![
+            window("weekly_all", 69.3, WEEK, 1_791_486_149.),
+            window("session", 100., FIVE_HOURS, 1_791_436_462.),
+            window("weekly_scoped:Fable", 89.69, WEEK, 1_791_936_002.),
+        ],
+    );
+    let binding = constraining_window(&claude, NOW).unwrap();
+    assert_eq!(binding.key, "weekly_scoped:Fable");
     let pace = pace(binding, NOW).unwrap();
     assert_eq!(pace.slack.round(), 4.);
     assert_eq!(ratio_text(&pace).unwrap(), "1.5x your pace available");
@@ -130,4 +147,86 @@ fn an_unused_window_pegs_the_needle_to_surplus() {
     assert_eq!(ratio_text(&pace).unwrap(), "unused so far");
     assert_eq!(pace_brief(&pace).unwrap(), "unused");
     assert!(usage_source::pace(&window("x", 50., 0., 0.), NOW).is_none());
+}
+
+#[test]
+fn use_before_reset_requires_headline_slack_above_threshold() {
+    // Weekly limit running far ahead of the clock (-44 slack) must suppress the
+    // badge even when a 5h window has 98% left and resets soon.
+    let behind = pool(
+        "gemini",
+        vec![
+            window("gemini-weekly", 26., WEEK, NOW as f64 + 0.70 * WEEK),
+            window("gemini-5h", 98., FIVE_HOURS, NOW as f64 + 3_600.),
+        ],
+    );
+    let headline = constraining_window(&behind, NOW).unwrap();
+    assert_eq!(headline.key, "gemini-weekly");
+    assert_eq!(pace(headline, NOW).unwrap().slack.round(), -44.);
+    assert!(use_before_reset(&behind, NOW).is_none());
+
+    // Headline +16 with a qualifying window offers it.
+    let ahead = pool(
+        "claude",
+        vec![
+            window("weekly", 66., WEEK, NOW as f64 + 0.50 * WEEK),
+            window("session", 80., FIVE_HOURS, NOW as f64 + 3_600.),
+        ],
+    );
+    assert_eq!(
+        pace(constraining_window(&ahead, NOW).unwrap(), NOW)
+            .unwrap()
+            .slack
+            .round(),
+        16.
+    );
+    assert_eq!(use_before_reset(&ahead, NOW).unwrap().key, "session");
+
+    // Unrounded comparison at the +5 boundary: exactly +5 does not, just above does.
+    let at_five = pool(
+        "claude",
+        vec![
+            window(
+                "weekly",
+                50. + USE_BEFORE_SLACK,
+                WEEK,
+                NOW as f64 + 0.50 * WEEK,
+            ),
+            window("session", 80., FIVE_HOURS, NOW as f64 + 3_600.),
+        ],
+    );
+    assert_eq!(
+        pace(constraining_window(&at_five, NOW).unwrap(), NOW)
+            .unwrap()
+            .slack,
+        USE_BEFORE_SLACK
+    );
+    assert!(use_before_reset(&at_five, NOW).is_none());
+
+    let just_above = pool(
+        "claude",
+        vec![
+            window(
+                "weekly",
+                50. + USE_BEFORE_SLACK + 0.05,
+                WEEK,
+                NOW as f64 + 0.50 * WEEK,
+            ),
+            window("session", 80., FIVE_HOURS, NOW as f64 + 3_600.),
+        ],
+    );
+    assert_eq!(use_before_reset(&just_above, NOW).unwrap().key, "session");
+
+    // Constraining window with no pace (unknown length/reset) means no badge.
+    let no_pace = pool(
+        "claude",
+        vec![
+            window("credits", 3., 0., 0.),
+            window("session", 80., FIVE_HOURS, NOW as f64 + 3_600.),
+        ],
+    );
+    let binding = constraining_window(&no_pace, NOW).unwrap();
+    assert_eq!(binding.key, "credits");
+    assert!(pace(binding, NOW).is_none());
+    assert!(use_before_reset(&no_pace, NOW).is_none());
 }

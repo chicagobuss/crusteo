@@ -94,6 +94,8 @@ impl Session {
 
 pub struct Upstream {
     pub fleet: Fleet,
+    /// The fleet as phones are shown it, when a filter leaves some out.
+    pub filtered: Option<Fleet>,
     links: HashMap<String, Link>,
     pub sessions: HashMap<(String, String), Session>,
     client_id: String,
@@ -146,9 +148,31 @@ pub struct Upstream {
     /// Find's search core, shared with the HTTP listener so Burrows can ask
     /// Find over the routing channel when routing is on.
     search: Option<Arc<crate::search::Search>>,
+    /// What agents no host lists any more were called, by the key something
+    /// names them by; None for one Find does not know, or has yet to say.
+    pub recorded: HashMap<String, Option<String>>,
 }
 
 impl Upstream {
+    /// The fleet as phones are shown it.
+    pub fn shown(&self) -> &Fleet {
+        self.filtered.as_ref().unwrap_or(&self.fleet)
+    }
+
+    /// Works out what phones are shown by `filter`; `same` as before, or not.
+    pub fn show_by(&mut self, filter: &std::sync::Arc<dyn fleet::filter::Filter>, same: bool) {
+        let before = self.filtered.as_ref().filter(|_| same);
+        let listing = |host: &fleet::Host| {
+            (self.links.get(host.name())).is_some_and(|link| link.sync.bootstrapping())
+        };
+        self.filtered = Some(self.fleet.shown_by(filter, before, listing));
+    }
+
+    /// Whether phones may be given anything of this agent's.
+    pub fn shows(&self, host: &str, agent: &str) -> bool {
+        (self.filtered.as_ref()).is_none_or(|shown| shown.agent(&host_id(host), agent).is_some())
+    }
+
     pub fn new(
         hosts: Vec<HostConfig>,
         client_id: String,
@@ -157,6 +181,7 @@ impl Upstream {
     ) -> Self {
         Self {
             fleet: Fleet::new(hosts),
+            filtered: None,
             links: HashMap::new(),
             sessions: HashMap::new(),
             client_id,
@@ -184,6 +209,7 @@ impl Upstream {
             barriers: Default::default(),
             early_queue_updates: HashMap::new(),
             search: None,
+            recorded: HashMap::new(),
         }
     }
 
@@ -191,6 +217,31 @@ impl Upstream {
     /// run `fleet_search` / `fleet_ask` when routing is on.
     pub fn set_search(&mut self, search: Arc<crate::search::Search>) {
         self.search = Some(search);
+    }
+
+    /// Asks Find what `keys`, which conversation `of` names, were called.
+    pub fn look_up(&mut self, keys: Vec<String>, of: (String, String)) {
+        let Some(search) = self.search.clone() else {
+            return;
+        };
+        for key in &keys {
+            self.recorded.insert(key.clone(), None);
+        }
+        let apply = self.apply.clone();
+        tokio::task::spawn_blocking(move || {
+            let named: Vec<_> = (keys.into_iter())
+                .filter_map(|key| Some((key.clone(), search.recorded(&key)?.title)))
+                .collect();
+            if named.is_empty() {
+                return;
+            }
+            let _ = apply.send(Box::new(move |up: &mut Upstream| {
+                for (key, title) in named {
+                    up.recorded.insert(key, Some(title));
+                }
+                up.dirty_sessions.insert(of);
+            }));
+        });
     }
 
     /// Sets, or with `None` clears, the usage reading under `key`, as
@@ -1011,6 +1062,7 @@ mod tests {
             name: "example-a".into(),
             endpoint: Some("127.0.0.1:9".into()),
             password: None,
+            disabled: false,
         };
         // Connected once: bootstrap work holds this epoch and its handle.
         assert!(up.add_host(host()));

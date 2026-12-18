@@ -120,6 +120,30 @@ impl AgentMessage {
     }
 }
 
+/// The prompt a tool call stands for when it is none the agent made: what an
+/// agent, a notice, a schedule or a change request put to it. Whose it is,
+/// and its text.
+pub fn prompt_in_call(item: &Value) -> Option<(&'static str, String)> {
+    if let Some(message) = AgentMessage::from_call(item) {
+        let from = if message.is_notice() {
+            "notice"
+        } else {
+            "agent"
+        };
+        return Some((from, message.text));
+    }
+    // By the id Paseo gives them: an agent's own tool may have the name.
+    let call_id = item["callId"].as_str()?;
+    let from = if call_id.starts_with("paseo-system:") {
+        "schedule"
+    } else if call_id.starts_with("paseo-change-request:") {
+        "change_request"
+    } else {
+        return None;
+    };
+    Some((from, item["detail"]["text"].as_str()?.to_string()))
+}
+
 /// What a user message holding one marked message stands for: the tool
 /// call Paseo shows for an agent's message or notice, or the plain prompt a
 /// human sent, unmarked. None for any other prompt, and for one holding

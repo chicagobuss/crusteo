@@ -11,6 +11,7 @@ pub mod clock;
 pub mod creation;
 pub mod directory;
 pub mod display;
+pub mod filter;
 pub mod images;
 pub mod labels;
 pub mod lanes;
@@ -131,6 +132,10 @@ pub struct HostConfig {
     /// For daemons that require one; most fleets on a private network do not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Saved so its address and password stay in `hosts.json`, while Reef
+    /// stops dialing it until re-enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -166,7 +171,11 @@ pub struct Host {
     pub config: HostConfig,
     pub connection: Connection,
     pub server: Option<paseo_client::ServerInfo>,
+    /// What there is to show of it: all of it, unless the fleet has a
+    /// [`filter`] (see [`Host::whole`]).
     pub directory: Directory,
+    /// What a filter keeps, set by [`Fleet::set_filter`].
+    pub filtered: Option<Box<filter::Filtered>>,
 }
 
 impl Host {
@@ -192,6 +201,31 @@ impl Host {
             .is_some_and(|server| server.has(feature))
     }
 }
+
+/// The agents of `agents` that `key` names, as agents name each other: by
+/// id, else by the start of one, else by name. Reef delivers messages by it,
+/// so a screen that uses it names who they went to.
+pub fn called<'a>(
+    agents: impl Iterator<Item = (&'a Host, &'a Agent)> + Clone,
+    key: &str,
+) -> Vec<(&'a Host, &'a Agent)> {
+    let by = |is: &dyn Fn(&Agent) -> bool| -> Vec<_> {
+        agents.clone().filter(|(_, agent)| is(agent)).collect()
+    };
+    let mut found = by(&|agent| agent.id == key);
+    if found.is_empty() && key.len() >= ID_START {
+        found = by(&|agent| agent.id.starts_with(key));
+    }
+    if found.is_empty() {
+        found = by(&|agent| {
+            (agent.title.as_deref()).is_some_and(|title| title.trim().eq_ignore_ascii_case(key))
+        });
+    }
+    found
+}
+
+/// The fewest characters of an id taken as the start of one.
+pub const ID_START: usize = 7;
 
 /// Every saved host, in the user's order.
 #[derive(Debug, Clone, Default)]
@@ -260,6 +294,19 @@ impl Fleet {
         self.host(host)?.directory.agents.get(agent_id)
     }
 
+    /// The one agent `key` names ([`called`]) in something on host `near`:
+    /// there if it names any there, else on any host.
+    pub fn named(&self, near: &HostId, key: &str) -> Option<(&Host, &Agent)> {
+        let mut found = called(self.agents().filter(|(host, _)| host.id() == near), key);
+        if found.is_empty() {
+            found = called(self.agents(), key);
+        }
+        match found.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
     /// The one host that knows agent `agent_id`, for a source that names no
     /// host. None when no host or more than one does: the same id on two
     /// hosts (a daemon saved twice, agents imported from Paseo) is not a
@@ -272,7 +319,7 @@ impl Fleet {
     }
 
     /// Every agent across the fleet with the host it lives on.
-    pub fn agents(&self) -> impl Iterator<Item = (&Host, &Agent)> {
+    pub fn agents(&self) -> impl Iterator<Item = (&Host, &Agent)> + Clone {
         self.hosts.iter().flat_map(|host| {
             host.directory
                 .agents
@@ -291,7 +338,7 @@ impl Fleet {
     /// Counts per bucket across every online host, for fleet summaries.
     /// Agents, not archived, by state: what Lanes shows as cards, so with
     /// `hide_background` those in background workspaces are not counted.
-    pub fn agent_bucket_counts(&self, hide_background: bool) -> [(Bucket, usize); 5] {
+    pub fn agent_bucket_counts(&self, hide_background: bool) -> [(Bucket, usize); 6] {
         let mut counts = Bucket::GROUP_ORDER.map(|bucket| (bucket, 0usize));
         for (_, agent) in self.shown_agents(hide_background) {
             if agent.archived_at.is_some() {
@@ -307,7 +354,7 @@ impl Fleet {
 
     /// Workspaces by the state Paseo reports for them, else their newest
     /// agent's.
-    pub fn bucket_counts(&self) -> [(Bucket, usize); 5] {
+    pub fn bucket_counts(&self) -> [(Bucket, usize); 6] {
         let mut counts = Bucket::GROUP_ORDER.map(|bucket| (bucket, 0usize));
         for host in &self.hosts {
             let newest_roots = host.directory.newest_roots();
@@ -441,6 +488,45 @@ mod tests {
         );
         let back: HostConfig = serde_json::from_value(json).unwrap();
         assert_eq!(back, configs[1]);
+    }
+
+    #[test]
+    fn an_agent_is_named_by_its_id_the_start_of_it_or_its_title() {
+        let mut fleet = Fleet::new(["a", "b", "c"].map(|name| HostConfig {
+            name: name.into(),
+            ..Default::default()
+        }));
+        for (host, id, title) in [
+            (0, "1744e4f4-2f61", "bench"),
+            (1, "2360e770-a4e6", "release prep"),
+            (1, "2360e771-0000", "worker"),
+            (2, "99999999-0000", "Worker"),
+            (2, "1744e4f4-ffff", "other bench"),
+        ] {
+            fleet.hosts[host].directory.apply_push(
+                &json!({"type": "agent_update", "payload": {"kind": "upsert",
+                    "agent": {"id": id, "title": title, "status": "idle"}}}),
+            );
+        }
+        let named = |near: &str, key: &str| {
+            (fleet.named(&HostId::new(near), key))
+                .map(|(host, agent)| format!("{}:{}", host.name(), agent.display_title()))
+        };
+        let on = |it: &str| Some(it.to_string());
+        assert_eq!(named("a", "2360e770-a4e6"), on("b:release prep"));
+        assert_eq!(named("a", "2360e770"), on("b:release prep"));
+        assert_eq!(
+            named("a", "Release Prep "),
+            None,
+            "asked for as it was typed"
+        );
+        assert_eq!(named("a", "release Prep"), on("b:release prep"));
+        // The start of two ids, and a title on two hosts: the near one's.
+        assert_eq!(named("a", "1744e4f4"), on("a:bench"));
+        assert_eq!(named("b", "1744e4f4"), None);
+        assert_eq!(named("c", "worker"), on("c:Worker"));
+        assert_eq!(named("a", "worker"), None);
+        assert_eq!(named("a", "2360e7"), None, "too short to go by");
     }
 
     #[test]

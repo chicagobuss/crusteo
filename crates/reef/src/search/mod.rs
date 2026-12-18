@@ -110,6 +110,8 @@ pub struct Search {
     /// that would have come from it, and in `/api/settings`.
     index_problem: Option<String>,
     gone: Arc<Gone>,
+    /// The only agents devices may be given anything from, if not all.
+    only: Arc<Only>,
     /// The last problem logged for each backend, so a backend that is down
     /// is not logged at every keystroke.
     logged: Mutex<HashMap<String, String>>,
@@ -148,6 +150,14 @@ enum Route<'a> {
     /// A cursor no one here gave out: nothing more to show from it.
     Stale(String),
 }
+
+/// Agents, as (host, id).
+pub type Agents = std::collections::HashSet<(String, String)>;
+/// Looked at for each answer as it goes, not once a request: a search can
+/// still be running when agents are hidden.
+type Only = std::sync::RwLock<Option<Agents>>;
+
+const ASK_OFF: &str = "Ask is off while some agents are hidden";
 
 /// Why [`Search::answer`] could not return a Find response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,9 +235,17 @@ impl Search {
             index,
             index_problem,
             gone,
+            only: Default::default(),
             logged: Mutex::new(HashMap::new()),
             admission: Arc::new(crate::server::Admission::default()),
         }
+    }
+
+    /// Gives devices nothing from agents outside `agents`, and no Ask: its
+    /// answer is free text, and could be about the others. None is every
+    /// agent. What agents ask through Reef ([`Self::answer`]) is as before.
+    pub fn show_only(&self, agents: Option<Agents>) {
+        *self.only.write().unwrap_or_else(|p| p.into_inner()) = agents;
     }
 
     pub(crate) fn admission(&self) -> &crate::server::Admission {
@@ -254,6 +272,29 @@ impl Search {
     /// The built-in index, if Reef keeps one.
     pub fn index(&self) -> Option<&Arc<Index>> {
         self.index.as_ref()
+    }
+
+    /// The agent `key` names, from its records: one no host lists any more.
+    /// Blocks on the disk.
+    pub fn recorded(&self, key: &str) -> Option<index::Recorded> {
+        self.index.as_ref()?.agent(key)
+    }
+
+    /// [`Self::recorded`] for a device. None while some agents are hidden:
+    /// whether this was one is not known.
+    pub async fn recorded_for_device(self: &Arc<Self>, key: String) -> Option<index::Recorded> {
+        let limited = || {
+            self.only
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+        };
+        if limited() {
+            return None;
+        }
+        let search = self.clone();
+        let found = tokio::task::spawn_blocking(move || search.recorded(&key)).await;
+        found.ok().flatten().filter(|_| !limited())
     }
 
     /// The recorder's sink that feeds the built-in index, if there is one.
@@ -387,7 +428,12 @@ impl Search {
             started: false,
             streaming: false,
         });
-        let mut out = Out::new(&writer);
+        let limited = (self.only.read().unwrap_or_else(|p| p.into_inner())).is_some();
+        let ask_off = verb == Verb::Ask && limited;
+        let mut out = Out::new(&writer, self.only.clone());
+        if ask_off {
+            return out.once(&json!({ "hits": [], "note": ASK_OFF })).await;
+        }
         // A client that hangs up ends the request: the backend's, dropped
         // with it, closes its connection, and an ask still waiting its turn
         // leaves the queue.
@@ -997,15 +1043,43 @@ struct Out<'w, 'a> {
     streaming: bool,
     /// The last line sent.
     last: Option<Value>,
+    only: Arc<Only>,
 }
 
 impl<'w, 'a> Out<'w, 'a> {
-    fn new(writer: &'w tokio::sync::Mutex<Writer<'a>>) -> Self {
+    fn new(writer: &'w tokio::sync::Mutex<Writer<'a>>, only: Arc<Only>) -> Self {
         Self {
             sink: Sink::Http(writer),
             streaming: false,
             last: None,
+            only,
         }
+    }
+
+    /// `answer` as the client gets it.
+    fn text(&self, answer: &Value) -> String {
+        let only = self.only.read().unwrap_or_else(|p| p.into_inner());
+        let Some(only) = only.as_ref() else {
+            return answer.to_string();
+        };
+        let mut answer = answer.clone();
+        if let Some(fields) = answer.as_object_mut() {
+            // One asked for before the agents were hidden.
+            fields.remove("answer");
+            fields.remove("agents");
+        }
+        if let Some(hits) = answer.get_mut("hits").and_then(Value::as_array_mut) {
+            hits.retain(|hit| {
+                // A message from a hidden agent is a call of the one it went
+                // to, so calls tell of others.
+                let said = matches!(hit["kind"].as_str(), Some("prompt" | "reply"));
+                let (host, agent) = (hit["host"].as_str(), hit["agent_id"].as_str());
+                said && (host.zip(agent)).is_some_and(|(host, agent)| {
+                    only.contains(&(host.to_string(), agent.to_string()))
+                })
+            });
+        }
+        answer.to_string()
     }
 
     fn capture() -> Self {
@@ -1013,6 +1087,7 @@ impl<'w, 'a> Out<'w, 'a> {
             sink: Sink::Capture,
             streaming: false,
             last: None,
+            only: Default::default(),
         }
     }
 
@@ -1054,7 +1129,7 @@ impl<'w, 'a> Out<'w, 'a> {
         if matches!(self.sink, Sink::Capture) {
             return Ok(());
         }
-        let body = answer.to_string();
+        let body = self.text(answer);
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
              Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
@@ -1077,7 +1152,7 @@ impl<'w, 'a> Out<'w, 'a> {
              Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
              Connection: close\r\n\r\n",
         );
-        let mut line = answer.to_string();
+        let mut line = self.text(answer);
         line.push('\n');
         self.write(head, line.as_bytes(), false).await?;
         Ok(())
@@ -1091,6 +1166,24 @@ impl<'w, 'a> Out<'w, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_given_only_the_agents_it_may_see() {
+        let answer = json!({ "hits": [
+            { "host": "box", "agent_id": "agt_shown", "kind": "reply", "snippet": "ok" },
+            { "host": "box", "agent_id": "agt_hidden", "kind": "reply", "snippet": "no" },
+            { "host": "other", "agent_id": "agt_shown", "kind": "reply", "snippet": "no" },
+            { "host": "box", "agent_id": "agt_shown", "kind": "tool_call", "snippet": "no" },
+            { "snippet": "whose?" }
+        ], "note": "n", "answer": "prose" });
+        let out = Out::capture();
+        assert_eq!(out.text(&answer), answer.to_string());
+        *out.only.write().unwrap() = Some(Agents::from([("box".into(), "agt_shown".into())]));
+        let given: Value = serde_json::from_str(&out.text(&answer)).unwrap();
+        assert_eq!(given["hits"], json!([answer["hits"][0]]));
+        assert_eq!(given["note"], "n");
+        assert!(given["answer"].is_null());
+    }
 
     #[test]
     fn an_ask_citing_a_deleted_agent_past_the_limit_is_withheld() {

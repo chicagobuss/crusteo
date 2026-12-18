@@ -67,6 +67,7 @@ async fn reef(daemon: &FakeDaemon, dir: &Dir) -> reef::ReefHandle {
         name: "box".into(),
         endpoint: Some(daemon.endpoint()),
         password: None,
+        disabled: false,
     }];
     let device = Device {
         name: "test phone".into(),
@@ -204,7 +205,7 @@ async fn a_turn_is_recorded_scrubbed_and_summed_up() {
         prompt["redaction"]
             .as_str()
             .unwrap()
-            .starts_with("builtin/1")
+            .starts_with("builtin/2")
     );
     // Reef's own fields aren't scrubbed: `reef@…` is no email address.
     assert!(prompt["source"].as_str().unwrap().starts_with("reef@0."));

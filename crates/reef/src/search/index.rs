@@ -688,6 +688,49 @@ impl Index {
         .unwrap_or_default()
     }
 
+    /// The agent whose id is `key`, or the only one whose id starts with it,
+    /// by its last title.
+    pub fn agent(&self, key: &str) -> Option<Recorded> {
+        if key.len() < fleet::ID_START {
+            return None;
+        }
+        self.read(&Cancel::default(), |db| {
+            // Two, to tell one from several.
+            let mut statement = db.prepare(
+                "SELECT DISTINCT agent FROM records INDEXED BY records_agent
+                 WHERE agent >= ?1 AND agent < ?2 LIMIT 2",
+            )?;
+            let ids: Vec<String> = (statement
+                .query_map(params![key, format!("{key}{}", char::MAX)], |row| {
+                    row.get(0)
+                })?)
+            .collect::<Result<_, _>>()?;
+            let id = match ids.as_slice() {
+                [id] => id,
+                _ => return Ok(None),
+            };
+            // Asked by each host: the index on agents begins with it.
+            db.query_row(
+                "SELECT r.host, r.agent, r.title FROM records r
+                 WHERE r.host IN (SELECT DISTINCT host FROM records)
+                   AND r.agent = ?1 AND r.title IS NOT NULL
+                 ORDER BY r.n DESC LIMIT 1",
+                params![id],
+                |row| {
+                    Ok(Recorded {
+                        host: row.get(0)?,
+                        id: row.get(1)?,
+                        title: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .ok()
+        .flatten()
+        .filter(|found| !self.gone.contains(&found.host, &found.id))
+    }
+
     /// Some records, newest first: for the contract check to search for.
     pub fn sample(&self, n: usize) -> Vec<Stored> {
         self.read(&Cancel::default(), |db| {
@@ -1032,6 +1075,14 @@ impl PartialEq for IndexSink {
     }
 }
 
+/// An agent as its records last had it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub host: String,
+    pub id: String,
+    pub title: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,6 +1101,28 @@ mod tests {
             "turn": "t1", "kind": kind, "partial": partial,
             "time": fleet::clock::iso_from_millis(at_ms), "body": body,
         })
+    }
+
+    #[test]
+    fn an_agent_is_named_from_its_records_by_the_start_of_its_id() {
+        let index = index(IndexConfig::default());
+        for (id, agent, title) in [
+            ("1", "1744e4f4-2f61", "bench"),
+            ("2", "1744e4f4-2f61", "bench two"),
+            ("3", "2360e770-0000", "one"),
+            ("4", "2360e770-ffff", "other"),
+        ] {
+            let mut record = record(id, agent, "reply", T0, "done", false);
+            record["agent"]["title"] = json!(title);
+            index.take(&[record], T0).unwrap();
+        }
+        let title = |key: &str| index.agent(key).map(|found| found.title);
+        assert_eq!(title("1744e4f4").as_deref(), Some("bench two"), "its last");
+        assert_eq!(title("2360e770"), None, "which of the two is not said");
+        assert_eq!(title("2360e770-ffff").as_deref(), Some("other"));
+        assert_eq!(title("1744"), None);
+        index.gone.remember("box", "1744e4f4-2f61");
+        assert_eq!(title("1744e4f4"), None, "a deleted agent is forgotten");
     }
 
     fn ask(q: &str) -> Request {

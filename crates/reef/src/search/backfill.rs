@@ -222,19 +222,10 @@ impl Backfill {
             Step::After { epoch: was, seq } => {
                 let saved = self.progress.get(key);
                 let until = saved.map_or(0, |p| p.until);
-                // The timeline started a new epoch: what was before is gone, and
-                // live recording covers what is after.
+                // The timeline started a new epoch, and live recording has only
+                // its last page: its history is read from the beginning.
                 if epoch != *was {
-                    return Landed::Page {
-                        epoch: epoch.clone(),
-                        entries: Vec::new(),
-                        progress: Progress {
-                            epoch,
-                            seq: *seq,
-                            until,
-                            done: true,
-                        },
-                    };
+                    return self.landed(key, &Step::Bounds, Ok(page));
                 }
                 // Same-epoch window trim (`cursor.seq + 1 < window.minSeq`):
                 // jump to `minSeq - 1` so history up to `until` is still read.
@@ -458,14 +449,29 @@ mod tests {
                 }
             ))
         );
-        // A reset timeline ends it.
-        let page = json!({ "epoch": "e2", "reset": true, "entries": [] });
+        // A timeline that started again is read from its beginning.
         let step = Step::After {
             epoch: "e1".into(),
             seq: 40,
         };
-        let Landed::Page { progress, .. } = backfill.landed(&key("a"), &step, Ok(page)) else {
-            panic!("a page");
+        let page = json!({ "epoch": "e2", "reset": true, "entries": [],
+                           "window": { "minSeq": 1, "maxSeq": 90 } });
+        let Landed::Begin(progress) = backfill.landed(&key("a"), &step, Ok(page)) else {
+            panic!("its beginning");
+        };
+        assert_eq!(
+            progress,
+            Progress {
+                epoch: "e2".into(),
+                seq: 0,
+                until: 90,
+                done: false
+            }
+        );
+        // An empty one has nothing to read.
+        let page = json!({ "epoch": "e2", "reset": true, "entries": [] });
+        let Landed::Begin(progress) = backfill.landed(&key("a"), &step, Ok(page)) else {
+            panic!("its beginning");
         };
         assert!(progress.done);
         backfill.saved(&key("a"), Some(progress), now);

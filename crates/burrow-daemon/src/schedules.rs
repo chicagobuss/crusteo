@@ -522,7 +522,7 @@ pub fn write(dir: &Path, schedule: &Schedule) -> std::io::Result<()> {
             format!("schedule id {:?} is unfit for a file name", schedule.id),
         ));
     }
-    std::fs::create_dir_all(dir)?;
+    burrow_provider::owner_only::folder(dir)?;
     let path = dir.join(format!("{}.json", schedule.id));
     let temp = dir.join(format!("{}.json.tmp", schedule.id));
     std::fs::write(&temp, serde_json::to_string_pretty(schedule)? + "\n")?;
@@ -718,7 +718,9 @@ async fn start(daemon: &Arc<Daemon>) {
         });
     }
     for workspace in archive {
-        if let Err(error) = crate::workspace_requests::archive_workspace(daemon, &workspace).await {
+        if let Err(error) =
+            crate::workspace_requests::archive_workspace(daemon, &workspace, false).await
+        {
             warn!(workspace, %error, "an interrupted run's workspace was not archived");
         }
     }
@@ -972,7 +974,7 @@ async fn to_new_agent(
     let keep = outcome.agent_id.is_some() && config.get("archiveOnFinish") == Some(&false.into());
     if !keep
         && let Err(error) =
-            crate::workspace_requests::archive_workspace(daemon, &workspace_id).await
+            crate::workspace_requests::archive_workspace(daemon, &workspace_id, false).await
     {
         warn!(workspace_id, %error, "a scheduled run's workspace was not archived");
     }

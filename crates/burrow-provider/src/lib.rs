@@ -229,10 +229,13 @@ pub enum ProviderEvent {
     PermissionRequested { id: String, request: Value },
     /// The provider withdrew a request it had made.
     PermissionCanceled { id: String },
-    /// Work the session runs outside a turn (an ACP agent's terminals) has
-    /// started, or all of it has stopped. While it runs, the daemon keeps
-    /// the session's CLI even when the agent is idle.
-    BackgroundWork { running: bool },
+    /// How many things the session runs outside a turn now (Claude's
+    /// background commands, an ACP agent's terminals, Codex's), and whether
+    /// something will start a turn by itself (`wakes`): a Codex terminal
+    /// never does, and a Claude task does until its notification is in.
+    /// While either holds, the daemon keeps the session's CLI even when the
+    /// agent is idle; only what wakes it keeps a caller waiting for more.
+    BackgroundWork { running: u64, wakes: bool },
     /// The provider changed mode itself (for example after a plan is approved).
     ModeChanged { mode_id: String },
     /// The session listed its own modes, which replace the provider's
@@ -426,7 +429,7 @@ impl CliInfo {
 /// directory at every launch and never removes it.
 #[derive(Default)]
 pub struct CachedVersion {
-    last: std::sync::Mutex<Option<(FileStamp, Option<String>)>>,
+    last: std::sync::Mutex<Option<(FileStamp, String)>>,
 }
 
 type FileStamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
@@ -443,13 +446,15 @@ impl CachedVersion {
         if let Some((was, version)) = last.as_ref()
             && *was == now
         {
-            return version.clone();
+            return Some(version.clone());
         }
         let version = version_line(program);
-        // Only a CLI that ran is remembered: one that could not be run this
-        // time is tried again at the next look, not taken as gone until its
-        // file changes.
-        *last = version.clone().map(|version| (now, Some(version)));
+        // Only a CLI that answered is remembered: one that could not be run
+        // this time, or ran and said nothing, is asked again at the next
+        // look, not taken at that until its file changes.
+        *last = (version.clone())
+            .filter(|version| !version.is_empty())
+            .map(|version| (now, version));
         version
     }
 }
@@ -477,6 +482,16 @@ pub fn find_program(program: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Keeps Burrow's own password from a program it starts. A session's CLI
+/// never gets it ([`SessionSpec::unset`]); this is for everything else,
+/// whose own children (a git hook, a setup script's) would inherit it.
+/// Burrow keeps it in its own environment, which it starts itself again with.
+pub fn withhold_password(command: &mut std::process::Command) -> &mut std::process::Command {
+    command
+        .env_remove("PASEO_PASSWORD")
+        .env_remove("BURROW_PASSWORD_FILE")
+}
+
 /// What `program --version` prints, or `None` when it cannot be run.
 pub fn version_line(program: &std::path::Path) -> Option<String> {
     // A CLI being written as it is launched (an upgrade landing, or another
@@ -485,7 +500,7 @@ pub fn version_line(program: &std::path::Path) -> Option<String> {
     const BUSY: i32 = 26; // ETXTBSY on Linux and macOS
     let mut tries = 0;
     let output = loop {
-        match std::process::Command::new(program)
+        match withhold_password(&mut std::process::Command::new(program))
             .arg("--version")
             .output()
         {
@@ -631,6 +646,11 @@ mod tests {
         write("1.10.0");
         assert_eq!(cached.of(&cli).as_deref(), Some("1.10.0"));
         assert_eq!(launches(), 2, "an upgraded CLI is run again");
+
+        write("");
+        assert_eq!(cached.of(&cli).as_deref(), Some(""));
+        assert_eq!(cached.of(&cli).as_deref(), Some(""));
+        assert_eq!(launches(), 4, "one that said nothing is asked again");
 
         let missing = dir.join("gone");
         assert_eq!(cached.of(&missing), None);

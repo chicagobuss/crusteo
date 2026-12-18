@@ -142,6 +142,7 @@ async fn setup(backend: &HoldBackend) -> (burrow_daemon::Running, ReefHandle, Ph
         name: "box".into(),
         endpoint: Some(running.local_addr.to_string()),
         password: None,
+        disabled: false,
     }];
     let device = Device {
         name: "test phone".into(),

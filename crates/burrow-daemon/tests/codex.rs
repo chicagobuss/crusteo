@@ -44,7 +44,13 @@ fn app_server() -> std::io::Result<Transport> {
                 Some("initialize") => {
                     say(json!({"id": id, "result": {"userAgent": "codex/0.162.1"}}))
                 }
-                Some("model/list") => say(json!({"id": id, "result": models()})),
+                // On the second page: a session that reads one has no model.
+                Some("model/list") if params["cursor"] == "more" => {
+                    say(json!({"id": id, "result": models()}))
+                }
+                Some("model/list") => {
+                    say(json!({"id": id, "result": {"data": [], "nextCursor": "more"}}))
+                }
                 Some("config/read") => say(json!({"id": id, "result": {"config": {}}})),
                 Some("collaborationMode/list") => say(json!({"id": id, "result": {"data": [
                     {"name": "Default", "mode": "default"}]}})),

@@ -1,0 +1,61 @@
+{
+  "revision": 42,
+  "served_at": "2027-01-15T07:59:00Z",
+  "pools": {
+    "claude:work": {
+      "provider": "claude",
+      "account_label": "sam@work.example",
+      "plan": "team",
+      "status": "ok",
+      "pace": {
+        "window": "session",
+        "known": true,
+        "time_left_percent": 40.0,
+        "elapsed_percent": 60.0,
+        "slack": 7.0,
+        "ratio": 1.8,
+        "dial": -0.5,
+        "severity": "onpace",
+        "use_before": null
+      },
+      "windows": [
+        {
+          "key": "session",
+          "label": "session",
+          "scope": null,
+          "used_percent": 26.0,
+          "remaining_percent": 74.0,
+          "window_seconds": 18000.0,
+          "resets_at": 1800005100.0,
+          "pace": {
+            "known": true,
+            "time_left_percent": 40.0,
+            "elapsed_percent": 60.0,
+            "slack": 7.0,
+            "ratio": 1.8,
+            "dial": -0.5,
+            "severity": "onpace"
+          }
+        },
+        {
+          "key": "weekly_all",
+          "label": "weekly",
+          "scope": null,
+          "used_percent": 39.0,
+          "remaining_percent": 61.0,
+          "window_seconds": 604800.0,
+          "resets_at": 1800258900.0,
+          "pace": {
+            "known": true,
+            "time_left_percent": 50.0,
+            "elapsed_percent": 50.0,
+            "slack": -12.0,
+            "ratio": 0.5,
+            "dial": 0.4,
+            "severity": "warn"
+          }
+        }
+      ]
+    }
+  }
+}

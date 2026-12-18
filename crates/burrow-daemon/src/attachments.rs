@@ -153,7 +153,7 @@ impl Attachments {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        burrow_provider::owner_only::folder(&self.dir).map_err(|e| e.to_string())?;
         let path = self.dir.join(format!("{hash}.{extension}"));
         if !path.is_file() {
             // Write then rename, so a reader never sees half an image; under

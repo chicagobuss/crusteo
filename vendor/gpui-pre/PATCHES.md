@@ -97,3 +97,18 @@ layout (`clamp_scroll_position`). The wheel listener (`paint_scroll_listener`)
 clamps the new offset against it. If the offset moved, the listener stops the
 event. One already at its end in that direction leaves the event to the
 scroller behind it, the way browsers chain scrolling.
+
+## A group's drag-over style shows
+
+`group_drag_over` styles an element while something is dragged over the group
+it names, but its style is applied only to an element with a hitbox, and the
+style alone did not give it one (`group_hover` does). A plain box styled that
+way never changed. It now gets a hitbox (`should_insert_hitbox`).
+
+## A file dragged in counts as the mouse
+
+Hover is off while the last input was the keyboard. A file dragged in after
+switching away with the keyboard arrives as file-drop events, which left that
+state alone, so nothing under it was hovered: no drag-over style, and the drop
+went nowhere. `dispatch_event` now takes a file drag's entry and movement as
+mouse input.

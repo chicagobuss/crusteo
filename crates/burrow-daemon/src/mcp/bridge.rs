@@ -5,9 +5,9 @@
 //! tool call holds up no other; a notification gets no answer.
 //!
 //! Without a server (no `BURROW_MCP_URL`) it is an MCP server with no
-//! tools, so an agent that loads it from a config of its own, as
-//! Antigravity does, runs as before outside Burrow. The server is never
-//! looked for: a bridge started by hand is given its address.
+//! tools, so an agent that loads it from a config of its own runs as before
+//! outside Burrow. The server is never looked for: a bridge started by hand
+//! is given its address.
 //!
 //! The token is the agent's (`BURROW_MCP_TOKEN`). A bridge given an address
 //! and no token sends the one Burrow keeps in `<home>/mcp-token`

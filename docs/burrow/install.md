@@ -35,7 +35,7 @@ and `examples/`: two systemd user units and a launchd agent (in the source tree 
 `packaging/burrow/`).
 
 ```sh
-version=0.3.0
+version=0.3.1
 target=x86_64-unknown-linux-musl
 base=https://github.com/chicagobuss/crusteo/releases/download/v$version
 curl -LO "$base/burrow-$version-$target.tar.gz"
@@ -55,7 +55,7 @@ The examples keep the binary in `~/burrow`; its state goes to `~/.burrow`.
 ```sh
 mkdir -p ~/burrow
 install -m 0755 "burrow-$version-$target/burrow" ~/burrow/
-~/burrow/burrow --version      # burrow 0.3.0 (<commit>)
+~/burrow/burrow --version      # burrow 0.3.1 (<commit>)
 ```
 
 Burrow offers each agent it finds: `claude`, `codex`, `pi`, `agy` and `cursor-agent` on PATH,
@@ -114,8 +114,8 @@ agent, under the id `external:<name>`, which no agent has, so nothing is told wh
 
 Sent to an agent mid-turn, a person's prompt cuts the turn off and starts a new one with it, as
 Paseo's CLI does. An agent's (`burrow send` run by an agent on the same host) joins the turn where
-the agent's provider can take a message mid-turn (Claude Code, Codex, Pi), and otherwise waits
-behind the turn and starts when it ends (Cursor, OpenCode, Gemini, Antigravity); `burrow send`
+the agent's provider can take a message mid-turn (Claude Code, Codex, Pi, Antigravity), and otherwise
+waits behind the turn and starts when it ends (Cursor, OpenCode, Gemini); `burrow send`
 says which and waits for the reply to its own prompt. `--queue` waits behind the turn even where
 it could join it, `--interrupt` cuts the turn off, and `--steer` joins it, which from a person
 interrupts where the provider cannot join. Run over ssh from another host, `burrow send` has no
@@ -280,6 +280,11 @@ Burrow's defaults are made for this: port 6797 (Paseo has 6767) and its own stat
 `~/.burrow` (or `$BURROW_HOME`, or `--home`). Off Paseo's port it never writes `~/.paseo`. The
 host then shows twice in clients, once per daemon; agents started on one are not on the other.
 Paseo's CLI without `--host` reaches Paseo.
+
+Two Burrows need a state folder each. One started on a folder another is using stops at once and
+says which Burrow has it (`burrow.lock` in the folder is how it knows; leave the file there), and
+so does `import-paseo`. If the other is on its way out, as when a service restarts, the new one
+waits up to 20 seconds for it.
 
 ## Paseo's daemon lock
 

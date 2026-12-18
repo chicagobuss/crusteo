@@ -2424,6 +2424,9 @@ impl Interactivity {
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
+            // crusteo: a group's drag-over style is decided against this
+            // element's own hitbox, as `group_hover` is.
+            || !self.group_drag_over_styles.is_empty()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
     }

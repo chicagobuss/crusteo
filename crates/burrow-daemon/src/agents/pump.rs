@@ -58,10 +58,11 @@ async fn run(daemon: Weak<Daemon>, agent_id: String, cell: Arc<AgentCell>, _runn
             // For tests: a batch is released (a turn ended, say), and not
             // sent yet.
             daemon.pause("queue-drain");
-            let result = {
-                let _gate = cell.op.lock().await;
-                dispatch::run(&daemon, &agent_id, &cell, &batch).await
-            };
+            // Held until the inbox has the answer: an archive in between
+            // would clear the queue without this batch, which then goes back
+            // into it and runs in the archived agent.
+            let _gate = cell.op.lock().await;
+            let result = dispatch::run(&daemon, &agent_id, &cell, &batch).await;
             // For tests: the command has been sent, and the pump has not
             // yet reported the batch. A successful start has already bound
             // its prompts under the run lock; a Stop can still settle the

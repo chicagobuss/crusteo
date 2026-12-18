@@ -173,8 +173,14 @@ impl Popout {
             weak.update(cx, |this, cx| this.can_close(cx))
                 .unwrap_or(true)
         });
-        cx.observe(&core.store, |this, _, cx| this.refresh_chrome(cx))
-            .detach();
+        cx.observe_in(&core.store, window, |this, store, window, cx| {
+            if !(store.read(cx)).shows_agent(Some(&this.host), &this.agent) {
+                this.close_filtered(window, cx);
+                return;
+            }
+            this.refresh_chrome(cx)
+        })
+        .detach();
         cx.observe(&core.nav, |this, _, cx| this.refresh_chrome(cx))
             .detach();
         // Where it is, kept in Nav as it moves (any save writes it) and
@@ -239,6 +245,16 @@ impl Popout {
             nav.set_popout((self.host.clone(), self.agent.clone()), None, cx)
         });
         let _ = main.update(cx, |_, window, _| window.activate_window());
+        window.remove_window();
+    }
+
+    /// A filter took the agent off the screen, and its window goes too, an
+    /// attachment still being read with it.
+    fn close_filtered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash_draft(cx);
+        self.core.nav.update(cx, |nav, cx| {
+            nav.set_popout((self.host.clone(), self.agent.clone()), None, cx)
+        });
         window.remove_window();
     }
 
@@ -460,14 +476,12 @@ impl Render for Popout {
                     .gap(px(6.))
                     .children(bucket.map(crate::ui::agent_dot))
                     .child(
-                        div()
-                            .min_w(px(0.))
-                            .flex()
+                        bar_item()
                             // While renaming, the editor takes the bar's room.
                             .when(editing, |slot| slot.flex_1())
                             .child(title_element),
                     )
-                    .child(place_label(
+                    .child(bar_item().child(place_label(
                         "popout-place".into(),
                         &self.core,
                         &self.host,
@@ -476,15 +490,38 @@ impl Render for Popout {
                         px(260.),
                         Anchor::TopLeft,
                         cx,
-                    ))
+                    )))
                     // Empty: this part of the bar drags the window (not
                     // while renaming, when the editor takes the room).
                     .when(!editing, |bar| bar.child(div().flex_1().min_w(px(12.))))
-                    .children(labels)
-                    .child(back)
-                    .children(unpin)
-                    .child(color),
+                    .children(labels.map(|labels| bar_item().flex_shrink_0().child(labels)))
+                    .child(bar_item().flex_shrink_0().child(back))
+                    .children(unpin.map(|unpin| bar_item().flex_shrink_0().child(unpin)))
+                    .child(bar_item().flex_shrink_0().child(color)),
             );
+        let notice = self.notice.clone().map(|notice| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(6.))
+                .bg(p.surface2)
+                .text_color(p.foreground)
+                .child(div().flex_1().min_w(px(0.)).child(notice))
+                .child(
+                    Button::new("popout-notice-dismiss")
+                        .icon(Icon::empty().path("icons/x.svg"))
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+        });
         let body =
             div()
                 .track_focus(&self.focus)
@@ -518,6 +555,7 @@ impl Render for Popout {
                 .flex_col()
                 .bg(p.surface0)
                 .child(bar)
+                .children(notice)
                 .child(
                     div()
                         .flex_1()
@@ -532,6 +570,13 @@ impl Render for Popout {
             body.into_any_element()
         }
     }
+}
+
+/// Something in the title bar to click. It occludes the bar beneath, whose
+/// whole width Windows otherwise drags the window by, taking the press before
+/// the click is made.
+fn bar_item() -> gpui_kit::gpui::Div {
+    div().min_w(px(0.)).flex().occlude()
 }
 
 gpui_kit::actions!(popout, [ClosePopout, CancelRename]);

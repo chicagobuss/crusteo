@@ -279,6 +279,7 @@ impl Stress {
             name: host_name(h),
             endpoint: None,
             password: None,
+            disabled: false,
         });
         let mut fleet = Fleet::new(configs);
         let labels: Vec<Value> = (0..self.labels)

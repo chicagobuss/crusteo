@@ -131,8 +131,9 @@ pub fn take(
 /// Burrow holds Paseo's lock (it does not beside a running Paseo).
 pub const BURROW_FILE: &str = "burrow.pid";
 
-/// Takes Burrow's own lock ([`BURROW_FILE`]) in its state directory. Two
-/// Burrows on one state directory is a mistake, said in the log.
+/// Takes Burrow's own lock ([`BURROW_FILE`]) in its state directory. It is
+/// for being found by: [`crate::home_lock`] is what keeps a second Burrow
+/// out.
 pub fn take_own(burrow_home: &Path, daemon: &crate::Daemon) -> Option<Lock> {
     let listen = daemon.local_endpoint.get()?.clone();
     let hostname = daemon.config.hostname.clone().unwrap_or_default();
@@ -147,7 +148,7 @@ pub fn take_own(burrow_home: &Path, daemon: &crate::Daemon) -> Option<Lock> {
     ) {
         Ok(Taken::Held(lock)) => Some(lock),
         Ok(Taken::Busy(pid)) => {
-            warn!(path = %path.display(), pid, "another Burrow runs on this state directory");
+            warn!(path = %path.display(), pid, "Burrow's own lock names another live process; burrow commands may not find this one");
             None
         }
         Err(err) => {
@@ -161,6 +162,12 @@ pub fn take_own(burrow_home: &Path, daemon: &crate::Daemon) -> Option<Lock> {
 /// it runs.
 pub fn running_burrow(burrow_home: &Path) -> Option<String> {
     running_listen_in(burrow_home, BURROW_FILE)
+}
+
+/// The pid too.
+pub(crate) fn running_in(burrow_home: &Path) -> Option<(u32, String)> {
+    let lock = running_lock(burrow_home, BURROW_FILE)?;
+    Some((lock.pid, lock.listen?))
 }
 
 fn take_file(
@@ -275,8 +282,12 @@ pub fn running_listen(home: &Path) -> Option<String> {
 }
 
 pub(crate) fn running_listen_in(home: &Path, file: &str) -> Option<String> {
+    running_lock(home, file)?.listen
+}
+
+fn running_lock(home: &Path, file: &str) -> Option<LockInfo> {
     let lock = parse(&read(&home.join(file)).ok()??)?;
-    owner_running(&lock).then_some(lock.listen).flatten()
+    owner_running(&lock).then_some(lock)
 }
 
 /// `isPidLockOwnerRunning`: written during this boot, and its pid runs.

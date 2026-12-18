@@ -22,6 +22,7 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// How long a child with work pending is followed
@@ -44,6 +45,28 @@ pub enum Reason {
     WasClosed,
     /// Someone other than the caller cut the turn off.
     WasCanceled,
+    /// The child was archived with the caller's prompt still queued.
+    WasArchived,
+    /// The child was deleted with the caller's prompt still queued.
+    WasDeleted,
+}
+
+/// Why an agent's queue was cleared with prompts in it (Paseo's
+/// `RecipientClosureReason`, #13284).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Closure {
+    Archived,
+    Deleted,
+}
+
+impl Closure {
+    pub fn reason(self) -> Reason {
+        match self {
+            Closure::Archived => Reason::WasArchived,
+            Closure::Deleted => Reason::WasDeleted,
+        }
+    }
 }
 
 impl Reason {
@@ -56,6 +79,8 @@ impl Reason {
             Reason::IsUnavailable => "is unavailable",
             Reason::WasClosed => "was closed",
             Reason::WasCanceled => "was canceled",
+            Reason::WasArchived => "was archived",
+            Reason::WasDeleted => "was deleted",
         }
     }
 
@@ -67,6 +92,8 @@ impl Reason {
             "is unavailable" => Reason::IsUnavailable,
             "was closed" => Reason::WasClosed,
             "was canceled" => Reason::WasCanceled,
+            "was archived" => Reason::WasArchived,
+            "was deleted" => Reason::WasDeleted,
             _ => return None,
         })
     }
@@ -76,7 +103,10 @@ impl Reason {
         match self {
             Reason::Finished => "finished",
             Reason::NeedsPermission => "permission-required",
-            Reason::WasClosed | Reason::IsUnavailable => "closed",
+            Reason::WasClosed
+            | Reason::IsUnavailable
+            | Reason::WasArchived
+            | Reason::WasDeleted => "closed",
             Reason::Errored | Reason::WasCanceled => "errored",
         }
     }
@@ -120,7 +150,7 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn plain(reason: Reason) -> Self {
+    pub fn plain(reason: Reason) -> Self {
         Notice {
             reason,
             pending_work: Vec::new(),
@@ -145,23 +175,32 @@ const KEEP_WATCHING: Decision = Decision {
     done: false,
 };
 
-/// One outcome of the child, decided (`createFollowing().decide`,
-/// `following.ts:111-130`).
-///
-/// - `reason`: how the turn ended, or what the child asks.
-/// - `work_changed`: the child's pending work changed without a turn
-///   ending (it may have settled).
-/// - `following`: the watch follows the child already.
-/// - `reported`: the child told its caller itself, this turn
-///   ([`ReportMark`]).
-/// - `pending`: what will start its next turn by itself, read now.
-pub fn decide(
-    reason: Reason,
-    work_changed: bool,
-    following: bool,
-    reported: bool,
-    pending: &[Work],
-) -> Decision {
+/// What a look at the child brought.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    /// How the turn ended, or what the child asks.
+    pub reason: Reason,
+    /// The child's pending work changed without a turn ending (it may have
+    /// settled).
+    pub work_changed: bool,
+    /// The child told its caller itself, this turn ([`ReportMark`]).
+    pub reported: bool,
+    /// Nothing but finish notices went into the turn. Telling of it would
+    /// start another such turn in the caller, and two agents that follow
+    /// each other would never stop (#11969).
+    pub notice_only: bool,
+}
+
+/// What `seen` means for the watch (`createFollowing().decide`,
+/// `following.ts:111-130`), `following` the child already or not, with
+/// `pending` what will start the child's next turn by itself, read now.
+pub fn decide(seen: Seen, following: bool, pending: &[Work]) -> Decision {
+    let Seen {
+        reason,
+        work_changed,
+        reported,
+        notice_only,
+    } = seen;
     // A permission request is a checkpoint; the caller still hears how the
     // child ends. Anything else that is not a finish ends the watch.
     if reason != Reason::Finished {
@@ -185,7 +224,7 @@ pub fn decide(
     }
     // Work that changed, or a turn the child reported itself, needs no
     // notice; the watch follows on.
-    if work_changed || reported {
+    if work_changed || reported || (following && notice_only) {
         return Decision {
             follow: true,
             ..KEEP_WATCHING
@@ -275,11 +314,22 @@ pub struct Body<'a> {
     pub title: &'a str,
     pub last_message: Option<&'a str>,
     pub permission: Option<&'a Value>,
+    /// The queued prompt the child was archived or deleted before getting.
+    pub undelivered: Option<&'a str>,
 }
 
 impl Body<'_> {
     pub fn text(&self, notice: &Notice) -> String {
         let reason = notice.reason;
+        if matches!(reason, Reason::WasArchived | Reason::WasDeleted) {
+            let message = (self.undelivered).map_or(String::new(), |id| format!(" ({id})"));
+            return format!(
+                "Agent {} {} before your queued message{message} was delivered.\n\nServer: {}",
+                self.child,
+                reason.as_str(),
+                self.server_id
+            );
+        }
         let mut sections = vec![format!(
             "Agent {} ({}) {}.",
             self.child,
@@ -348,6 +398,30 @@ mod tests {
 
     const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
+    /// A turn that ended so, with nothing more to say of it.
+    const fn ended(reason: Reason) -> Seen {
+        Seen {
+            reason,
+            work_changed: false,
+            reported: false,
+            notice_only: false,
+        }
+    }
+
+    const FINISHED: Seen = ended(Reason::Finished);
+    const NOTICED: Seen = Seen {
+        notice_only: true,
+        ..FINISHED
+    };
+    const CHANGED: Seen = Seen {
+        work_changed: true,
+        ..FINISHED
+    };
+    const REPORTED: Seen = Seen {
+        reported: true,
+        ..FINISHED
+    };
+
     fn told(decision: &Decision) -> Option<Reason> {
         decision.notice.as_ref().map(|n| n.reason)
     }
@@ -357,7 +431,7 @@ mod tests {
     /// watch with its own reason.
     #[test]
     fn a_turn_end_with_nothing_pending_is_the_last_finished() {
-        let done = decide(Reason::Finished, false, false, false, &[]);
+        let done = decide(FINISHED, false, &[]);
         assert_eq!(told(&done), Some(Reason::Finished));
         assert!(done.done && !done.follow);
         for reason in [
@@ -366,7 +440,14 @@ mod tests {
             Reason::IsUnavailable,
             Reason::WasCanceled,
         ] {
-            let ended = decide(reason, false, true, true, &[Work::Turn]);
+            let ended = decide(
+                Seen {
+                    reported: true,
+                    ..ended(reason)
+                },
+                true,
+                &[Work::Turn],
+            );
             assert_eq!(told(&ended), Some(reason), "{reason:?}");
             assert!(ended.done, "{reason:?}");
         }
@@ -376,7 +457,14 @@ mod tests {
     #[test]
     fn a_permission_request_is_a_checkpoint() {
         for following in [false, true] {
-            let asked = decide(Reason::NeedsPermission, false, following, true, &[]);
+            let asked = decide(
+                Seen {
+                    reported: true,
+                    ..ended(Reason::NeedsPermission)
+                },
+                following,
+                &[],
+            );
             assert_eq!(told(&asked), Some(Reason::NeedsPermission));
             assert!(!asked.done);
         }
@@ -387,14 +475,14 @@ mod tests {
     #[test]
     fn a_turn_end_with_work_pending_is_told_and_followed() {
         let (background, queued) = ([Work::BackgroundWork], [Work::QueuedMessages]);
-        let first = decide(Reason::Finished, false, false, false, &background);
+        let first = decide(FINISHED, false, &background);
         let notice = first.notice.clone().unwrap();
         assert_eq!(notice.pending_work, [Work::BackgroundWork]);
         assert!(first.follow && !first.done);
-        let again = decide(Reason::Finished, false, true, false, &queued);
+        let again = decide(FINISHED, true, &queued);
         assert_eq!(told(&again), Some(Reason::Finished));
         assert!(!again.done);
-        let last = decide(Reason::Finished, false, true, false, &[]);
+        let last = decide(FINISHED, true, &[]);
         assert_eq!(last.notice.unwrap().pending_work, []);
         assert!(last.done);
     }
@@ -404,15 +492,12 @@ mod tests {
     /// is ignored before the prompt's turn ends.
     #[test]
     fn a_work_change_settles_a_followed_child_only() {
-        let settled = decide(Reason::Finished, true, true, false, &[]);
+        let settled = decide(CHANGED, true, &[]);
         assert_eq!(told(&settled), Some(Reason::Finished));
         assert!(settled.done);
-        let busy = decide(Reason::Finished, true, true, false, &[Work::BackgroundWork]);
+        let busy = decide(CHANGED, true, &[Work::BackgroundWork]);
         assert_eq!((busy.notice, busy.follow, busy.done), (None, true, false));
-        assert_eq!(
-            decide(Reason::Finished, true, false, false, &[]),
-            KEEP_WATCHING
-        );
+        assert_eq!(decide(CHANGED, false, &[]), KEEP_WATCHING);
     }
 
     /// `:914`, `:976`, `:1002`: a child that reported to its caller and
@@ -420,21 +505,48 @@ mod tests {
     /// and ends silently if that work clears without another turn.
     #[test]
     fn a_child_that_reported_is_not_told_again() {
-        let quiet = decide(Reason::Finished, false, false, true, &[]);
+        let quiet = decide(REPORTED, false, &[]);
         assert_eq!(quiet.notice, None);
         assert!(quiet.done);
         let background = [Work::BackgroundWork];
-        let follows = decide(Reason::Finished, false, false, true, &background);
+        let follows = decide(REPORTED, false, &background);
         assert_eq!(follows.notice, None);
         assert!(follows.follow && !follows.done);
-        let clears = decide(Reason::Finished, true, true, true, &[]);
+        let clears = decide(
+            Seen {
+                reported: true,
+                ..CHANGED
+            },
+            true,
+            &[],
+        );
         assert_eq!(clears.notice, None);
         assert!(clears.done);
         // `:932`: an error after a report is still told.
         assert_eq!(
-            told(&decide(Reason::Errored, false, false, true, &[])),
+            told(&decide(
+                Seen {
+                    reported: true,
+                    ..ended(Reason::Errored)
+                },
+                false,
+                &[]
+            )),
             Some(Reason::Errored)
         );
+    }
+
+    /// #11969: a turn of nothing but notices is told once, and silent from
+    /// then on while work is pending; the child settling is still told.
+    #[test]
+    fn a_turn_of_only_notices_is_not_told_while_following() {
+        let background = [Work::BackgroundWork];
+        let first = decide(NOTICED, false, &background);
+        assert_eq!(told(&first), Some(Reason::Finished));
+        let again = decide(NOTICED, true, &background);
+        assert_eq!((told(&again), again.done), (None, false));
+        let last = decide(NOTICED, true, &[]);
+        assert_eq!((told(&last), last.done), (Some(Reason::Finished), true));
     }
 
     /// `:820`, with the time passed in: 24 hours after the watch began to
@@ -539,6 +651,21 @@ mod tests {
         }
         .text(&Notice::plain(Reason::Finished));
         assert!(cut.contains("[truncated 5 chars; use get_agent_activity for the full response]"));
+        // `finish-subscriptions.test.ts` at v0.21.4 (#13284): no title, and
+        // no reply of a turn that was not the message's.
+        let undelivered = Body {
+            child: "child-1",
+            server_id: "srv_x",
+            title: "Fix the build",
+            last_message: Some("Done."),
+            undelivered: Some("m1"),
+            ..Body::default()
+        };
+        assert_eq!(
+            undelivered.text(&Notice::plain(Closure::Archived.reason())),
+            "Agent child-1 was archived before your queued message (m1) was delivered.\n\nServer: srv_x"
+        );
+        assert_eq!(Reason::WasDeleted.event(), "closed");
         assert_eq!(Reason::WasCanceled.event(), "errored");
         assert_eq!(Reason::NeedsPermission.event(), "permission-required");
         assert_eq!(Reason::IsUnavailable.event(), "closed");

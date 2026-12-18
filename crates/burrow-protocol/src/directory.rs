@@ -73,6 +73,28 @@ pub struct AgentSnapshot {
     /// and sort by it. Paseo's clients drop it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<String>,
+    /// What its CLI still runs between turns. Absent with nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_work: Option<BackgroundWork>,
+    /// What it started and still waits to hear from: its background work and
+    /// the agents whose finish it is to be told (Paseo 0.21). Absent from a
+    /// daemon that does not count it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<u64>,
+}
+
+/// `AgentBackgroundWorkSummarySchema`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundWork {
+    pub count: u64,
+}
+
+impl AgentSnapshot {
+    /// Whether it waits on something it started.
+    pub fn waiting(&self) -> bool {
+        self.waiting_on.is_some_and(|n| n > 0)
+    }
 }
 
 /// The CLI an agent's process runs, and whether the host has a newer one
@@ -97,15 +119,16 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
-    /// `getAgentStatusPriority`: lower sorts first.
-    pub fn priority(self, pending_permissions: bool, requires_attention: bool) -> u8 {
+    /// `getAgentStatusPriority`: lower sorts first. An agent that waits
+    /// sorts with the running ones.
+    pub fn priority(self, pending_permissions: bool, waiting: bool, attention: bool) -> u8 {
         if pending_permissions {
             0
         } else if self == AgentStatus::Error {
             1
-        } else if self == AgentStatus::Running {
+        } else if self == AgentStatus::Running || waiting {
             2
-        } else if self == AgentStatus::Initializing || requires_attention {
+        } else if self == AgentStatus::Initializing || attention {
             3
         } else {
             4
@@ -128,7 +151,7 @@ pub struct ActiveTurn {
     pub started_at: Option<String>,
 }
 
-/// `AgentCapabilityFlagsSchema`: the six required flags.
+/// `AgentCapabilityFlagsSchema`: the six required flags, and steering.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCapabilities {
@@ -138,6 +161,11 @@ pub struct AgentCapabilities {
     pub supports_mcp_servers: bool,
     pub supports_reasoning_stream: bool,
     pub supports_tool_invocations: bool,
+    /// The running turn can take a prompt in. Paseo 0.21's app shows a steer
+    /// in the turn at once only when this says so. Absent from a record saved
+    /// before 0.3.1.
+    #[serde(default)]
+    pub supports_active_turn_steering: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +243,8 @@ pub enum StateBucket {
     NeedsInput,
     Failed,
     Running,
+    /// No turn runs, but something it started does (Paseo 0.21).
+    Waiting,
     Attention,
     Done,
 }
@@ -227,6 +257,7 @@ impl StateBucket {
             "needs_input" => StateBucket::NeedsInput,
             "failed" => StateBucket::Failed,
             "running" => StateBucket::Running,
+            "waiting" => StateBucket::Waiting,
             "attention" => StateBucket::Attention,
             _ => StateBucket::Done,
         }
@@ -238,6 +269,7 @@ impl StateBucket {
             StateBucket::NeedsInput => "needs_input",
             StateBucket::Failed => "failed",
             StateBucket::Running => "running",
+            StateBucket::Waiting => "waiting",
             StateBucket::Attention => "attention",
             StateBucket::Done => "done",
         }
@@ -248,17 +280,19 @@ impl StateBucket {
             StateBucket::NeedsInput => "Needs input",
             StateBucket::Failed => "Failed",
             StateBucket::Running => "Working",
+            StateBucket::Waiting => "Waiting",
             StateBucket::Attention => "Ready to review",
             StateBucket::Done => "Done",
         }
     }
 
     /// Sidebar status-group order.
-    pub const GROUP_ORDER: [StateBucket; 5] = [
+    pub const GROUP_ORDER: [StateBucket; 6] = [
         StateBucket::NeedsInput,
         StateBucket::Failed,
         StateBucket::Attention,
         StateBucket::Running,
+        StateBucket::Waiting,
         StateBucket::Done,
     ];
 }
@@ -307,6 +341,9 @@ pub struct WorkspaceDescriptor {
     pub background: bool,
     pub archiving_at: Option<String>,
     pub status: StateBucket,
+    /// The sum of its agents' `waitingOn` (Paseo 0.21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<u64>,
     pub status_entered_at: Option<String>,
     pub activity_at: Option<String>,
     /// Paseo 0.13's `workspaceSortTimes`: when it was made, and its agents'
@@ -480,7 +517,15 @@ pub struct AgentFilter {
     #[serde(default)]
     pub statuses: Option<Vec<AgentStatus>>,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub include_archived: Option<bool>,
+    /// Only archived agents, which implies `include_archived`.
+    #[serde(default)]
+    pub archived_only: Option<bool>,
+    /// Leaves out agents labelled with the agent that made them.
+    #[serde(default)]
+    pub exclude_subagents: Option<bool>,
     #[serde(default)]
     pub requires_attention: Option<bool>,
     #[serde(default)]

@@ -11,7 +11,9 @@
 //! providers, creating things).
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
+use fleet::filter::{Filter, shown_hosts, shown_labels};
 use fleet::sync::{Bootstrap, HostSync, Loaded, Step};
 use fleet::timeline::Follow;
 use fleet::{Connection, Fleet, HostConfig, HostId};
@@ -45,6 +47,15 @@ fn reply_error(payload: &Value) -> Option<String> {
         .as_str()
         .map(str::to_string)
         .or_else(|| (payload["accepted"] == false).then(|| "The host declined".to_string()))
+}
+
+/// What an archive left on disk, for the user.
+fn left_behind(payload: &Value) -> Option<String> {
+    let left = &payload["directoryLeftBehind"];
+    let (path, reason) = (left["path"].as_str()?, left["reason"].as_str()?);
+    Some(format!(
+        "Archived, but its worktree was kept at {path}. {reason}"
+    ))
 }
 
 async fn send_request(
@@ -93,6 +104,9 @@ impl ProvidersState {
 pub enum FleetEvent {
     /// Some host's directory or connection changed.
     Changed,
+    /// The filter changed or hides something more: what is already up may
+    /// name it.
+    Filtered,
     /// A request failed in a way the user should see.
     Toast(String),
     /// An agent finished, failed, or needs permission.
@@ -125,7 +139,18 @@ struct HostLink {
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct FleetStore {
+    /// What there is to show: all of it, unless a [`Filter`] is set.
     pub fleet: Fleet,
+    filter: Option<Arc<dyn Filter>>,
+    /// Bumped when the filter changes or hides something more, for views
+    /// that cache what they show.
+    pub filter_revision: u64,
+    /// Bumped by each [`Self::set_filter`].
+    pub filter_changes: u64,
+    /// Every saved host, also those the filter keeps off.
+    configured: Vec<HostConfig>,
+    /// Reef's label catalog, whole.
+    catalog: Option<fleet::labels::Catalog>,
     links: HashMap<HostId, HostLink>,
     sessions: HashMap<(HostId, String), Entity<AgentSession>>,
     /// Provider subagents of the agents with open conversations, by host and
@@ -201,6 +226,11 @@ pub struct FleetStore {
     /// Link health from Reef's `/api/hosts`, by host. Empty in standalone
     /// mode, where each host's own connection is read instead.
     reef_links: HashMap<HostId, LinkHealth>,
+    /// What agents no host lists any more were called, by the key a row names
+    /// them by; None for one Reef does not know, or has yet to say.
+    recorded_names: HashMap<String, Option<String>>,
+    /// Bumped when one is learnt.
+    pub names_revision: u64,
 }
 
 /// Reef mode's state, for the Hosts screen.
@@ -212,6 +242,9 @@ pub struct ReefStatus {
     /// When a list last arrived, as `now_millis`.
     pub synced_at: Option<i64>,
     pub link: crate::app::reef::ReefLink,
+    /// Every host Reef keeps in `hosts.json`, including paused hosts that
+    /// Reef is not dialing.
+    pub hosts: Vec<crate::app::reef::ReefHost>,
     /// Reef's "agents can message agents on other hosts", once read; a Reef
     /// from before the setting leaves it unknown.
     pub routing: Option<bool>,
@@ -238,9 +271,20 @@ const CHANGE_LOG_LIMIT: usize = 8192;
 impl EventEmitter<FleetEvent> for FleetStore {}
 
 impl FleetStore {
-    pub fn new(hosts: Vec<HostConfig>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        hosts: Vec<HostConfig>,
+        filter: Option<Arc<dyn Filter>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut fleet = Fleet::new(shown_hosts(hosts.clone(), filter.as_deref()));
+        fleet.set_filter(filter.clone(), None);
         let mut store = Self {
-            fleet: Fleet::new(hosts),
+            fleet,
+            filter,
+            filter_revision: 0,
+            filter_changes: 0,
+            configured: hosts,
+            catalog: None,
             links: HashMap::new(),
             sessions: HashMap::new(),
             provider_subagents: HashMap::new(),
@@ -279,6 +323,8 @@ impl FleetStore {
             images: Default::default(),
             reef: None,
             reef_links: HashMap::new(),
+            recorded_names: HashMap::new(),
+            names_revision: 0,
         };
         if let Some(stress) = crate::app::stress::from_env() {
             store.fleet = stress.fleet(now_millis());
@@ -300,6 +346,7 @@ impl FleetStore {
                     error: Some(error),
                     synced_at: None,
                     link: Default::default(),
+                    hosts: Vec::new(),
                     routing: None,
                     routing_error: None,
                     find: None,
@@ -353,6 +400,59 @@ impl FleetStore {
         .detach();
     }
 
+    /// Reef mode: adds, updates or removes a host at Reef (`POST /api/hosts`)
+    /// and applies the returned host list immediately.
+    pub fn edit_reef_hosts(
+        &mut self,
+        edit: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::gpui::Task<Result<(), String>>> {
+        let link = self.reef.as_ref().map(|status| status.link.clone())?;
+        if link.url.trim().is_empty() {
+            return None;
+        }
+        let reconnect_host = (edit["op"].as_str() == Some("update")
+            && (edit.get("endpoint").is_some()
+                || edit.get("password").is_some()
+                || edit["clear_password"].as_bool() == Some(true)))
+        .then(|| edit["name"].as_str().map(HostId::new))
+        .flatten();
+        Some(cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_spawn(async move { link.edit_hosts(&edit) })
+                .await;
+            this.update(cx, |store, cx| match answer {
+                Ok(crate::app::reef::HostList {
+                    hosts,
+                    reef_hosts,
+                    links,
+                }) => {
+                    let should_reconnect = reconnect_host.as_ref().is_some_and(|id| {
+                        store.fleet.host(id).is_some() && hosts.iter().any(|h| &h.id == id)
+                    });
+                    if let Some(status) = store.reef.as_mut() {
+                        status.error = None;
+                        status.synced_at = Some(now_millis());
+                        status.hosts = reef_hosts;
+                    }
+                    store.filter_reef_hosts();
+                    store.reef_links = links;
+                    if hosts != store.configured {
+                        store.set_hosts(hosts, cx);
+                    } else {
+                        if should_reconnect && let Some(id) = reconnect_host.as_ref() {
+                            store.reconnect(id);
+                        }
+                        cx.notify();
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            })
+            .map_err(|_| "closed".to_string())?
+        }))
+    }
+
     /// Reef mode: asks Reef for its hosts now and every
     /// [`crate::app::reef::EVERY`], and makes them the fleet when they
     /// change. A failed ask keeps the hosts there are and says why.
@@ -363,6 +463,7 @@ impl FleetStore {
             error: None,
             synced_at: None,
             link: link.clone(),
+            hosts: Vec::new(),
             routing: None,
             routing_error: None,
             find: Some(std::sync::Arc::new(crate::app::find::ReefFind::new(
@@ -401,15 +502,15 @@ impl FleetStore {
                             status.synced_at = Some(now_millis());
                             let crate::app::reef::Fetched {
                                 hosts,
+                                reef_hosts,
                                 links,
                                 labels,
                             } = fetched;
+                            status.hosts = reef_hosts;
+                            store.filter_reef_hosts();
                             store.reef_links = links;
-                            let current: Vec<HostConfig> = (store.fleet.hosts.iter())
-                                .map(|h| h.config.clone())
-                                .collect();
                             store.set_catalog(labels, cx);
-                            if hosts != current {
+                            if hosts != store.configured {
                                 store.set_hosts(hosts, cx);
                             } else {
                                 cx.notify();
@@ -517,8 +618,31 @@ impl FleetStore {
     /// Replaces the saved host list, reconnecting what changed.
     /// Saves hosts as the fleet; one without an id gets one first.
     pub fn set_hosts(&mut self, mut hosts: Vec<HostConfig>, cx: &mut Context<Self>) {
+        if self.reef.is_none()
+            && let Some(filter) = &self.filter
+        {
+            // The Hosts screen saves the hosts it shows; those it does not
+            // must not be lost with them.
+            for unseen in (self.configured.iter()).filter(|host| filter.hides_host(&host.name)) {
+                // One added by the same name does not replace what cannot be
+                // seen, with its address and password.
+                if hosts.iter().any(|host| host.name == unseen.name) {
+                    cx.emit(FleetEvent::Toast("A host has that name already".into()));
+                    hosts.retain(|host| host.name != unseen.name);
+                }
+                hosts.push(unseen.clone());
+            }
+        }
         fleet::assign_ids(&mut hosts);
         crate::app::config::save_hosts(&hosts);
+        self.configured = hosts;
+        self.show_hosts(cx);
+    }
+
+    /// Makes the fleet the saved hosts the filter lets be shown. The others
+    /// are not connected to.
+    fn show_hosts(&mut self, cx: &mut Context<Self>) {
+        let hosts = shown_hosts(self.configured.clone(), self.filter.as_deref());
         let old: HashMap<HostId, HostConfig> = self
             .fleet
             .hosts
@@ -526,6 +650,9 @@ impl FleetStore {
             .map(|h| (h.id().clone(), h.config.clone()))
             .collect();
         self.fleet = self.fleet.with_hosts(hosts.clone());
+        if self.filter.is_some() {
+            (self.fleet).set_filter(self.filter.clone(), self.catalog.as_ref());
+        }
         for config in &hosts {
             if old.get(&config.id) != Some(config) {
                 self.links.remove(&config.id);
@@ -534,6 +661,75 @@ impl FleetStore {
         }
         self.links.retain(|id, _| hosts.iter().any(|h| &h.id == id));
         self.changed(cx);
+    }
+
+    /// Keeps what `filter` names off every screen; none shows everything
+    /// again. Nothing is told to a host.
+    pub fn set_filter(&mut self, filter: Option<Arc<dyn Filter>>, cx: &mut Context<Self>) {
+        self.filter = filter;
+        self.filter_revision += 1;
+        self.filter_changes += 1;
+        self.show_labels();
+        self.fleet
+            .set_filter(self.filter.clone(), self.catalog.as_ref());
+        self.filter_reef_hosts();
+        if let Some(reef) = &self.reef {
+            // Reef's own host list has to be read again to show what the
+            // last filter took out of it.
+            let _ = reef.wake.try_send(());
+        }
+        self.show_hosts(cx);
+        cx.emit(FleetEvent::Filtered);
+    }
+
+    pub fn filter(&self) -> Option<&Arc<dyn Filter>> {
+        self.filter.as_ref()
+    }
+
+    /// Whether the filter keeps saved host `id` off.
+    pub fn hides_host(&self, id: &HostId) -> bool {
+        self.filter.as_ref().is_some_and(|filter| {
+            (self.configured.iter()).any(|host| &host.id == id && filter.hides_host(&host.name))
+        })
+    }
+
+    /// Whether agent `id` may be shown, of `host` if that is known. While a
+    /// filter is on that takes an agent listed now.
+    pub fn shows_agent(&self, host: Option<&HostId>, id: &str) -> bool {
+        if self.filter.is_none() {
+            return true;
+        }
+        match host {
+            Some(host) => self.fleet.agent(host, id).is_some(),
+            None => self.fleet.filtered() && self.fleet.shows_agent(id),
+        }
+    }
+
+    /// Whether the filter keeps something that goes by `name` off.
+    pub fn hides_name(&self, name: &str) -> bool {
+        (self.filter.as_ref()).is_some_and(|filter| filter.hides_name(name))
+    }
+
+    /// Whether `agent` of `host`, in a workspace and project called
+    /// `places`, may be shown, though the host may no longer list it.
+    pub fn shows(&self, host: &HostId, agent: &fleet::Agent, places: &[&str]) -> bool {
+        match self.fleet.host(host) {
+            Some(host) => host.shows(agent, places),
+            None => self.filter.is_none(),
+        }
+    }
+
+    fn filter_reef_hosts(&mut self) {
+        if let (Some(reef), Some(filter)) = (&mut self.reef, &self.filter) {
+            reef.hosts.retain(|host| !filter.hides_host(&host.name));
+        }
+    }
+
+    fn show_labels(&mut self) {
+        self.fleet.labels = match (&self.catalog, &self.filter) {
+            (Some(catalog), Some(filter)) => Some(shown_labels(catalog.clone(), filter.as_ref())),
+            (catalog, _) => catalog.clone(),
+        };
     }
 
     pub fn reconnect(&mut self, host: &HostId) {
@@ -555,9 +751,53 @@ impl FleetStore {
     /// The agents mid-turn on `host`, which a restart interrupts.
     pub fn running_on(&self, host: &HostId) -> usize {
         (self.fleet.host(host).into_iter())
-            .flat_map(|h| h.directory.agents.values())
+            .flat_map(|h| h.whole().agents.values())
             .filter(|a| a.archived_at.is_none() && a.bucket() == fleet::Bucket::Running)
             .count()
+    }
+
+    /// What the agent `key` names was called, once Reef has said.
+    pub fn recorded_name(&self, key: &str) -> Option<&str> {
+        self.recorded_names.get(key)?.as_deref()
+    }
+
+    /// Reef mode: asks Reef for the names of agents no host lists, once each.
+    pub fn look_up_names(&mut self, mut keys: Vec<String>, cx: &mut Context<Self>) {
+        let Some(link) = self.reef.as_ref().map(|reef| reef.link.clone()) else {
+            return;
+        };
+        keys.retain(|key| !self.recorded_names.contains_key(key));
+        if keys.is_empty() {
+            return;
+        }
+        for key in &keys {
+            self.recorded_names.insert(key.clone(), None);
+        }
+        cx.spawn(async move |this, cx| {
+            let answers = cx
+                .background_spawn(async move {
+                    (keys.into_iter())
+                        .map(|key| (link.recorded_name(&key), key))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |store, cx| {
+                for (answer, key) in answers {
+                    match answer {
+                        Ok(name) => {
+                            store.recorded_names.insert(key, name);
+                        }
+                        // Asked again by the next conversation that needs it.
+                        Err(_) => {
+                            store.recorded_names.remove(&key);
+                        }
+                    }
+                }
+                store.names_revision += 1;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Asks `host`'s daemon to restart (`restart_server_request`). The link
@@ -566,12 +806,17 @@ impl FleetStore {
         let name = self.fleet.host_name(host).to_string();
         let message = serde_json::json!({"type": "restart_server_request", "reason": "crusteo"});
         let task = self.write(host, message, cx);
+        let host = host.clone();
         cx.spawn(async move |this, cx| {
             let said = match task.await {
                 Ok(_) => format!("Restarting {name}. Crusteo reconnects once it is back."),
                 Err(error) => format!("{name} did not restart: {error}"),
             };
-            let _ = this.update(cx, |store, cx| store.toast(said, cx));
+            let _ = this.update(cx, |store, cx| {
+                if !store.hides_host(&host) {
+                    store.toast(said, cx)
+                }
+            });
         })
         .detach();
     }
@@ -635,6 +880,11 @@ impl FleetStore {
         // Acknowledgement may precede the directory push. Keep successful
         // archives disabled until an authoritative update reflects the archive.
         self.workspace_archives.retain_unsettled(&self.fleet);
+        let hid = (self.fleet.hosts.iter_mut()).fold(false, |hid, host| host.take_hid() | hid);
+        if hid {
+            self.filter_revision += 1;
+            cx.emit(FleetEvent::Filtered);
+        }
         self.revision += 1;
         let before = self.change_log.len();
         for host in &mut self.fleet.hosts {
@@ -725,7 +975,7 @@ impl FleetStore {
                     // What it ran while away is not known until bootstrap
                     // has listed every agent again (workspaces come first),
                     // so destructive actions wait for that.
-                    host.directory.agents_hydrated = false;
+                    host.update(|dir| dir.agents_hydrated = false);
                 }
                 let epoch = match self.links.get_mut(name) {
                     Some(link) => {
@@ -759,7 +1009,7 @@ impl FleetStore {
                     } else {
                         Connection::Offline(reason)
                     };
-                    host.directory.disconnected();
+                    host.update(|dir| dir.disconnected());
                 }
                 if let Some(link) = self.links.get_mut(name) {
                     link.sync.disconnected();
@@ -814,6 +1064,9 @@ impl FleetStore {
             }
             "agent_attention_required" => {
                 let agent_id = payload["agentId"].as_str().unwrap_or_default().to_string();
+                if !self.shows_agent(Some(name), &agent_id) {
+                    return;
+                }
                 let notification = &payload["notification"];
                 cx.emit(FleetEvent::Attention {
                     host: name.clone(),
@@ -852,7 +1105,7 @@ impl FleetStore {
                 let Some(host) = self.fleet.host_mut(name) else {
                     return;
                 };
-                let changed = host.directory.apply_push(&message);
+                let changed = host.update(|dir| dir.apply_push(&message));
                 if kind == "agent_update" && payload["kind"] == "upsert" {
                     self.on_agent_snapshot(name, &payload["agent"], cx);
                 }
@@ -933,7 +1186,7 @@ impl FleetStore {
                     Step::ProjectsFromWorkspaces => {
                         apply!(|store: &mut FleetStore, _cx: &mut Context<FleetStore>| {
                             if let Some(host) = store.fleet.host_mut(&name) {
-                                host.directory.projects_from_workspaces = true;
+                                host.update(|dir| dir.projects_from_workspaces = true);
                             }
                         });
                     }
@@ -948,7 +1201,7 @@ impl FleetStore {
                         };
                         apply!(|store: &mut FleetStore, cx: &mut Context<FleetStore>| {
                             if let Some(host) = store.fleet.host_mut(&name) {
-                                loaded.apply(&mut host.directory);
+                                host.update(|dir| loaded.apply(dir));
                             }
                             for agent in loaded.agent_snapshots() {
                                 store.on_agent_snapshot(&name, agent, cx);
@@ -966,7 +1219,7 @@ impl FleetStore {
             apply!(|store: &mut FleetStore, cx: &mut Context<FleetStore>| {
                 let held = match (store.links.get_mut(&name), store.fleet.host_mut(&name)) {
                     (Some(link), Some(host)) => {
-                        link.sync.finish_bootstrap(&mut host.directory, complete)
+                        host.update(|dir| link.sync.finish_bootstrap(dir, complete))
                     }
                     _ => Vec::new(),
                 };

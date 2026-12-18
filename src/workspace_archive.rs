@@ -74,9 +74,12 @@ pub fn archive_subagent(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(running) = live_agent(&core.store.read(cx).fleet, host, agent)
-        .map(|record| matches!(record.bucket(), Bucket::Running | Bucket::NeedsInput))
-    else {
+    let Some(running) = live_agent(&core.store.read(cx).fleet, host, agent).map(|record| {
+        matches!(
+            record.bucket(),
+            Bucket::Running | Bucket::Waiting | Bucket::NeedsInput
+        )
+    }) else {
         return;
     };
     let title = agent_title(core, host, agent, cx);
@@ -182,7 +185,7 @@ impl AgentCloseState {
         let workspace = record.workspace_id.clone();
         let last = workspace.as_deref().is_some_and(|workspace| {
             fleet.host(host).is_some_and(|host| {
-                !host.directory.agents.values().any(|other| {
+                !host.whole().agents.values().any(|other| {
                     other.id != agent
                         && other.archived_at.is_none()
                         && other.workspace_id.as_deref() == Some(workspace)
@@ -191,7 +194,10 @@ impl AgentCloseState {
         });
         Some(Self {
             workspace,
-            running: matches!(record.bucket(), Bucket::Running | Bucket::NeedsInput),
+            running: matches!(
+                record.bucket(),
+                Bucket::Running | Bucket::Waiting | Bucket::NeedsInput
+            ),
             last,
         })
     }
@@ -396,7 +402,9 @@ pub fn show(
         match latest {
             Ok(latest) if !plan.needs_reconfirm(&latest) => {
                 core.store.update(cx, |store, cx| {
-                    store.archive_workspace(&plan.host, &plan.workspace, cx)
+                    // Only what the dialog said would go.
+                    let force = plan.worktree_risks.dirty;
+                    store.archive_workspace(&plan.host, &plan.workspace, force, cx)
                 });
             }
             Ok(_) => {

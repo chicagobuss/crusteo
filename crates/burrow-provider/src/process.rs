@@ -77,8 +77,8 @@ pub struct Config<'a> {
     pub stderr_tail: usize,
     /// How long the CLI may take to exit once its stdout ends.
     pub exit_wait: Duration,
-    /// Whether the session stops the CLI itself, with [`Stop`], as
-    /// antigravity's `agy` does.
+    /// Whether the session stops the CLI itself, with [`Stop`]. No provider
+    /// does since `agy` runs over ACP.
     pub stops: bool,
 }
 
@@ -457,7 +457,18 @@ async fn own(
                         trace.record("in", &frame);
                         let mut line = frame.to_string();
                         line.push('\n');
-                        write_line(pipe, line.as_bytes()).await
+                        // A CLI that has stopped reading holds this for good
+                        // once the pipe is full, and must still be stopped.
+                        tokio::select! {
+                            biased;
+                            outcome = write_line(pipe, line.as_bytes()) => outcome,
+                            asked = recv_stop(&mut stops), if stops_open => {
+                                stops_open = asked.is_some();
+                                stop = Some(asked.unwrap_or(Stop::Close));
+                                WriteOutcome::Ambiguous
+                            }
+                            _ = output_tx.closed() => break None,
+                        }
                     } else {
                         WriteOutcome::Lost
                     };
@@ -960,5 +971,74 @@ mod tests {
                 assert_ne!(outcome, super::WriteOutcome::Written, "{outcome:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stuck_tests {
+    use super::*;
+
+    /// A CLI that stopped reading, with a write to it under way: too much for
+    /// the pipe.
+    fn stuck(stops: bool) -> (Command, Config<'static>, Value) {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 30"]);
+        let config = Config {
+            provider: "test",
+            stops,
+            ..Config::default()
+        };
+        (command, config, json!({"text": "x".repeat(4 << 20)}))
+    }
+
+    async fn exits(output: &mut mpsc::UnboundedReceiver<Output>) {
+        let exit =
+            async { while !matches!(output.recv().await, Some(Output::Exited { .. }) | None) {} };
+        (tokio::time::timeout(Duration::from_secs(8), exit).await).expect("it runs on");
+    }
+
+    #[tokio::test]
+    async fn a_cli_that_stopped_reading_can_be_stopped() {
+        let (command, config, frame) = stuck(true);
+        let Stoppable {
+            input,
+            stop,
+            mut output,
+        } = spawn_stoppable(command, config).unwrap();
+        input.send(frame).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.send(Stop::Close).unwrap();
+        exits(&mut output).await;
+    }
+
+    /// Its session let go of both ends: the process goes, though nobody is
+    /// left to hear of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_that_stopped_reading_goes_with_its_session() {
+        let (_, config, frame) = stuck(false);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo \"{\\\"pid\\\":$$}\"; exec sleep 30"]);
+
+        let Process { input, mut output } = spawn(command, config).unwrap();
+        let Some(Output::Message(said)) = output.recv().await else {
+            panic!("no pid");
+        };
+        let pid = said["pid"].to_string();
+        input.send(frame).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop((input, output));
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "it outlived its session");
     }
 }

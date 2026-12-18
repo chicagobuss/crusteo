@@ -126,6 +126,21 @@ pub mod feature {
     /// `compare.mode` `"all"`. Without it the app says to update the host
     /// and does not ask. Paseo 0.12.
     pub const CHECKOUT_DIFF_ALL: &str = "checkoutDiffAll";
+    /// `fetch_agent_history_request` takes `archivedOnly`,
+    /// `excludeSubagents` and the `archived_at` sort: Paseo 0.21's app lists
+    /// a workspace's archived agents only from a host that says so.
+    pub const ARCHIVED_AGENTS_FILTER: &str = "archivedAgentsFilter";
+    /// `workspace.archive.list.request`: Paseo 0.21's app finds archived
+    /// workspaces with it. Its rows offer to unarchive without looking at
+    /// `workspaceRecovery`, so a host has both or neither.
+    pub const WORKSPACE_ARCHIVE_LIST: &str = "workspaceArchiveList";
+    /// The latest archives as synced collections, which Paseo 0.21.3's app
+    /// holds so its archive opens at once.
+    pub const ARCHIVE_HEADS: &str = "archiveHeads";
+    /// `workspace.recovery.inspect.request` and `.restore.request`: an
+    /// archived workspace opened in Paseo's app says what unarchiving it
+    /// takes, and does it.
+    pub const WORKSPACE_RECOVERY: &str = "workspaceRecovery";
 }
 
 /// The P0 feature set, Paseo 0.12's background workspaces, adding and
@@ -170,6 +185,11 @@ pub const P0_FEATURES: &[&str] = &[
     feature::AGENT_MESSAGE_QUEUE,
     // Paseo 0.19.1's provider switching (crusteo 0.3.0, M7).
     feature::PROVIDER_SWITCHING,
+    // Paseo 0.21's archive (crusteo 0.3.1).
+    feature::ARCHIVED_AGENTS_FILTER,
+    feature::WORKSPACE_ARCHIVE_LIST,
+    feature::ARCHIVE_HEADS,
+    feature::WORKSPACE_RECOVERY,
 ];
 
 /// `ServerInfoStatusPayloadSchema`.
@@ -241,6 +261,14 @@ mod tests {
             assert_eq!(payload["features"][queue], true, "{queue}");
         }
         assert_eq!(payload["features"]["providerSwitching"], true);
+        for archive in [
+            "archivedAgentsFilter",
+            "workspaceArchiveList",
+            "archiveHeads",
+            "workspaceRecovery",
+        ] {
+            assert_eq!(payload["features"][archive], true, "{archive}");
+        }
         assert_eq!(payload["permissions"].as_array().unwrap().len(), 9);
     }
 }

@@ -30,8 +30,8 @@ const PAGE_ENV: &str = "REEF_PAGE";
 
 /// Requests bigger than this are not a phone's.
 const MAX_HEAD: usize = 16 * 1024;
-/// Most bytes of a JSON body for `/api/search`, `/api/ask`, `/api/labels`,
-/// `/api/settings`, and Burrow's `op::FIND`.
+/// Most bytes of a JSON body for `/api/search`, `/api/ask`, `/api/hosts`,
+/// `/api/labels`, `/api/settings`, and Burrow's `op::FIND`.
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 /// Frames from a phone are small; anything bigger is refused.
 const MAX_FRAME: usize = 64 * 1024;
@@ -43,6 +43,8 @@ const MAX_IMAGE_FRAME: usize = 12 * 1024 * 1024;
 /// itself stops reading past this, and a stranger's huge first frame is
 /// dropped long before it is buffered.
 const BEFORE_HELLO: usize = MAX_FRAME;
+const EXTENSIONS: &str = "/api/extensions/";
+const AGENTS: &str = "/api/agents/";
 /// What a desktop may send through to a daemon, as a daemon client may:
 /// paseo-client's own limits.
 const RELAY_MESSAGE: usize = 64 * 1024 * 1024;
@@ -535,7 +537,69 @@ async fn handle(
                 }
             }
         }
-        ("GET", "/api/hosts") => {
+        ("GET" | "POST", p) if p.starts_with(EXTENSIONS) => {
+            let edit = head.method == "POST";
+            if !allowed(&gate, &head) {
+                respond(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain",
+                    "Unauthorized",
+                )
+                .await
+            } else if edit && !origin_allowed(&head) {
+                respond(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    "Origin not allowed",
+                )
+                .await
+            } else {
+                stranger.welcome();
+                let body = if edit {
+                    read_body(&mut stream, &buffer[end..], head.content_length, &limits).await
+                } else {
+                    Ok(None)
+                };
+                match body {
+                    Ok(edit) => extension(&mut stream, &p[EXTENSIONS.len()..], edit, &reef).await,
+                    Err(problem) => respond_body_error(&mut stream, problem, &limits).await,
+                }
+            }
+        }
+        ("GET" | "POST", "/api/hosts") => {
+            let edit = head.method == "POST";
+            if !allowed(&gate, &head) {
+                respond(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain",
+                    "Unauthorized",
+                )
+                .await
+            } else if edit && !origin_allowed(&head) {
+                respond(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    "Origin not allowed",
+                )
+                .await
+            } else {
+                stranger.welcome();
+                let body = if edit {
+                    read_body(&mut stream, &buffer[end..], head.content_length, &limits).await
+                } else {
+                    Ok(None)
+                };
+                match body {
+                    Ok(edit) => hosts(&mut stream, edit, &reef).await,
+                    Err(problem) => respond_body_error(&mut stream, problem, &limits).await,
+                }
+            }
+        }
+        ("GET", p) if p.starts_with(AGENTS) => {
             if !allowed(&gate, &head) {
                 respond(
                     &mut stream,
@@ -546,7 +610,22 @@ async fn handle(
                 .await
             } else {
                 stranger.welcome();
-                hosts(&mut stream, &reef).await
+                let key = p[AGENTS.len()..].to_string();
+                match services.search.recorded_for_device(key).await {
+                    Some(found) => {
+                        let found = serde_json::json!({
+                            "host": found.host, "id": found.id, "title": found.title,
+                        });
+                        respond(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &found.to_string(),
+                        )
+                        .await
+                    }
+                    None => respond(&mut stream, "404 Not Found", "text/plain", "Not found").await,
+                }
             }
         }
         ("GET", p) if p.starts_with("/image/") => {
@@ -760,13 +839,37 @@ async fn settings(
     }
 }
 
-/// `/api/hosts`: the fleet for a desktop in reef mode, as JSON.
-async fn hosts(
+/// `/api/extensions/<name>`: what the extension answers, after `edit` if
+/// one came.
+async fn extension(
     stream: &mut TcpStream,
+    name: &str,
+    edit: Option<Value>,
     reef: &mpsc::UnboundedSender<FromServer>,
 ) -> std::io::Result<()> {
     let (reply, answer) = tokio::sync::oneshot::channel();
-    if reef.send(FromServer::Hosts { reply }).is_err() {
+    let name = name.to_string();
+    let asked = reef.send(FromServer::Extension { name, edit, reply });
+    match (asked, answer.await) {
+        (Ok(()), Ok(Some(Ok(answer)))) => {
+            respond(stream, "200 OK", "application/json", &answer.to_string()).await
+        }
+        (Ok(()), Ok(Some(Err(problem)))) => {
+            respond(stream, "400 Bad Request", "text/plain", &problem).await
+        }
+        (Ok(()), Ok(None)) => respond(stream, "404 Not Found", "text/plain", "Not found").await,
+        _ => respond(stream, "503 Service Unavailable", "text/plain", "Stopping").await,
+    }
+}
+
+/// `/api/hosts`: the fleet for a desktop in reef mode, after `edit` if one came, as JSON.
+async fn hosts(
+    stream: &mut TcpStream,
+    edit: Option<Value>,
+    reef: &mpsc::UnboundedSender<FromServer>,
+) -> std::io::Result<()> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    if reef.send(FromServer::Hosts { edit, reply }).is_err() {
         return respond(stream, "503 Service Unavailable", "text/plain", "Stopping").await;
     }
     match answer.await {

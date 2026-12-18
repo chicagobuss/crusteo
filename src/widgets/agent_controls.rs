@@ -4,7 +4,7 @@
 use fleet::{Agent, Bucket, HostId};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui_kit::gpui::{AnyElement, App, IntoElement, ParentElement, SharedString, Styled, div, px};
 use gpui_kit::prelude::FluentBuilder;
 use serde_json::json;
 
@@ -25,7 +25,13 @@ fn answer_in_conversation() -> AnyElement {
 }
 
 /// `scope` keeps element ids unique when the same agent is drawn in two columns.
-pub fn controls(core: &Core, host: &HostId, agent: &Agent, scope: &str) -> Option<AnyElement> {
+pub fn controls(
+    core: &Core,
+    host: &HostId,
+    agent: &Agent,
+    scope: &str,
+    cx: &App,
+) -> Option<AnyElement> {
     let p = palette();
     if let Some(request) = agent.pending_permissions.first()
         && fleet::questions::is_question(request)
@@ -61,7 +67,9 @@ pub fn controls(core: &Core, host: &HostId, agent: &Agent, scope: &str) -> Optio
                 .into_any_element(),
         );
     }
-    if let Some(request) = agent.pending_permissions.first() {
+    if let Some(request) = (agent.pending_permissions.first())
+        .filter(|request| !fleet::display::filtered_permission(&core.store.read(cx).fleet, request))
+    {
         let permission_id = request["id"].as_str()?.to_string();
         let title = request["title"]
             .as_str()

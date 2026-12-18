@@ -12,6 +12,8 @@ use serde_json::{Map, Value, json};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub id: String,
+    /// The agent's own name for the tool, which ACP has no field for.
+    pub name: Option<String>,
     pub title: String,
     pub kind: Option<String>,
     pub status: Option<String>,
@@ -45,6 +47,7 @@ pub fn merge(id: &str, update: &Value, previous: Option<&Snapshot>) -> Snapshot 
     };
     Snapshot {
         id: id.to_string(),
+        name: text("name").or_else(|| previous.and_then(|p| p.name.clone())),
         title: text("title")
             .or_else(|| previous.map(|p| p.title.clone()))
             .unwrap_or_else(|| id.to_string()),
@@ -152,6 +155,11 @@ fn call_detail(
         .or(snapshot.raw_input.as_ref())
         .cloned()
         .unwrap_or(json!({}));
+    mcp_detail(snapshot, arguments)
+}
+
+/// The detail of a call to an MCP server's tool with `arguments`.
+pub fn mcp_detail(snapshot: &Snapshot, arguments: Value) -> Value {
     let output = content_text(snapshot.content.as_deref())
         .map(|text| serde_json::from_str(&text).unwrap_or(Value::String(text)))
         .or_else(|| snapshot.raw_output.clone())

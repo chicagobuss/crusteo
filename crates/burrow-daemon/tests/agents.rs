@@ -700,11 +700,10 @@ async fn steer_joins_the_turn_and_a_plain_send_replaces_it() {
     assert_eq!(
         summary(&history),
         [
-            // The first chunk left on the leading edge, before the steer.
+            // The reply streams on past the steer, and stays one message.
             "user:slow a",
-            "assistant:echo: ",
+            "assistant:echo: a steered: b",
             "user:b",
-            "assistant:a steered: b",
             "user:slow c",
             "assistant:echo: ",
             "user:d",
@@ -716,7 +715,7 @@ async fn steer_joins_the_turn_and_a_plain_send_replaces_it() {
         .map(|i| i.turn_id.clone().unwrap_or_default())
         .collect();
     assert_eq!(turns[0], turns[2], "the steer joined turn 1");
-    assert_eq!(turns[6], "foreground-turn-3");
+    assert_eq!(turns[5], "foreground-turn-3");
     h.stop().await;
 }
 
@@ -1406,6 +1405,7 @@ async fn an_upgraded_cli_is_offered_without_a_restart() {
     let h = harness().await;
     let version = Arc::new(Mutex::new("1.0.0".to_string()));
     let finds = Arc::new(AtomicUsize::new(0));
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (old_starts, new_starts) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let old_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1417,11 +1417,14 @@ async fn an_upgraded_cli_is_offered_without_a_restart() {
             move || Some(version.lock().unwrap().clone())
         }),
         find: Box::new({
-            let (version, finds) = (version.clone(), finds.clone());
+            let (version, finds, broken) = (version.clone(), finds.clone(), broken.clone());
             let (old_starts, new_starts) = (old_starts.clone(), new_starts.clone());
             let (old_ended, overlapped) = (old_ended.clone(), overlapped.clone());
             move || {
                 finds.fetch_add(1, Ordering::SeqCst);
+                if broken.load(Ordering::SeqCst) {
+                    return None;
+                }
                 let install = match version.lock().unwrap().as_str() {
                     "1.0.0" => Install {
                         models: vec!["m-1"],
@@ -1465,9 +1468,14 @@ async fn an_upgraded_cli_is_offered_without_a_restart() {
     burrow_daemon::discovery::recheck(&h.daemon, None, false).await;
     assert_eq!(finds.load(Ordering::SeqCst), 1);
 
+    // An upgrade that cannot be looked at yet is one at the next check too.
     *version.lock().unwrap() = "1.1.0".into();
+    broken.store(true, Ordering::SeqCst);
     burrow_daemon::discovery::recheck(&h.daemon, None, false).await;
     assert_eq!(finds.load(Ordering::SeqCst), 2);
+    broken.store(false, Ordering::SeqCst);
+    burrow_daemon::discovery::recheck(&h.daemon, None, false).await;
+    assert_eq!(finds.load(Ordering::SeqCst), 3);
     let seen = h
         .until("providers update", |m| {
             m["type"] == "providers_snapshot_update"
@@ -1518,7 +1526,12 @@ async fn an_upgraded_cli_is_offered_without_a_restart() {
         m["type"] == "providers_snapshot_update"
     })
     .await;
-    assert_eq!(finds.load(Ordering::SeqCst), 3);
+    assert_eq!(finds.load(Ordering::SeqCst), 4);
+    // The same CLI, found again: the agent's session goes on.
+    h.send(&agent, "three", "m-3", None).await;
+    h.until("third turn", |m| stream_event(m, "turn_completed"))
+        .await;
+    assert_eq!(new_starts.load(Ordering::SeqCst), 1, "started again");
     h.stop().await;
 }
 

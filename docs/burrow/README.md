@@ -39,7 +39,9 @@ It runs next to Paseo's daemon until it has proved as good or better. It uses it
     starting ref), background or not, with an initial agent;
   - agents made with git options, in a new worktree or on a branch made in place;
   - `paseo.json` setup scripts, with their progress;
-  - archiving a workspace, which removes its worktree;
+  - archiving a workspace, which removes its worktree unless it has uncommitted changes, and
+    unarchiving it, which makes it again;
+  - the archive: archived workspaces and agents, listed, searched and kept in sync;
   - removing a project, which archives its open workspaces and leaves the disk as it is.
 - **Turns:** `foreground-turn-N` and `autonomous-turn-N` turn ids (UUIDs for ACP agents, as in
   Paseo), and Paseo's 60 ms coalescing of streamed text and tool updates.
@@ -61,7 +63,8 @@ It runs next to Paseo's daemon until it has proved as good or better. It uses it
   running agent keeps its CLI.
 - **Claude Code:** the user's own `claude`, driven the way Paseo's Agent SDK drives it.
   Permissions, questions, plans, steer, interrupt, resume, history from Claude's transcripts, and
-  the context meter all work.
+  the context meter all work. A steer moves the command Claude waits on to the background, so
+  Claude reads it at once; the command keeps running.
 - **Codex:** the user's own `codex`, one `codex app-server` per agent, driven the way Paseo's
   Codex adapter drives it. Models come from Codex itself. Command, file-change and MCP approvals,
   questions, steer, interrupt, mode, model and reasoning-effort changes, resume of the Codex
@@ -70,19 +73,17 @@ It runs next to Paseo's daemon until it has proved as good or better. It uses it
 - **pi:** the user's own `pi` in its RPC mode, driven the way Paseo's pi provider drives it. The
   models pi is configured with, thinking levels, steer, interrupt, resume, extension dialogs as
   questions, history from pi's session files, and the context meter all work.
-- **Antigravity:** the user's own `agy` in stream-json print mode, shown as `antigravity` as
-  Paseo 0.12's plugin shows it. Models from `agy models`, model changes, interrupt and resume
-  work. agy cannot ask for permission when another app drives it, so it runs every tool without
-  asking, and each session opens with that warning.
+- **Antigravity:** the user's own `agy`, over the Agent Client Protocol (`agy acp`), as Paseo's
+  plugin drives it. Models from `agy models`, model changes, steer, interrupt and resume work.
+  Burrow starts it so that it runs every tool without asking.
 - **Cursor:** the user's own `cursor-agent`, over the Agent Client Protocol the way Paseo's
   generic ACP client drives it. Its models and modes, tool calls, plans, permissions, interrupt and
   resume (`session/load`) work. Another ACP agent is one more configuration in
   `burrow-provider-acp`.
 - **OpenCode and Gemini:** `opencode acp` and `gemini --acp`, through the same ACP client
   ([compatibility.md](compatibility.md#opencode-and-gemini-acp)).
-- **Agent tools:** Paseo's `paseo` MCP server, for Claude, Codex, pi, the ACP agents and
-  Antigravity, which gets it from a plugin Burrow keeps in `~/.gemini/config/plugins/burrow`
-  ([compatibility.md](compatibility.md#agent-tools-mcp)).
+- **Agent tools:** Paseo's `paseo` MCP server, for Claude, Codex, pi and the ACP agents,
+  Antigravity among them ([compatibility.md](compatibility.md#agent-tools-mcp)).
 
 ### Verified against a real model
 
@@ -99,9 +100,9 @@ The same scenario through Paseo 0.12.0 and 0.11.4 gave the same conversation
 The Codex smoke test ran in WSL on codex-cli 0.162.1 with GPT-6-Luna at low effort: a plain
 turn, a command approved through a permission prompt (it wrote its file), an interrupted turn,
 then a daemon restart and a resumed turn that remembered the first answer.
-The Antigravity smoke test ran agy 1.4.2 on Gemini 3.8 Flash (low): a plain turn, a shell
-command, a refused and an accepted mode change, a model switch, an interrupted turn, then a
-daemon restart and a resumed turn that remembered the first answer.
+Antigravity was tried on agy 1.5.32 with Gemini 4 Neon (low): an agent made by an earlier build
+that still remembered its conversation, a message from another agent joining a running turn, an
+interrupted command, and a turn after it ([compatibility.md](compatibility.md#antigravity)).
 A pi smoke test ran pi 1.0.3 on Gemini 2.5 Flash-Lite: a plain turn, a bash command that
 really wrote its file, an interrupted turn, then two daemon restarts and resumed turns that
 remembered the conversation ([compatibility.md](compatibility.md#pi)).
@@ -125,7 +126,7 @@ get Paseo's answer to an unknown request, or a refusal that says so.
 | `crates/burrow-provider-claude` | Claude Code in stream-json control mode. |
 | `crates/burrow-provider-codex` | Codex through `codex app-server` (JSON-RPC over stdio). |
 | `crates/burrow-provider-pi` | pi in its JSONL RPC mode. |
-| `crates/burrow-provider-antigravity` | Antigravity's `agy` in stream-json print mode. |
+| `crates/burrow-provider-antigravity` | Antigravity's `agy acp`: what it does its own way, on `burrow-provider-acp`. |
 | `crates/burrow-provider-acp` | Agent Client Protocol agents over stdio JSON-RPC; Cursor's, OpenCode's and Gemini's configurations. |
 
 ## Run it next to Paseo
@@ -147,7 +148,7 @@ Reef.
 | `--claude-bin`, `--no-claude` | `claude` on PATH | Claude is offered when found. |
 | `--codex-bin`, `--no-codex` | `codex` on PATH | Codex is offered when found. At startup Burrow asks it for its models, which takes a second or two. |
 | `--pi-bin`, `--no-pi` | `pi` on PATH | pi is offered when found, with the models it is configured with. |
-| `--agy-bin`, `--no-agy` | `agy` on PATH | Antigravity is offered when `agy` 1.1.15 or later is found. |
+| `--agy-bin`, `--no-agy` | `agy` on PATH | Antigravity is offered when `agy` 1.5.31 or later is found, run as `<bin> acp`. |
 | `--cursor-bin`, `--no-cursor` | `cursor-agent` on PATH | Cursor is offered when found, run as `<bin> acp`. |
 | `--opencode-bin`, `--no-opencode` | `opencode` on PATH | OpenCode is offered when found, run as `<bin> acp`. |
 | `--gemini-bin`, `--no-gemini` | `gemini` on PATH | Gemini CLI is offered when found, run as `<bin> --acp`. |
@@ -164,10 +165,10 @@ Other settings:
   user's whole Codex config (`config/read`) and hook paths; scrub those too.
 - `BURROW_PI_TRACE=<dir>` does the same for each pi process. A recording contains pi's system
   prompt, with the user's skills and context files, so scrub it too.
-- `BURROW_ACP_TRACE=<dir>` does the same for each ACP agent session, Cursor's included.
+- `BURROW_ACP_TRACE=<dir>` does the same for each ACP agent session, Cursor's included;
+  Antigravity's go to `BURROW_AGY_TRACE=<dir>`.
 - `burrow mcp-bridge` is not for people: it is the stdio MCP server Burrow hands ACP agents that
-  take no HTTP servers, and Antigravity through its plugin, relaying to the agent tools with the
-  URL and token in its environment (`BURROW_MCP_URL`, `BURROW_MCP_TOKEN`). Without a URL it is a
+  take no HTTP servers, relaying to the agent tools with the URL and token in its environment (`BURROW_MCP_URL`, `BURROW_MCP_TOKEN`). Without a URL it is a
   server with no tools. Given a URL and no token, it sends the token in `<home>/mcp-token`
   (`--home`, `$BURROW_HOME`, else `~/.burrow`), that of a client that is not an agent.
 - `<home>/mcp-token` is the token for the agent tools of a client that is not an agent, which gets
@@ -212,8 +213,8 @@ What is skipped, with one line each:
   `cursor-yolo`) and internal agents;
 - files and registry entries that do not parse, such as a label with a colour outside Paseo's
   ten;
-- archived projects and workspaces, unless an imported active agent sits in one: Burrow
-  cannot archive either, so they would come back unarchived;
+- archived projects and workspaces, unless an imported active agent sits in one, which then
+  comes back unarchived;
 - an older copy of a record that Paseo left behind under another cwd slug;
 - feature toggles (`features`) and MCP or tool-policy settings, which Burrow does not
   implement.
@@ -245,6 +246,7 @@ cargo test -p burrow-protocol -p burrow-daemon -p burrow-provider -p burrow-prov
 | `burrow-daemon/tests/codex.rs` | A Codex agent through the daemon against a scripted app-server: the providers snapshot, turn ids, runtime info, usage, an approval, the timeline |
 | `burrow-provider-pi/tests/replay.rs` | The pi adapter against scripted RPC transcripts, and one real Gemini session, recorded and scrubbed; no process, no model |
 | `burrow-provider-acp/tests/replay.rs` | The ACP session against scripted agent transcripts, the catalog probe, and one real Cursor session and its resume, recorded and scrubbed; no process, no model |
+| `burrow-provider-antigravity/tests/session.rs` | Antigravity's session against a scripted `agy acp`: messages joining a turn, stops, errors, resuming; no process, no model |
 | `burrow-daemon/examples/smoke.rs` | Not a test: it drives one real agent (Claude by default; Codex with `first codex <model>`, Antigravity with `agy`, pi with `pi <model>`, Cursor with `cursor <model>`) through any daemon and logs every frame, for live and differential checks. Every turn is a real model call. |
 
 ## Shared wire primitives

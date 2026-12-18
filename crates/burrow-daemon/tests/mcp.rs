@@ -210,7 +210,7 @@ async fn agents_see_paseos_own_catalogue_and_a_strange_token_sees_nothing() {
     assert_eq!(notify(&as_agent), true);
     assert_eq!(notify(&top_level), false);
     // Paseo 0.19.1's `send_agent_prompt`: agents can queue behind a running
-    // turn, and are answered at once; other clients steer or interrupt.
+    // turn, and are answered at once. Other clients can since 0.21.4.
     let send = |reply: &Value| {
         (reply["result"]["tools"].as_array().unwrap().iter())
             .find(|t| t["name"] == "send_agent_prompt")
@@ -223,7 +223,10 @@ async fn agents_see_paseos_own_catalogue_and_a_strange_token_sees_nothing() {
         behaviors(&agents)["enum"],
         json!(["interrupt", "steer", "queue"])
     );
-    assert_eq!(behaviors(&others)["enum"], json!(["interrupt", "steer"]));
+    assert_eq!(
+        behaviors(&others)["enum"],
+        json!(["interrupt", "steer", "queue"])
+    );
     let said = agents["description"].as_str().unwrap();
     assert!(said.contains("The response returns at once."), "{said}");
     let described = behaviors(&agents)["description"].clone();
@@ -658,6 +661,24 @@ async fn a_prompt_for_a_busy_unsteerable_agent_waits_and_its_notice_is_its_own()
         "{guidance}"
     );
 
+    // A client that is no agent may have its prompt wait too. The follow-up
+    // an agent is told about would not carry this one.
+    let queued = h
+        .tool(
+            h.top(),
+            "send_agent_prompt",
+            json!({"agentId": busy, "prompt": "third", "activeTurnBehavior": "queue"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued["deliveryStatus"], "queued", "{queued}");
+    assert_eq!(queued["activeTurnBehavior"], "queue", "{queued}");
+    let guidance = queued["guidance"].as_str().unwrap();
+    assert!(
+        guidance.starts_with("Accepted into the queue."),
+        "{guidance}"
+    );
+
     // The notice is of the turn the message started, not the one before.
     let notice = timeout(WAIT, async {
         loop {
@@ -956,6 +977,76 @@ async fn cancelling_by_a_title_or_an_id_prefix_says_it_stopped_a_running_turn() 
     h.stop().await;
 }
 
+/// Paseo 0.21.4's #12505: a CLI that ignores Stop is ended with its turn,
+/// after the grace, or at once when Stop is pressed again. The agent goes on
+/// from its next prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cli_that_ignores_stop_is_ended() {
+    let h = harness().await;
+    h.daemon.agents.register(Arc::new(Deaf(EchoProvider {
+        chunk_delay: Duration::from_millis(2),
+        slow_delay: Duration::from_secs(120),
+    })));
+    let (patient, pressed) = (busy_deaf_agent(&h).await, busy_deaf_agent(&h).await);
+    let stop = |agent: &str| {
+        let client = h.client.clone();
+        let request = json!({"type": "cancel_agent_request", "agentId": agent});
+        tokio::spawn(async move { client.request(request).await.unwrap() })
+    };
+    let began = std::time::Instant::now();
+    let (first, waiting) = (stop(&pressed), stop(&patient));
+    // A double click is one Stop.
+    let double = stop(&pressed);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(!first.is_finished() && !double.is_finished());
+    let again = stop(&pressed).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(8), "at once");
+    for reply in [again, first.await.unwrap(), double.await.unwrap()] {
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(reply["agent"]["status"], "idle", "{reply}");
+    }
+    assert!(!waiting.is_finished(), "that one is given its grace");
+    let waited = waiting.await.unwrap();
+    assert!(waited["error"].is_null(), "{waited}");
+    assert_eq!(waited["agent"]["status"], "idle", "{waited}");
+
+    // A prompt that is taking the turn's place waits longer for it than a Stop
+    // does, and does not keep the Stop waiting.
+    let replaced = busy_deaf_agent(&h).await;
+    let token = Some(h.daemon.mcp.token(&h.agent().await));
+    let replacing = json!({"agentId": replaced, "prompt": "instead",
+                           "activeTurnBehavior": "interrupt", "notifyOnFinish": false});
+    (h.tool(token, "send_agent_prompt", replacing).await).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = stop(&replaced);
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let began = std::time::Instant::now();
+    let again = stop(&replaced).await.unwrap();
+    assert!(again["error"].is_null(), "{again}");
+    assert!(began.elapsed() < Duration::from_secs(5), "{began:?}");
+    assert_eq!(first.await.unwrap()["agent"]["status"], "idle");
+
+    for agent in [&pressed, &patient] {
+        let sent = h
+            .request(
+                json!({"type": "send_agent_message_request", "agentId": agent,
+                            "text": "still there?", "messageId": format!("m-next-{agent}")}),
+            )
+            .await;
+        assert_eq!(sent["disposition"], "started", "{sent}");
+        let done = h
+            .request(json!({"type": "wait_for_finish_request", "agentId": agent,
+                            "timeoutMs": 10_000}))
+            .await;
+        assert_eq!(done["status"], "idle", "{done}");
+        let said: String = (h.timeline(agent).await.iter())
+            .filter_map(|item| item["text"].as_str())
+            .collect();
+        assert!(said.contains("echo: still there?"), "{said}");
+    }
+    h.stop().await;
+}
+
 /// Starts a turn on a new agent of the `deaf` provider, which cannot be
 /// replaced, and returns its id.
 async fn busy_deaf_agent(h: &Harness) -> String {
@@ -1076,7 +1167,10 @@ async fn heartbeats_belong_to_their_agent_and_workspaces_are_made_and_renamed() 
         )
         .await
         .unwrap();
-    assert_eq!(archived["archivedAgentIds"], json!([]));
+    assert_eq!(
+        archived,
+        json!({"workspaceId": workspace, "archivedAgentIds": [], "removedDirectory": false})
+    );
     let unknown = h
         .tool(h.top(), "list_terminals", json!({}))
         .await

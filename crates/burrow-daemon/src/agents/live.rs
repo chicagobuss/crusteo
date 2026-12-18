@@ -22,7 +22,7 @@ use super::inbox::Facts;
 use super::permissions::{attention, resolved};
 use super::placement::{AGENT_UNSET, agent_env};
 use super::turn::{CancelCause, Pending, Retire, TurnKey, TurnOutcome};
-use super::{capabilities, last_turn_number, modes, publish, record, stream, update};
+use super::{Offered, capabilities, last_turn_number, modes, publish, record, stream, update};
 use crate::clock;
 use crate::coalesce::{Coalescer, coalescable};
 use crate::daemon::Daemon;
@@ -30,6 +30,10 @@ use crate::store::StoreEvent;
 
 /// How long an interrupt may take before the daemon gives up on it.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(15);
+/// The same for a Stop, whose turn is then ended anyway ([`force_stop`]):
+/// before crusteo gives up on the request, at 15 s, so it hears that the
+/// agent stopped.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// A running agent: the session's command channel and turn state.
 pub(super) struct Live {
@@ -37,6 +41,8 @@ pub(super) struct Live {
     pub(super) generation: u64,
     pub(super) commands: mpsc::UnboundedSender<Command>,
     pub(super) provider: Arc<dyn Provider>,
+    /// Which install of the provider's CLI it runs ([`super::Offered`]).
+    pub(super) install: u64,
     pub(super) info: ProviderInfo,
     /// The agent's cell, which holds its run ([`Live::run`]).
     pub(super) cell: Arc<AgentCell>,
@@ -51,9 +57,12 @@ pub(super) struct Live {
     /// switch takes it to let go of the session ([`Live::detach`]), so no
     /// event of the old provider lands after the switch's row.
     gate: Mutex<()>,
-    /// Set once a provider switch let go of the session: what its CLI says
-    /// from then on touches nothing of the agent's.
+    /// Set once a provider switch or a Stop its CLI ignored let go of the
+    /// session: what the CLI says from then on touches nothing of the agent's.
     detached: std::sync::atomic::AtomicBool,
+    /// Set by a Stop that ends the CLI ([`force_stop`]): whoever waits for an
+    /// interrupt of its turn gives up, and lets go of the agent's lock.
+    forced: watch::Sender<bool>,
     /// Rows the event loop holds to run together ([`Coalescer`]): written
     /// when it flushes them, or by a switch letting go of the session.
     held: Mutex<Coalescer>,
@@ -99,12 +108,13 @@ pub(super) fn ensure_live(daemon: &Arc<Daemon>, agent_id: &str) -> Result<Arc<Li
         ((snapshot, config, counter), Vec::new())
     });
     let snapshot = snapshot.ok_or_else(|| format!("Agent not found: {agent_id}"))?;
-    let provider = daemon.agents.provider(&snapshot.provider).ok_or_else(|| {
+    let offered = daemon.agents.offered(&snapshot.provider).ok_or_else(|| {
         format!(
             "Agent {agent_id} references unavailable provider '{}'",
             snapshot.provider
         )
     })?;
+    let provider = &offered.provider;
     let resume = snapshot
         .persistence
         .as_ref()
@@ -132,14 +142,14 @@ pub(super) fn ensure_live(daemon: &Arc<Daemon>, agent_id: &str) -> Result<Arc<Li
         mcp_servers: crate::mcp::servers_for(daemon, agent_id),
     };
     if let Some(session_id) = &spec.resume {
-        import_history(daemon, agent_id, &provider, &spec.cwd, session_id);
+        import_history(daemon, agent_id, provider, &spec.cwd, session_id);
     }
     let opening = provider.opening_items(&spec);
     let session = provider.start(spec).map_err(|err| err.to_string())?;
     for item in opening {
         record(daemon, agent_id, None, item);
     }
-    let live = install(&cell, &provider, session.commands, turn_counter);
+    let live = install(&cell, &offered, session.commands, turn_counter);
     drop(cells);
     run_session(daemon, agent_id, &cell, &live, Vec::new(), session.events);
     Ok(live)
@@ -178,7 +188,7 @@ pub(super) fn import_history(
 /// in the cell's slot. Its event loop is not running yet ([`run_session`]).
 pub(super) fn install(
     cell: &Arc<AgentCell>,
-    provider: &Arc<dyn Provider>,
+    offered: &Offered,
     commands: mpsc::UnboundedSender<Command>,
     turn_counter: u64,
 ) -> Arc<Live> {
@@ -187,14 +197,16 @@ pub(super) fn install(
     let live = Arc::new(Live {
         generation,
         commands,
-        provider: provider.clone(),
-        info: provider.info(),
+        provider: offered.provider.clone(),
+        install: offered.install,
+        info: offered.provider.info(),
         cell: cell.clone(),
         orphan: Mutex::new(RunState::default()),
         ended: watch::channel(false).0,
         active_at: Mutex::new(Instant::now()),
         gate: Mutex::new(()),
         detached: Default::default(),
+        forced: watch::channel(false).0,
         held: Mutex::new(Coalescer::default()),
     });
     cell.set_session(live.clone());
@@ -381,6 +393,7 @@ pub(super) fn session_exited(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Li
         // Forgotten last: until then, a sender finds this session and
         // waits for the lock.
         daemon.agents.forget(agent_id);
+        daemon.waiting.changed(agent_id);
     } else {
         // Let go of already, or replaced: what it asked since goes too.
         deny_pending(daemon, agent_id, live);
@@ -534,16 +547,18 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
                 );
             }
         }
-        ProviderEvent::BackgroundWork { running } => {
-            let current = {
+        ProviderEvent::BackgroundWork { running, wakes } => {
+            let (current, before) = {
                 let mut state = live.run();
                 state.background = running;
-                matches!(state, RunGuard::Cell(_))
+                let before = std::mem::replace(&mut state.wakes, wakes);
+                (matches!(state, RunGuard::Cell(_)), before)
             };
             // A followed agent may have settled (`crate::mcp::finish`).
-            if current {
-                live.cell.happened(Happened::BackgroundWork { running });
+            if current && wakes != before {
+                live.cell.happened(Happened::BackgroundWork { wakes });
             }
+            daemon.waiting.changed(agent_id);
         }
         ProviderEvent::Steered { message_id, answer } => {
             // The steer's own turn: one answered after that turn ended has
@@ -553,7 +568,13 @@ fn on_event(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>, event: Provi
                 match state.run.as_mut() {
                     Some(run) => {
                         let turn_id = run.turn_id.clone();
-                        run.take_steer(&message_id).map(|steer| (turn_id, steer))
+                        let steer = run.take_steer(&message_id);
+                        if answer == SteerAnswer::Joined
+                            && steer.as_ref().is_some_and(|steer| !steer.notice_only)
+                        {
+                            run.notice_only = false;
+                        }
+                        steer.map(|steer| (turn_id, steer))
                     }
                     None => None,
                 }
@@ -883,19 +904,34 @@ fn finish_turn(
         } else {
             AgentStatus::Idle
         };
-        if !agent.requires_attention && !matches!(end, TurnEnd::Closed) {
+        let unread = agent
+            .requires_attention
+            .then_some(agent.attention_reason)
+            .flatten();
+        if !matches!(end, TurnEnd::Closed) {
+            // An error outranks an unread finish, which would show the
+            // failure as done (Paseo's `raiseErrorAttention`).
             let reason = if failed {
-                Some(AttentionReason::Error)
+                matches!(unread, None | Some(AttentionReason::Finished))
+                    .then_some(AttentionReason::Error)
             } else if was_running {
                 Some(AttentionReason::Finished)
             } else {
                 None
             };
-            if let Some(reason) = reason {
-                agent.requires_attention = true;
-                agent.attention_reason = Some(reason);
-                agent.attention_timestamp = Some(clock::now_iso());
-                raised = Some(reason);
+            match (reason, unread) {
+                // The unread finish stays as it was; the notifier knows
+                // whether the person heard of it yet.
+                (Some(AttentionReason::Finished), Some(AttentionReason::Finished)) => {
+                    raised = reason;
+                }
+                (Some(reason), _) if !agent.requires_attention || failed => {
+                    agent.requires_attention = true;
+                    agent.attention_reason = Some(reason);
+                    agent.attention_timestamp = Some(clock::now_iso());
+                    raised = Some(reason);
+                }
+                _ => {}
             }
         }
     });
@@ -941,6 +977,7 @@ fn finish_turn(
             outcome: ended,
             upto,
             running,
+            notice_only: run.notice_only,
         });
         // A turn that ended without its CLI saying it began still had its
         // prompts: they are taken up at its end. A Stop's hand-back made
@@ -1009,6 +1046,7 @@ pub(super) fn abandon_turn(daemon: &Daemon, agent_id: &str, live: &Live, turn_id
             outcome: ended,
             upto,
             running: false,
+            notice_only: run.notice_only,
         });
     }
     run.complete(outcome);
@@ -1096,6 +1134,7 @@ pub(super) async fn interrupt_turn(
         });
     }
     let mut ended = live.ended.subscribe();
+    let mut forced = live.forced.subscribe();
     let finished = async {
         tokio::select! {
             // Closed: the run was dropped unfinished, with its session's run.
@@ -1103,16 +1142,24 @@ pub(super) async fn interrupt_turn(
             _ = ended.wait_for(|ended| *ended) => {}
         }
     };
-    if tokio::time::timeout(INTERRUPT_GRACE, finished)
-        .await
-        .is_err()
-    {
+    let grace = match cause {
+        CancelCause::Stop => STOP_GRACE,
+        _ => INTERRUPT_GRACE,
+    };
+    let gave_up = tokio::select! {
+        biased;
+        () = finished => false,
+        _ = forced.wait_for(|forced| *forced) => true,
+        () = tokio::time::sleep(grace) => true,
+    };
+    if gave_up {
         // Not cut off after all: the turn ends as if nobody had asked. A
-        // stronger ask made since (a Stop over this replacement) stands,
-        // until its own wait gives up.
+        // stronger ask made since (a Stop over this replacement) stands, as
+        // does a Stop's own, which ends the turn yet.
         let mut state = live.run();
         if let Some(run) = state.run.as_mut().filter(|run| run.turn_id == turn_id)
             && run.cancel.as_ref() == Some(&cause)
+            && cause != CancelCause::Stop
         {
             run.cancel = None;
         }
@@ -1131,6 +1178,41 @@ pub(super) async fn interrupt_turn(
     Ok(true)
 }
 
+/// Ends the turn `turn_id`, which its CLI did not when a Stop asked: it may
+/// be stuck, or have taken the interrupt and gone on (Paseo's
+/// `forceInterrupt`, #12505). The CLI goes with the turn, since nothing else
+/// is sure to stop it, and the agent's next prompt starts another on the
+/// same conversation.
+pub(super) async fn force_stop(
+    daemon: &Arc<Daemon>,
+    agent_id: &str,
+    live: &Arc<Live>,
+    turn_id: &str,
+) {
+    live.forced.send_replace(true);
+    let _op = live.cell.op.lock().await;
+    {
+        let _gate = live.gate();
+        if live.run().active_turn() != Some(turn_id) {
+            // It ended by itself: the session goes on.
+            live.forced.send_replace(false);
+            return;
+        }
+        warn!(
+            agent_id,
+            turn = turn_id,
+            "the agent's CLI did not stop its turn; ending the CLI"
+        );
+        // What it said until now is the chat's, and nothing after.
+        live.flush_held(daemon, agent_id);
+        live.detach();
+        let canceled = TurnEnd::Canceled("Interrupted".into());
+        finish_turn(daemon, agent_id, live, None, canceled);
+    }
+    super::idle::retire(daemon, agent_id, live);
+    update(daemon, agent_id, |agent| agent.cli = None);
+}
+
 /// A session whose CLI ended as a provider switch cut its turn off: the
 /// turn ends canceled, for the switch, as one the CLI canceled would; what
 /// it asked is denied, and the session is let go of. The agent does not
@@ -1144,6 +1226,7 @@ fn let_go_ended(daemon: &Arc<Daemon>, agent_id: &str, live: &Arc<Live>) {
         deny_pending(daemon, agent_id, live);
         update(daemon, agent_id, |agent| agent.cli = None);
         daemon.agents.forget(agent_id);
+        daemon.waiting.changed(agent_id);
     } else {
         deny_pending(daemon, agent_id, live);
     }
@@ -1176,13 +1259,13 @@ impl Live {
         }
     }
 
-    /// Whether a provider switch let go of the session.
+    /// Whether the session was let go of with its CLI still talking.
     pub(super) fn is_detached(&self) -> bool {
         self.detached.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// A provider switch lets go of the session: from now on nothing its
-    /// CLI says is the agent's. Called with [`gate`](Self::gate) held.
+    /// Lets go of the session: from now on nothing its CLI says is the
+    /// agent's. Called with [`gate`](Self::gate) held.
     pub(super) fn detach(&self) {
         self.detached
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1198,7 +1281,7 @@ impl Live {
     pub(super) fn busy(&self) -> bool {
         let pending = self.current() && self.cell.has_pending();
         let run = self.run();
-        run.run.is_some() || run.asking() || run.background || pending
+        run.run.is_some() || run.asking() || run.background > 0 || run.wakes || pending
     }
 
     /// Whether this is still the agent's session: not let go of, and not

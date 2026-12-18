@@ -18,6 +18,9 @@
 //! - [`Setting`]s, one line of text each, such as a service's address, in
 //!   Settings under Extensions and kept in `integrations.json`.
 //!
+//! An extension can also keep hosts and agents off every view
+//! ([`Extension::filter`]).
+//!
 //! [`lua`] loads toolbar items from scripts.
 
 use std::cell::RefCell;
@@ -45,6 +48,13 @@ pub struct Host {
 pub trait Extension {
     /// What it adds, asked once when the window opens.
     fn contribute(&self, host: &Host, window: &mut Window, cx: &mut App) -> Contributions;
+
+    /// What to keep off the screen from the start, asked before any host is
+    /// connected to; the first extension that gives one has its way. Change
+    /// it later with [`crate::app::FleetStore::set_filter`].
+    fn filter(&self) -> Option<Arc<dyn fleet::filter::Filter>> {
+        None
+    }
 }
 
 /// An extension's parts. Leave out what it does not use.
@@ -59,6 +69,7 @@ pub struct Contributions {
     pub usage: Option<Arc<dyn UsageSource>>,
     /// Offered even while the extension is off, so it can be turned on.
     pub settings: Vec<Setting>,
+    pub toggles: Vec<Toggle>,
 }
 
 /// A setting an extension keeps in `integrations.json` under [`Self::key`]:
@@ -74,6 +85,21 @@ pub struct Setting {
     pub parse: ParseSetting,
     pub changed: SettingChanged,
 }
+
+/// A switch among the [`Setting`]s, which the extension keeps itself. Unlike
+/// them it stays there while a filter ([`Extension::filter`]) is on, so it
+/// must not say what is hidden.
+#[derive(Clone)]
+pub struct Toggle {
+    pub id: &'static str,
+    pub title: SharedString,
+    pub description: SharedString,
+    pub on: Rc<dyn Fn() -> bool>,
+    pub set: SetToggle,
+}
+
+/// Told a [`Toggle`] was switched on or off.
+pub type SetToggle = Rc<dyn Fn(bool, &mut App)>;
 
 /// Opens Settings at its Extensions section, where every extension's
 /// [`Setting`]s are: for an entry such as "Notes settings…" in a toolbar
@@ -533,6 +559,7 @@ pub struct Contributed {
     pub workspace_actions: Vec<WorkspaceAction>,
     pub needs: Vec<Rc<dyn NeedsSource>>,
     pub settings: Vec<Setting>,
+    pub toggles: Vec<Toggle>,
 }
 
 impl Contributed {
@@ -557,6 +584,12 @@ pub(crate) fn take_pending(cx: &mut App) -> Vec<Box<dyn Extension>> {
     cx.try_global::<Pending>()
         .map(|pending| pending.0.take())
         .unwrap_or_default()
+}
+
+/// The filter to start with ([`Extension::filter`]).
+pub(crate) fn pending_filter(cx: &App) -> Option<Arc<dyn fleet::filter::Filter>> {
+    let pending = cx.try_global::<Pending>()?;
+    (pending.0.borrow().iter()).find_map(|extension| extension.filter())
 }
 
 /// The extensions every crusteo has.

@@ -197,6 +197,8 @@ struct Client {
 #[derive(Default)]
 pub struct Clients {
     by_connection: Mutex<HashMap<u64, Client>>,
+    /// Each agent's unread finish that someone was alerted to.
+    told_finish: Mutex<HashMap<String, String>>,
 }
 
 /// Who hears about an agent that needs attention.
@@ -271,6 +273,32 @@ impl Clients {
         // first in its list.
         states.sort_by_key(|(connection, _)| *connection);
         plan(&states, agent_id, pushable, now_ms)
+    }
+
+    /// [`Self::plan`] for a finish while `unread_at` stamps the agent's
+    /// unread finish. An agent can finish many times before anyone reads it
+    /// (it answers each event of a background task); the person hears of it
+    /// once. A finish nobody was alerted to, the agent being on screen, does
+    /// not count (`planOncePerUnreadFinish`).
+    pub fn plan_finish(&self, agent_id: &str, unread_at: &str, now_ms: i64) -> Plan {
+        let mut told = self.told_finish.lock().unwrap_or_else(|p| p.into_inner());
+        if told.get(agent_id).map(String::as_str) == Some(unread_at) {
+            return Plan {
+                in_app: None,
+                push: false,
+            };
+        }
+        let plan = self.plan(agent_id, true, now_ms);
+        if plan.push || plan.in_app.is_some() {
+            told.insert(agent_id.to_string(), unread_at.to_string());
+        }
+        plan
+    }
+
+    /// The agent is gone.
+    pub fn forget_agent(&self, agent_id: &str) {
+        let mut told = self.told_finish.lock().unwrap_or_else(|p| p.into_inner());
+        told.remove(agent_id);
     }
 }
 
@@ -467,6 +495,25 @@ mod tests {
         clients.subscribed(1, "sub-2", true);
         clients.gone(1);
         assert!(clients.plan("agent", true, now).push);
+    }
+
+    #[test]
+    fn an_unread_finish_is_told_once_but_not_while_on_screen() {
+        let clients = Clients::default();
+        let now = clock::now_ms();
+        clients.subscribed(1, "sub-1", true);
+        clients.heartbeat(1, present(now, true, Some("agent")));
+        let quiet = Plan {
+            in_app: None,
+            push: false,
+        };
+        assert_eq!(clients.plan_finish("agent", "t1", now), quiet, "on screen");
+        clients.heartbeat(1, present(now, true, None));
+        assert_eq!(clients.plan_finish("agent", "t1", now).in_app, Some(1));
+        assert_eq!(clients.plan_finish("agent", "t1", now), quiet, "told");
+        assert_eq!(clients.plan_finish("agent", "t2", now).in_app, Some(1));
+        clients.forget_agent("agent");
+        assert_eq!(clients.plan_finish("agent", "t2", now).in_app, Some(1));
     }
 
     #[test]

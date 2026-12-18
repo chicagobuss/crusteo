@@ -11,7 +11,15 @@ use sha2::{Digest, Sha256};
 use super::config::{Pattern, Redact, SinkRedact};
 
 /// Bumped whenever a built-in pattern changes.
-const BUILTIN_VERSION: &str = "builtin/1";
+const BUILTIN_VERSION: &str = "builtin/2";
+
+/// Tool input and output strings are cut to this many characters.
+const TOOL_TEXT_MAX: usize = 4000;
+
+/// Names of fields whose value is a secret whatever it looks like, in any
+/// case: `<NAME>` in the patterns below. A token only at the end: agents'
+/// tools are full of `max_tokens` and `tokenizer`.
+const SECRET_NAME: &str = r"[\w-]*(?:(?:SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY)[\w-]*|TOKEN)";
 
 /// The hook's (`fleet-emit.sh`) patterns, in its order: keys and tokens,
 /// PEM blocks, credentials in URLs, email addresses. Work agents can hold
@@ -42,6 +50,15 @@ const BUILTIN: &[(&str, &str)] = &[
         r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|APIKEY|API_KEY|PRIVATE_KEY)[A-Z0-9_]*)\s*[=:]\s*\S+",
         "${1}=[REDACTED]",
     ),
+    // The same as JSON writes them, and as JSON inside a JSON string does.
+    (
+        r#"(?i)"(<NAME>)"\s*:\s*"(?:[^"\\]|\\.)*"#,
+        r#""${1}": "[REDACTED]"#,
+    ),
+    (
+        r#"(?i)\\"(<NAME>)\\"\s*:\s*\\"(?:[^"\\]|\\[^"])*"#,
+        r#"\"${1}\": \"[REDACTED]"#,
+    ),
     (r"\b[a-z]{2,10}://[^\s/@]+:[^\s/@]+@", "[URL-CREDS]@"),
     (r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", "[EMAIL]"),
 ];
@@ -55,8 +72,10 @@ const CONTENT: &[&str] = &["text", "prompt", "reply", "tool", "todo"];
 #[derive(Debug, Clone)]
 pub struct Chain {
     stages: Vec<(Regex, String)>,
+    /// The names whose values are scrubbed whole; none without the built-ins.
+    secret_names: Option<Regex>,
     drop: BTreeSet<String>,
-    /// Which rules scrubbed a record: `builtin/1`, plus a short hash of
+    /// Which rules scrubbed a record: `builtin/2`, plus a short hash of
     /// the custom rules when there are any.
     pub version: String,
 }
@@ -65,6 +84,7 @@ impl Chain {
     pub fn new(config: &Redact) -> Result<Self, String> {
         let mut chain = Self {
             stages: Vec::new(),
+            secret_names: None,
             drop: BTreeSet::new(),
             version: if config.builtin {
                 BUILTIN_VERSION
@@ -75,9 +95,12 @@ impl Chain {
         };
         if config.builtin {
             for (regex, replace) in BUILTIN {
-                let regex = Regex::new(regex).expect("a built-in pattern compiles");
+                let regex = Regex::new(&regex.replace("<NAME>", SECRET_NAME));
+                let regex = regex.expect("a built-in pattern compiles");
                 chain.stages.push((regex, (*replace).into()));
             }
+            let names = Regex::new(&format!("(?i)^{SECRET_NAME}$"));
+            chain.secret_names = Some(names.expect("a built-in pattern compiles"));
         }
         chain.add(&config.patterns, &config.drop)?;
         Ok(chain)
@@ -139,17 +162,30 @@ impl Chain {
                 tool.remove("output");
             }
         }
-        // The searchable text is made from what the drops left, so a part
-        // dropped is in no field and not in `body` either, and then scrubbed
-        // whole, so a pattern that spans two of its parts is caught too.
-        let body = self.text(&body(record));
         // What agents and people wrote, not Reef's own fields: `reef@0.1.0`
-        // in `source` looks like an email address.
+        // in `source` looks like an email address. A title is often the
+        // first prompt's words.
         for field in CONTENT {
             if let Some(value) = record.get_mut(*field) {
                 self.scrub(value);
             }
         }
+        for title in ["/agent/title", "/workspace/title"] {
+            if let Some(value) = record.pointer_mut(title) {
+                self.scrub(value);
+            }
+        }
+        // Cut only now: a secret cut in two looks like none.
+        for part in ["/tool/input", "/tool/output"] {
+            if let Some(value) = record.pointer_mut(part) {
+                *value = clip(value.take());
+            }
+        }
+        // The searchable text is made from what is left, so a part dropped,
+        // or a value scrubbed for its name, is not in `body` either, and
+        // then scrubbed whole, so a pattern that spans two of its parts is
+        // caught too.
+        let body = self.text(&body(record));
         record["body"] = Value::String(body);
         record["redaction"] = Value::String(self.version.clone());
         true
@@ -159,10 +195,38 @@ impl Chain {
         match value {
             Value::String(text) => *text = self.text(text),
             Value::Array(items) => items.iter_mut().for_each(|item| self.scrub(item)),
-            Value::Object(fields) => fields.values_mut().for_each(|field| self.scrub(field)),
+            Value::Object(fields) => {
+                for (name, field) in fields {
+                    let secret = (self.secret_names.as_ref())
+                        .is_some_and(|names| field.is_string() && names.is_match(name));
+                    match secret {
+                        true => *field = "[REDACTED]".into(),
+                        false => self.scrub(field),
+                    }
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// Long strings cut short, at a character boundary.
+pub(super) fn clip(mut value: Value) -> Value {
+    fn walk(value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                if let Some((at, _)) = text.char_indices().nth(TOOL_TEXT_MAX) {
+                    text.truncate(at);
+                    text.push('…');
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(walk),
+            Value::Object(fields) => fields.values_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut value);
+    value
 }
 
 /// A record's searchable text, one string whatever its kind (the table in
@@ -257,18 +321,67 @@ mod tests {
                 "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY----- after",
                 "[PEM] after",
             ),
+            (
+                r#"{"db_password": "hunt\"er2", "user": "me", "apiKey":"k1"}"#,
+                r#"{"db_password": "[REDACTED]", "user": "me", "apiKey": "[REDACTED]"}"#,
+            ),
+            (
+                r#"{"max_tokens": "4096", "tokenizer": "cl100k"}"#,
+                r#"{"max_tokens": "4096", "tokenizer": "cl100k"}"#,
+            ),
+            (
+                r#"curl -d "{\"password\": \"hunter2\", \"user\": \"me\"}""#,
+                r#"curl -d "{\"password\": \"[REDACTED]\", \"user\": \"me\"}""#,
+            ),
         ];
         for (text, want) in cases {
             assert_eq!(chain.text(text), want, "{text}");
         }
         // The default drops tool output, which the name says too.
-        assert!(chain.version.starts_with("builtin/1+"));
+        assert!(chain.version.starts_with("builtin/2+"));
         let bare = Chain::new(&Redact {
             drop: vec![],
             ..Redact::default()
         })
         .unwrap();
-        assert_eq!(bare.version, "builtin/1");
+        assert_eq!(bare.version, "builtin/2");
+    }
+
+    /// What no pattern on one string can see: a value that is a secret for
+    /// its field's name, and one the length limit would cut in two.
+    #[test]
+    fn a_secret_is_known_by_its_field_and_found_before_the_cut() {
+        let chain = keeping_everything();
+        let padding = "x".repeat(TOOL_TEXT_MAX - 30);
+        let url = "https://me:hunter2hunter2hunter2@git.test/x";
+        let mut record = json!({ "kind": "tool_call",
+            "agent": { "id": "a1", "title": "Use PASSWORD=hunter2" },
+            "tool": { "name": "login", "input": { "password": "hunter2", "max_tokens": 5,
+                "nested": [{ "accessToken": "hunter2" }], "command": format!("{padding} {url}") } } });
+        assert!(chain.apply(&mut record));
+        let input = &record["tool"]["input"];
+        assert_eq!(input["password"], "[REDACTED]");
+        assert_eq!(input["nested"][0]["accessToken"], "[REDACTED]");
+        assert_eq!(input["max_tokens"], 5);
+        assert_eq!(record["agent"]["title"], "Use PASSWORD=[REDACTED]");
+        assert!(!record.to_string().contains("hunter2"), "{record}");
+        // Without the built-ins, a name says nothing.
+        let mut bare = json!({ "kind": "tool_call", "tool": { "input": { "password": "x" } } });
+        let off = Redact {
+            builtin: false,
+            ..Redact::default()
+        };
+        assert!(Chain::new(&off).unwrap().apply(&mut bare));
+        assert_eq!(bare["tool"]["input"]["password"], "x");
+    }
+
+    #[test]
+    fn long_tool_text_is_cut_at_a_character() {
+        let mut record = json!({ "kind": "tool_call", "tool": { "input": "é".repeat(5000) } });
+        assert!(keeping_everything().apply(&mut record));
+        let cut = format!("{}…", "é".repeat(TOOL_TEXT_MAX));
+        assert_eq!(record["tool"]["input"], cut);
+        assert_eq!(record["body"], cut);
     }
 
     #[test]
@@ -283,7 +396,7 @@ mod tests {
             ..Redact::default()
         };
         let chain = Chain::new(&config).unwrap();
-        assert!(chain.version.starts_with("builtin/1+") && chain.version.len() == 18);
+        assert!(chain.version.starts_with("builtin/2+") && chain.version.len() == 18);
         let mut record = json!({ "kind": "tool_call", "text": "CUS-42 for dev@example.test",
             "source": "reef@0.1.0-beta.4",
             "tool": { "name": "Bash", "input": { "command": "ls" }, "output": "x" } });

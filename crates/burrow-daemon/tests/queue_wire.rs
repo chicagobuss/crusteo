@@ -828,3 +828,34 @@ async fn a_client_without_the_behaviours_gets_paseos_mapping() {
     }
     h.stop().await;
 }
+
+/// Paseo 0.21.4's #12571: a queued prompt does not vanish as it goes. Its row
+/// is in the conversation before it leaves the queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_prompt_is_in_the_conversation_before_it_leaves_the_queue() {
+    let mut h = harness().await;
+    let (agent, cli, first) = h.running_turn().await;
+    let mut wire = Wire::connect(&h.running).await;
+    wire.request(json!({"type": "agent.timeline.set_subscription.request", "agentIds": [agent]}))
+        .await;
+    wire.request(sync(&agent)).await;
+    wire.request(person_queued(&agent, "and then this")).await;
+    cli.complete(&first);
+    let mut seen: Vec<&str> = Vec::new();
+    while !seen.contains(&"dequeued") {
+        let message = match wire.pushed.pop_front() {
+            Some(message) => message,
+            None => wire.frame().await,
+        };
+        let payload = &message["payload"];
+        let event = &payload["event"];
+        let said = match message["type"].as_str().unwrap() {
+            "agent.queue.update" if event["removals"][0].is_object() => "dequeued",
+            "agent_stream" if event["item"]["text"] == "and then this" => "row",
+            _ => continue,
+        };
+        seen.push(said);
+    }
+    assert_eq!(seen, ["row", "dequeued"]);
+    h.stop().await;
+}

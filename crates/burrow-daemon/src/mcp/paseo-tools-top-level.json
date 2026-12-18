@@ -123,7 +123,7 @@
     {
       "name": "archive_workspace",
       "title": "Archive workspace",
-      "description": "Archive a workspace and everything it owns.",
+      "description": "Archive a workspace. Keep worktrees with uncommitted changes unless force is true.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
@@ -131,6 +131,9 @@
           "workspaceId": {
             "type": "string",
             "minLength": 1
+          },
+          "force": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -227,17 +230,18 @@
     {
       "name": "send_agent_prompt",
       "title": "Send agent prompt",
-      "description": "Send a prompt to an agent. A running turn is interrupted unless activeTurnBehavior is steer.",
+      "description": "Send a prompt to an agent. With activeTurnBehavior queue, ordinary prompts wait for a running turn to end. Some provider commands can run alongside an active turn. The default is interrupt.",
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "type": "object",
         "properties": {
           "activeTurnBehavior": {
-            "description": "Default \"interrupt\": the running turn stops and a new turn starts with the prompt. \"steer\": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead.",
+            "description": "Default \"interrupt\": the running turn stops and a new turn starts with the prompt. \"steer\": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead. \"queue\": ordinary prompts wait for the running turn to end. Some provider commands can run alongside an active turn.",
             "type": "string",
             "enum": [
               "interrupt",
-              "steer"
+              "steer",
+              "queue"
             ]
           },
           "agentId": {

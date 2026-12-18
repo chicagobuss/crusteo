@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use crate::merge::Merged;
-use crate::{Pace, Pool, Severity, Window};
+use crate::{Pace, Pool, ServedPoolPace, ServedWindowPace, Severity, Window};
 
 /// One account's gauge.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,15 +52,112 @@ pub fn rows(merged: &Merged, now: i64) -> Vec<Row> {
         .collect()
 }
 
+fn pace_from_window_served(served: &ServedWindowPace, window: &Window) -> Option<Pace> {
+    if !served.known {
+        return None;
+    }
+    Some(Pace {
+        slack: served.slack?,
+        ratio: served.ratio,
+        remaining: window.remaining_percent.clamp(0., 100.),
+        used: window.used_percent.clamp(0., 100.),
+        time_left_percent: served.time_left_percent?,
+    })
+}
+
+fn pace_from_pool_served(served: &ServedPoolPace, binding: Option<&Window>) -> Option<Pace> {
+    if !served.known {
+        return None;
+    }
+    Some(Pace {
+        slack: served.slack?,
+        ratio: served.ratio,
+        remaining: binding.map_or(0., |w| w.remaining_percent.clamp(0., 100.)),
+        used: binding.map_or(100., |w| w.used_percent.clamp(0., 100.)),
+        time_left_percent: served.time_left_percent?,
+    })
+}
+
+fn usable_served_pool(
+    pool: &Pool,
+    stale: bool,
+    retained: bool,
+    now: i64,
+) -> Option<(&ServedPoolPace, Option<&Window>)> {
+    if stale || retained {
+        return None;
+    }
+    let served = pool.pace.as_ref()?;
+    if served.served_at_unix > 0 && crate::is_stale(served.served_at_unix, now) {
+        return None;
+    }
+    match &served.window {
+        Some(key) => pool
+            .windows
+            .iter()
+            .find(|w| w.key == *key)
+            .map(|window| (served, Some(window))),
+        None => Some((served, None)),
+    }
+}
+
+fn served_use_before(pool: &Pool, served: &ServedPoolPace) -> Option<Window> {
+    let ub = served.use_before.as_ref()?;
+    if let Some(window) = pool.windows.iter().find(|w| w.key == ub.window) {
+        let mut window = window.clone();
+        window.remaining_percent = ub.remaining_percent;
+        window.used_percent = (100. - ub.remaining_percent).clamp(0., 100.);
+        window.resets_at = ub.resets_at;
+        Some(window)
+    } else {
+        Some(Window {
+            key: ub.window.clone(),
+            label: ub.label.clone(),
+            scope: String::new(),
+            used_percent: (100. - ub.remaining_percent).clamp(0., 100.),
+            remaining_percent: ub.remaining_percent,
+            window_seconds: 0.,
+            resets_at: ub.resets_at,
+            pace: None,
+        })
+    }
+}
+
 fn row(pool: &Pool, pools: &[Pool], served_at_unix: i64, now: i64) -> Row {
     // Each gauge dims on its own numbers going stale.
     let stale = crate::is_stale(served_at_unix, now);
     let retained = pool.retained();
-    let binding = crate::constraining_window(pool, now);
-    let pace = binding.and_then(|window| crate::pace(window, now));
-    let severity = binding
-        .map(|window| crate::severity(window, now))
-        .unwrap_or(Severity::Unknown);
+    let served = usable_served_pool(pool, stale, retained, now);
+    let (binding, pace, severity, needle, use_before) = if let Some((served, binding)) = served {
+        let pace = pace_from_pool_served(served, binding);
+        let needle = if served.known {
+            served.dial.map(|dial| dial * 90.)
+        } else {
+            None
+        };
+        (
+            binding,
+            pace,
+            served.severity,
+            needle,
+            served_use_before(pool, served),
+        )
+    } else {
+        let binding = crate::constraining_window(pool, now);
+        let pace = binding.and_then(|window| crate::pace(window, now));
+        let severity = binding
+            .map(|window| crate::severity(window, now))
+            .unwrap_or(Severity::Unknown);
+        let needle = pace.as_ref().and_then(crate::needle_degrees);
+        // Stale numbers, or ones a failed read left, must not invite a
+        // launch.
+        let use_before = if stale || retained {
+            None
+        } else {
+            crate::use_before_reset(pool, now).cloned()
+        };
+        (binding, pace, severity, needle, use_before)
+    };
     let slack = pace
         .map(|pace| {
             let rounded = pace.slack.round() as i64;
@@ -76,16 +173,17 @@ fn row(pool: &Pool, pools: &[Pool], served_at_unix: i64, now: i64) -> Row {
         served_at_unix,
         stale,
         retained,
-        tip: window_tip(pool, binding, served_at_unix, now, stale),
-        groups: groups(pool, now),
-        needle: pace.as_ref().and_then(crate::needle_degrees),
-        // Stale numbers, or ones a failed read left, must not invite a
-        // launch.
-        use_before: if stale || retained {
-            None
-        } else {
-            crate::use_before_reset(pool, now).cloned()
-        },
+        tip: window_tip_with_pace(pool, binding, pace, served_at_unix, now, stale),
+        groups: groups_with_served(
+            pool,
+            now,
+            served.is_some(),
+            binding.map(|w| w.key.as_str()),
+            pace,
+            severity,
+        ),
+        needle,
+        use_before,
         binding: binding.cloned(),
         pace,
         severity,
@@ -104,10 +202,33 @@ pub fn window_tip(
     now: i64,
     stale: bool,
 ) -> String {
+    let retained = pool.retained();
+    let served = usable_served_pool(pool, stale, retained, now);
+    let pace = binding.and_then(|window| {
+        if let Some((served_pool, _)) = served {
+            return window
+                .pace
+                .as_ref()
+                .map(|wp| pace_from_window_served(wp, window))
+                .unwrap_or_else(|| pace_from_pool_served(served_pool, Some(window)));
+        }
+        crate::pace(window, now)
+    });
+    window_tip_with_pace(pool, binding, pace, served_at_unix, now, stale)
+}
+
+fn window_tip_with_pace(
+    pool: &Pool,
+    binding: Option<&Window>,
+    pace: Option<Pace>,
+    served_at_unix: i64,
+    now: i64,
+    stale: bool,
+) -> String {
     let mut lines = vec![format!("{} {}", pool.provider, pool.account_label)];
     let retained = pool.retained();
     if let Some(binding) = binding {
-        lines.push(describe_window(binding, now, retained));
+        lines.push(describe_window_with_pace(binding, pace, now, retained));
     }
     if retained {
         lines.extend(failure_text(pool));
@@ -147,7 +268,25 @@ pub fn last_updated(read_at: i64, now: i64) -> String {
 /// whose reset has gone by says so rather than that it resets now, as
 /// Paseo's does: its numbers are from before.
 pub fn describe_window(window: &Window, now: i64, retained: bool) -> String {
-    let pace = crate::pace(window, now)
+    let pace = if !retained {
+        if let Some(served) = &window.pace {
+            pace_from_window_served(served, window)
+        } else {
+            crate::pace(window, now)
+        }
+    } else {
+        crate::pace(window, now)
+    };
+    describe_window_with_pace(window, pace, now, retained)
+}
+
+fn describe_window_with_pace(
+    window: &Window,
+    pace: Option<Pace>,
+    now: i64,
+    retained: bool,
+) -> String {
+    let pace = pace
         .and_then(|pace| crate::ratio_text(&pace))
         .map(|text| format!(", {text}"))
         .unwrap_or_default();
@@ -214,6 +353,33 @@ pub struct Line {
 /// own, "All models" beside others. A name that says no period takes one
 /// from the window's length.
 pub fn groups(pool: &Pool, now: i64) -> Vec<Group> {
+    let served = usable_served_pool(pool, false, pool.retained(), now);
+    let (binding_key, binding_pace, binding_severity) = match served {
+        Some((served, binding)) => (
+            binding.map(|w| w.key.as_str()),
+            pace_from_pool_served(served, binding),
+            served.severity,
+        ),
+        None => (None, None, Severity::Unknown),
+    };
+    groups_with_served(
+        pool,
+        now,
+        served.is_some(),
+        binding_key,
+        binding_pace,
+        binding_severity,
+    )
+}
+
+fn groups_with_served(
+    pool: &Pool,
+    now: i64,
+    use_served: bool,
+    binding_key: Option<&str>,
+    binding_pace: Option<Pace>,
+    binding_severity: Severity,
+) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     for window in &pool.windows {
         let (name, period) = name_and_period(window);
@@ -222,10 +388,33 @@ pub fn groups(pool: &Pool, now: i64) -> Vec<Group> {
         } else {
             window.scope.clone()
         };
+        let (pace, severity) = if use_served {
+            if let Some(served) = &window.pace {
+                (
+                    pace_from_window_served(served, window).and_then(|p| crate::pace_brief(&p)),
+                    served.severity,
+                )
+            } else if binding_key == Some(window.key.as_str()) {
+                (
+                    binding_pace.and_then(|p| crate::pace_brief(&p)),
+                    binding_severity,
+                )
+            } else {
+                (
+                    crate::pace(window, now).and_then(|pace| crate::pace_brief(&pace)),
+                    crate::severity(window, now),
+                )
+            }
+        } else {
+            (
+                crate::pace(window, now).and_then(|pace| crate::pace_brief(&pace)),
+                crate::severity(window, now),
+            )
+        };
         let line = Line {
             period,
-            pace: crate::pace(window, now).and_then(|pace| crate::pace_brief(&pace)),
-            severity: crate::severity(window, now),
+            pace,
+            severity,
             window: window.clone(),
         };
         match groups.iter_mut().find(|group| group.name == name) {

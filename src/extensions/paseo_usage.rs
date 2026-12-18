@@ -81,7 +81,7 @@ impl Extension for PaseoUsage {
                     let usage = core.usage.clone();
                     cx.update(|cx| {
                         usage.update(cx, |usage, cx| {
-                            usage.set_reading(&format!("paseo:{id}"), reading, cx)
+                            usage.set_host_reading(&id, name, reading, cx)
                         })
                     });
                 }

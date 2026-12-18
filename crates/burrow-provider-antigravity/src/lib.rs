@@ -1,13 +1,8 @@
 //! The Antigravity provider: runs the user's own `agy` (found on PATH, as
-//! Paseo does) in its stream-json driver mode, the way Paseo 0.12's bundled
-//! `antigravity-provider` plugin drives it. Agents show as `antigravity`,
-//! with the models `agy models` lists and one mode, `full-access`.
-//!
-//! agy reads MCP servers only from its own config and its plugins, so the
-//! agent tools come from a plugin Burrow keeps in agy's plugins folder
-//! (`burrow`, see [`AntigravityProvider::with_plugin_dir`]). It runs the
-//! stdio bridge, which finds Burrow's server and the agent's token in the
-//! environment Burrow gives agy; started any other way it has no tools.
+//! Paseo does) as an ACP agent, `agy acp`, through the client Cursor's runs
+//! through ([`burrow_provider_acp`]); [`dialect`] has what agy does its own
+//! way. Agents show as `antigravity`, with the models `agy models` lists and
+//! one mode, `full-access`.
 //!
 //! Set `BURROW_AGY_TRACE=<dir>` to record every frame each process
 //! exchanges with the CLI as JSONL (`{"dir":"in"|"out","frame":...}`).
@@ -15,10 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
-pub mod process;
-pub mod prompt;
-pub mod session;
-pub mod timeline;
+pub mod dialect;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -27,23 +19,19 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use burrow_provider::{
-    Capabilities, McpServer, Model, Provider, ProviderError, ProviderInfo,
-    Session as ProviderSession, SessionSpec,
+    Capabilities, Model, Provider, ProviderError, ProviderInfo, Session as ProviderSession,
+    SessionSpec,
 };
-use serde_json::{Map, Value, json};
+use burrow_provider_acp::process::{self, Transport};
+use burrow_provider_acp::session::{Launcher, Session, Settings};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use crate::process::Transport;
-use crate::session::{Launcher, Session, Settings};
+use crate::dialect::Antigravity;
 
 /// How long `agy --version` and `agy models` may take (Paseo's limit).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The plugin's manifest, written once: a user who disables the plugin
-/// keeps it disabled.
-pub const PLUGIN_MANIFEST: &str = r#"{"name":"burrow","description":"Paseo's agent tools for agents Burrow runs; none otherwise.","disabled":false}
-"#;
 
 /// `agy`, found and version-checked, with the models it offers.
 #[derive(Debug, Clone)]
@@ -53,8 +41,8 @@ pub struct AntigravityProvider {
     models: Arc<RwLock<Vec<Model>>>,
     refreshing: Arc<AtomicBool>,
     trace_dir: Option<PathBuf>,
-    /// Where the plugin is kept; without one, sessions get no MCP servers.
-    plugin_dir: Option<PathBuf>,
+    /// The user turned the agent tools off ([`retire_plugin`]).
+    no_tools: bool,
 }
 
 impl AntigravityProvider {
@@ -68,12 +56,15 @@ impl AntigravityProvider {
                 "agy not found on PATH ({err}). Install Antigravity, then run `agy` and sign in."
             )
         })?;
-        let version = catalog::parse_version(&text)
-            .ok_or("Could not read the Antigravity version. Update `agy` to 1.1.15 or later.")?;
+        let version = catalog::parse_version(&text).ok_or_else(|| {
+            let minimum = dotted(catalog::MIN_VERSION);
+            format!("Could not read the Antigravity version. Update `agy` to {minimum} or later.")
+        })?;
         if !catalog::supported(version) {
             return Err(format!(
-                "Antigravity {} is unsupported. Update `agy` to 1.1.15 or later.",
-                dotted(version)
+                "Antigravity {} is unsupported. Update `agy` to {} or later.",
+                dotted(version),
+                dotted(catalog::MIN_VERSION)
             ));
         }
         let provider = Self {
@@ -82,7 +73,7 @@ impl AntigravityProvider {
             models: Arc::default(),
             refreshing: Arc::default(),
             trace_dir: std::env::var_os("BURROW_AGY_TRACE").map(PathBuf::from),
-            plugin_dir: None,
+            no_tools: false,
         };
         if let Err(err) = provider.refresh_models() {
             warn!(%err, "could not read Antigravity's models");
@@ -90,35 +81,14 @@ impl AntigravityProvider {
         Ok(provider)
     }
 
-    /// Keeps the plugin in `dir` (`~/.gemini/config/plugins/burrow`),
-    /// written when a session first needs it and whenever its servers'
-    /// commands change.
-    pub fn with_plugin_dir(mut self, dir: PathBuf) -> Self {
-        self.plugin_dir = Some(dir);
+    /// Clears away the plugin Burrow kept in `dir` ([`retire_plugin`]).
+    pub fn without_plugin(mut self, dir: &Path) -> Self {
+        self.no_tools = !retire_plugin(dir);
         self
     }
 
     pub fn version(&self) -> String {
         dotted(self.version)
-    }
-
-    /// Writes what of the plugin is missing or out of date. `false` when
-    /// there is no plugin to keep.
-    fn keep_plugin(&self, config: &Value) -> std::io::Result<bool> {
-        let Some(dir) = &self.plugin_dir else {
-            return Ok(false);
-        };
-        std::fs::create_dir_all(dir)?;
-        let manifest = dir.join("plugin.json");
-        if !manifest.exists() {
-            std::fs::write(&manifest, PLUGIN_MANIFEST)?;
-        }
-        let path = dir.join("mcp_config.json");
-        let text = format!("{}\n", serde_json::to_string_pretty(config)?);
-        if std::fs::read_to_string(&path).ok() != Some(text.clone()) {
-            std::fs::write(&path, text)?;
-        }
-        Ok(true)
     }
 
     fn refresh_models(&self) -> Result<(), String> {
@@ -149,6 +119,43 @@ impl AntigravityProvider {
     }
 }
 
+const OLD_MANIFEST: &str = r#"{"name":"burrow","description":"Paseo's agent tools for agents Burrow runs; none otherwise.","disabled":false}"#;
+
+/// agy took MCP servers only from its own files before Burrow ran it over
+/// ACP, so Burrow kept a plugin in `dir` (`~/.gemini/config/plugins/burrow`).
+/// It goes, as agy would start its server beside the session's own, unless
+/// someone made it theirs: Burrow wrote two files there, and takes away only
+/// those, and only as it wrote them. `false`, and it stays, when the user had
+/// turned it off: that was how to do without the agent tools, so a session
+/// still gets none.
+fn retire_plugin(dir: &Path) -> bool {
+    let Ok(manifest) = std::fs::read_to_string(dir.join("plugin.json")) else {
+        return true;
+    };
+    let json = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
+    if json(&manifest)["disabled"] == true {
+        return false;
+    }
+    let config = dir.join("mcp_config.json");
+    let servers = json(&std::fs::read_to_string(&config).unwrap_or_default());
+    let command = &servers["mcpServers"]["paseo"]["command"];
+    let ours = (command.as_str())
+        .is_some_and(|command| Path::new(command).file_stem() == Some("burrow".as_ref()))
+        && servers
+            == serde_json::json!({"mcpServers": {"paseo": {
+                "command": command, "args": ["mcp-bridge"]}}});
+    if manifest.trim() == OLD_MANIFEST && ours {
+        let removed = (std::fs::remove_file(&config))
+            .and_then(|()| std::fs::remove_file(dir.join("plugin.json")));
+        if let Err(error) = removed {
+            warn!(%error, dir = %dir.display(), "could not remove agy's old Burrow plugin");
+        }
+        // Refused while it holds anything else, which is then not Burrow's.
+        let _ = std::fs::remove_dir(dir);
+    }
+    true
+}
+
 fn dotted(version: [u32; 3]) -> String {
     version.map(|n| n.to_string()).join(".")
 }
@@ -159,7 +166,7 @@ pub fn info(models: Vec<Model>) -> ProviderInfo {
         id: catalog::PROVIDER_ID.into(),
         label: "Antigravity".into(),
         description: Some("Antigravity CLI on your host".into()),
-        modes: catalog::modes(),
+        modes: vec![catalog::mode()],
         default_mode_id: Some(catalog::MODE.into()),
         models,
         capabilities: Capabilities {
@@ -167,11 +174,11 @@ pub fn info(models: Vec<Model>) -> ProviderInfo {
             session_persistence: true,
             dynamic_modes: true,
             // A client's `mcpServers` are not passed on; agy gets Burrow's
-            // own through the plugin.
+            // own.
             mcp_servers: false,
             reasoning_stream: true,
             tool_invocations: true,
-            steer: false,
+            steer: true,
         },
     }
 }
@@ -186,36 +193,41 @@ impl Provider for AntigravityProvider {
         )
     }
 
+    fn opens_at_start(&self) -> bool {
+        true
+    }
+
     fn start(&self, spec: SessionSpec) -> Result<ProviderSession, ProviderError> {
         self.refresh_models_if_missing();
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::unbounded_channel();
-        let mut env = spec.env.clone();
-        if let Some((config, server_env)) = plugin_mcp_config(&spec.mcp_servers) {
-            match self.keep_plugin(&config) {
-                Ok(true) => env.extend(server_env),
-                Ok(false) => {}
-                Err(error) => warn!(%error, "could not write agy's Burrow plugin; no agent tools"),
-            }
-        }
         let launcher = CliLauncher {
             binary: self.binary.clone(),
             cwd: spec.cwd.clone(),
-            env,
+            env: spec.env.clone(),
             unset: spec.unset.clone(),
             trace_dir: self.trace_dir.clone(),
         };
         let settings = Settings {
-            model: spec.model.clone(),
+            provider: catalog::PROVIDER_ID.into(),
+            permission_provider: catalog::PROVIDER_ID.into(),
+            cwd: spec.cwd,
+            model: spec.model,
+            // One that cannot be read is left for agy to refuse: without it
+            // the agent would begin again with nothing.
+            resume: (spec.resume).map(|id| dialect::conversation_id(&id).unwrap_or(id)),
+            env: spec.env,
+            unset: spec.unset,
+            mcp_servers: match self.no_tools {
+                true => Vec::new(),
+                false => spec.mcp_servers,
+            },
+            ..Settings::default()
         };
-        let resume = spec.resume.as_deref().and_then(session::conversation_id);
-        let session = Session::new(
-            launcher,
-            settings,
-            spec.system_prompt.clone(),
-            resume,
-            events,
-        );
+        let dialect = Antigravity {
+            system_prompt: spec.system_prompt.filter(|p| !p.trim().is_empty()),
+        };
+        let session = Session::new(launcher, settings, events).with_dialect(dialect);
         tokio::spawn(session.run(command_rx));
         Ok(ProviderSession {
             commands,
@@ -232,57 +244,14 @@ struct CliLauncher {
     trace_dir: Option<PathBuf>,
 }
 
-/// The launch flags, as Paseo's plugin builds them.
-pub fn arguments(cwd: &str, conversation: Option<&str>, settings: &Settings) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--add-dir",
-        cwd,
-        "--disable-slash-commands",
-        "--dangerously-skip-permissions",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    if let Some(model) = &settings.model {
-        args.extend(["--model".into(), model.clone()]);
-    }
-    if let Some(conversation) = conversation {
-        args.extend(["--conversation".into(), conversation.into()]);
-    }
-    args
-}
-
-/// The plugin's `mcp_config.json` for the servers that have a stdio form,
-/// and the environment those commands need, which agy passes on to them.
-/// The file holds no token. `None` when no server has a stdio form.
-pub fn plugin_mcp_config(servers: &[McpServer]) -> Option<(Value, Vec<(String, String)>)> {
-    let mut entries = Map::new();
-    let mut env = Vec::new();
-    for server in servers {
-        let Some(stdio) = &server.stdio else {
-            continue;
-        };
-        let entry = json!({"command": stdio.command, "args": stdio.args});
-        entries.insert(server.name.clone(), entry);
-        env.extend(stdio.env.iter().cloned());
-    }
-    (!entries.is_empty()).then(|| (json!({"mcpServers": entries}), env))
-}
+/// Full access is agy's own flag, before the subcommand. Paseo answers each
+/// permission request with yes instead.
+const ARGUMENTS: [&str; 2] = ["--dangerously-skip-permissions", "acp"];
 
 impl Launcher for CliLauncher {
-    fn launch(
-        &mut self,
-        conversation: Option<&str>,
-        settings: &Settings,
-    ) -> std::io::Result<Transport> {
+    fn launch(&mut self) -> std::io::Result<Transport> {
         let mut command = tokio::process::Command::new(&self.binary);
-        command
-            .args(arguments(&self.cwd, conversation, settings))
-            .current_dir(&self.cwd);
+        command.args(ARGUMENTS).current_dir(&self.cwd);
         for key in &self.unset {
             command.env_remove(key);
         }
@@ -303,7 +272,7 @@ fn probe(binary: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = std::process::Command::new(binary);
     // Its login is in the desktop keyring, as for a session.
     burrow_provider::session_bus::apply(&mut command);
-    let mut child = command
+    let mut child = burrow_provider::withhold_password(&mut command)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -352,81 +321,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arguments_follow_paseo() {
-        let fresh = arguments("/home/user/repo", None, &Settings::default());
-        assert_eq!(
-            fresh.join(" "),
-            "--input-format stream-json --output-format stream-json --add-dir /home/user/repo \
-             --disable-slash-commands --dangerously-skip-permissions"
-        );
-        let resumed = arguments(
-            "/home/user/repo",
-            Some("conv-1"),
-            &Settings {
-                model: Some("gemini-3.8-flash-low".into()),
-            },
-        );
-        assert!(
-            resumed
-                .join(" ")
-                .ends_with("--model gemini-3.8-flash-low --conversation conv-1")
-        );
-        assert!(!resumed.iter().any(|a| a == "--mode" || a == "--effort"));
-    }
-
-    #[test]
-    fn the_plugin_runs_the_stdio_servers_and_keeps_their_tokens_out_of_the_file() {
-        let stdio = |token: &str| burrow_provider::StdioCommand {
-            command: "/usr/local/bin/burrow".into(),
-            args: vec!["mcp-bridge".into()],
-            env: vec![("BURROW_MCP_TOKEN".into(), token.into())],
-        };
-        let server = |stdio| McpServer {
-            name: "paseo".into(),
-            url: "http://127.0.0.1:1/mcp".into(),
-            headers: Vec::new(),
-            stdio,
-        };
-        let (config, env) = plugin_mcp_config(&[server(Some(stdio("t1")))]).unwrap();
-        assert_eq!(
-            config,
-            json!({"mcpServers": {"paseo": {
-                "command": "/usr/local/bin/burrow", "args": ["mcp-bridge"]}}})
-        );
-        assert_eq!(env, [("BURROW_MCP_TOKEN".to_string(), "t1".to_string())]);
-        assert!(plugin_mcp_config(&[server(None)]).is_none());
-
+    fn the_old_plugin_goes_unless_the_user_turned_it_off() {
         let dir =
             std::env::temp_dir().join(format!("burrow-agy-{}", uuid::Uuid::new_v4().simple()));
-        let mut agy = AntigravityProvider {
-            binary: "agy".into(),
-            version: [1, 4, 11],
-            models: Arc::default(),
-            refreshing: Arc::default(),
-            trace_dir: None,
-            plugin_dir: None,
+        let ours = r#"{"mcpServers":{"paseo":{"command":"/opt/burrow","args":["mcp-bridge"]}}}"#;
+        let keep = |manifest: &str, config: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("plugin.json"), format!("{manifest}\n")).unwrap();
+            std::fs::write(dir.join("mcp_config.json"), config).unwrap();
         };
-        assert!(!agy.keep_plugin(&config).unwrap(), "no folder, no plugin");
-        agy = agy.with_plugin_dir(dir.clone());
-        assert!(agy.keep_plugin(&config).unwrap());
-        let written = std::fs::read_to_string(dir.join("mcp_config.json")).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), config);
-        // A plugin the user turned off stays off.
-        let disabled = PLUGIN_MANIFEST.replace("\"disabled\":false", "\"disabled\":true");
-        std::fs::write(dir.join("plugin.json"), &disabled).unwrap();
-        let (moved, _) = plugin_mcp_config(&[server(Some(burrow_provider::StdioCommand {
-            command: "/opt/burrow/bin/burrow".into(),
-            ..stdio("t2")
-        }))])
-        .unwrap();
-        agy.keep_plugin(&moved).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.join("plugin.json")).unwrap(),
-            disabled
-        );
-        let rewritten = std::fs::read_to_string(dir.join("mcp_config.json")).unwrap();
-        assert!(rewritten.contains("/opt/burrow/bin/burrow") && !rewritten.contains("t2"));
-        let _ = std::fs::remove_dir_all(dir);
+        let config = dir.join("mcp_config.json");
+        assert!(retire_plugin(&dir), "none there");
+        keep(OLD_MANIFEST, ours);
+        assert!(retire_plugin(&dir) && !dir.exists());
+
+        let off = OLD_MANIFEST.replace("false", "true");
+        keep(&off, ours);
+        assert!(!retire_plugin(&dir) && config.exists());
+
+        // What someone else put there stays.
+        let theirs = r#"{"mcpServers":{"paseo":{"command":"x","args":["mcp-bridge"]},"db":{"command":"y","args":[]}}}"#;
+        let changed = ours.replace(r#""args""#, r#""env":{"A":"b"},"args""#);
+        for (manifest, servers) in [
+            (r#"{"name":"burrow"}"#, ours),
+            (OLD_MANIFEST, theirs),
+            (OLD_MANIFEST, changed.as_str()),
+            (OLD_MANIFEST, r#"{"mcpServers":{}}"#),
+        ] {
+            keep(manifest, servers);
+            assert!(retire_plugin(&dir) && config.exists(), "{manifest}");
+        }
+        keep(OLD_MANIFEST, ours);
+        std::fs::write(dir.join("notes.md"), "mine").unwrap();
+        assert!(retire_plugin(&dir) && !config.exists());
+        assert!(dir.join("notes.md").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -437,6 +366,6 @@ mod tests {
         assert_eq!(info.default_mode_id.as_deref(), Some("full-access"));
         assert_eq!(info.modes.len(), 1);
         assert_eq!(info.modes[0].icon.as_deref(), Some("ShieldOff"));
-        assert!(!info.capabilities.steer && info.capabilities.session_persistence);
+        assert!(info.capabilities.steer && info.capabilities.session_persistence);
     }
 }

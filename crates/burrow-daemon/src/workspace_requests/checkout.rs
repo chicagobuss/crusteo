@@ -60,8 +60,8 @@ fn status(dir: &Path) -> Value {
         return payload;
     };
     let read = |args: &[&str]| git::run(dir, args, READ_ONLY, git::DEFAULT_TIMEOUT);
-    // Untracked files count even when git is set not to show them: archiving
-    // deletes them.
+    // Untracked files count even when git is set not to show them: an archive
+    // the user confirms deletes them.
     let dirty = match read(&["status", "--porcelain", "--untracked-files=normal"]) {
         Ok(output) if output.ok() => !output.stdout.trim().is_empty(),
         Ok(output) => return failed(output.stderr.trim().to_string()),

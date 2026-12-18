@@ -7,17 +7,29 @@
 //! {"revision": 7, "served_at": "2026-10-02T18:04:48Z",
 //!  "pools": {"<pool id>": {"provider": "claude", "account_label": "work",
 //!    "account_fingerprint": "anthropic:…",
-//!    "plan": "max", "status": "ok", "windows": [{"key": "weekly_all",
-//!    "label": "weekly", "scope": null, "used_percent": 39, "remaining_percent": 61,
-//!    "window_seconds": 604800, "resets_at": 1791223199}]}}}
+//!    "plan": "max", "status": "ok",
+//!    "pace": {"window": "weekly_all", "known": true, "time_left_percent": 60,
+//!      "elapsed_percent": 40, "slack": 1, "ratio": 1.04, "dial": -0.01,
+//!      "severity": "onpace", "use_before": null},
+//!    "windows": [{"key": "weekly_all", "label": "weekly", "scope": null,
+//!      "used_percent": 39, "remaining_percent": 61, "window_seconds": 604800,
+//!      "resets_at": 1791223199,
+//!      "pace": {"known": true, "time_left_percent": 60, "elapsed_percent": 40,
+//!        "slack": 1, "ratio": 1.04, "dial": -0.01, "severity": "onpace"}}]}}}
 //! ```
+//!
+//! `pace` on pools and windows is optional; when a feed omits it (or sends a
+//! malformed one), [`crate::view`] works pace out locally from the windows.
 //!
 //! What a feed lists is not all worth a gauge; [`shown_windows`] keeps what
 //! is.
 
 use serde::Deserialize;
 
-use crate::{Eligibility, Failure, Pool, UsageSnapshot, Window, parse_unix};
+use crate::{
+    Eligibility, Failure, Pool, ServedPoolPace, ServedUseBefore, ServedWindowPace, Severity,
+    UsageSnapshot, Window, parse_unix,
+};
 
 /// Where a feed serves its usage, below its base URL.
 pub const USAGE_PATH: &str = "/v1/usage";
@@ -35,6 +47,10 @@ pub fn parse_usage(body: &str) -> Result<UsageSnapshot, String> {
         // A pool that is not "ok" and has no numbers failed its latest
         // read; the feed's previous reading has its last good ones.
         let failed = windows.is_empty() && !matches!(pool.status.as_str(), "" | "ok");
+        let pace = pool
+            .pace
+            .as_ref()
+            .and_then(|value| parse_pool_pace(value, served_at_unix));
         pools.push(Pool {
             id,
             provider: pool.provider,
@@ -45,6 +61,7 @@ pub fn parse_usage(body: &str) -> Result<UsageSnapshot, String> {
                 status: pool.status.clone(),
                 ..Default::default()
             }),
+            pace: (!failed).then_some(pace).flatten(),
             status: pool.status,
             windows,
         });
@@ -129,6 +146,9 @@ struct RawPool {
     status: String,
     #[serde(default)]
     windows: Vec<RawWindow>,
+    /// Kept as raw JSON so a malformed or partial pace never drops the pool.
+    #[serde(default)]
+    pace: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -148,10 +168,13 @@ struct RawWindow {
     window_seconds: f64,
     #[serde(default, deserialize_with = "null_as_zero")]
     resets_at: f64,
+    #[serde(default)]
+    pace: Option<serde_json::Value>,
 }
 
 fn window(raw: RawWindow) -> Window {
     let scope = raw.scope.unwrap_or_default();
+    let pace = raw.pace.as_ref().and_then(parse_window_pace);
     Window {
         label: match scope.as_str() {
             "" => raw.label,
@@ -163,7 +186,111 @@ fn window(raw: RawWindow) -> Window {
         remaining_percent: raw.remaining_percent,
         window_seconds: raw.window_seconds,
         resets_at: raw.resets_at,
+        pace,
     }
+}
+
+fn parse_severity(name: &str) -> Option<Severity> {
+    match name {
+        "critical" => Some(Severity::Critical),
+        "warn" => Some(Severity::Warn),
+        // Feeds send "onpace" while view JSON keeps "on_pace".
+        "onpace" | "on_pace" => Some(Severity::OnPace),
+        "surplus" => Some(Severity::Surplus),
+        "unknown" => Some(Severity::Unknown),
+        _ => None,
+    }
+}
+
+fn opt_finite_f64(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Option<f64>> {
+    match map.get(key)? {
+        serde_json::Value::Null => Some(None),
+        value => value.as_f64().filter(|n| n.is_finite()).map(Some),
+    }
+}
+
+fn parse_window_pace(value: &serde_json::Value) -> Option<ServedWindowPace> {
+    let map = value.as_object()?;
+    let known = map.get("known")?.as_bool()?;
+    let severity = parse_severity(map.get("severity")?.as_str()?)?;
+    let time_left_percent = opt_finite_f64(map, "time_left_percent")?;
+    let elapsed_percent = opt_finite_f64(map, "elapsed_percent")?;
+    let slack = opt_finite_f64(map, "slack")?;
+    let ratio = match opt_finite_f64(map, "ratio")? {
+        Some(r) if r < 0. => return None,
+        other => other,
+    };
+    let dial = match opt_finite_f64(map, "dial")? {
+        Some(d) if !(-1.001..=1.001).contains(&d) => return None,
+        Some(d) => Some(d.clamp(-1., 1.)),
+        None => None,
+    };
+    if known && (slack.is_none() || time_left_percent.is_none()) {
+        return None;
+    }
+    Some(ServedWindowPace {
+        known,
+        time_left_percent,
+        elapsed_percent,
+        slack,
+        ratio,
+        dial,
+        severity,
+    })
+}
+
+fn parse_use_before(value: &serde_json::Value) -> Option<ServedUseBefore> {
+    let map = value.as_object()?;
+    let window = map
+        .get("window")?
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let label = map.get("label")?.as_str()?.to_string();
+    let remaining_percent = map
+        .get("remaining_percent")?
+        .as_f64()
+        .filter(|n| n.is_finite())?;
+    let resets_at = map.get("resets_at")?.as_f64().filter(|n| n.is_finite())?;
+    let resets_in_s = match map.get("resets_in_s") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_f64().filter(|n| n.is_finite())?),
+    };
+    Some(ServedUseBefore {
+        window,
+        label,
+        remaining_percent,
+        resets_at,
+        resets_in_s,
+    })
+}
+
+fn parse_pool_pace(value: &serde_json::Value, served_at_unix: i64) -> Option<ServedPoolPace> {
+    let base = parse_window_pace(value)?;
+    let map = value.as_object()?;
+    let window = match map.get("window")? {
+        serde_json::Value::Null => None,
+        value => Some(value.as_str().filter(|s| !s.is_empty())?.to_string()),
+    };
+    let use_before = match map.get("use_before")? {
+        serde_json::Value::Null => None,
+        value => Some(parse_use_before(value)?),
+    };
+    Some(ServedPoolPace {
+        window,
+        known: base.known,
+        time_left_percent: base.time_left_percent,
+        elapsed_percent: base.elapsed_percent,
+        slack: base.slack,
+        ratio: base.ratio,
+        dial: base.dial,
+        severity: base.severity,
+        use_before,
+        served_at_unix,
+    })
 }
 
 #[derive(Deserialize)]

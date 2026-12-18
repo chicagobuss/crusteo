@@ -14,7 +14,7 @@
 //! as `unknown` on its block start and gains a typed detail from the full
 //! assistant frame, and finishes on its `tool_result`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use burrow_provider::{Command, Image, Origin, ProviderEvent, SteerAnswer};
 use serde_json::{Value, json};
@@ -177,17 +177,27 @@ pub struct Session<L: Launcher> {
     /// The foreground turn's prompt, as the CLI's `command_lifecycle`
     /// frames tell of it.
     prompt: Option<Prompt>,
+    /// The turn's steers, as the same frames tell of them.
+    steers: Vec<Prompt>,
     sign_in: SignIn,
     /// The turn's reply was the CLI's own word that it is not signed in
     /// (an assistant frame with `error: authentication_failed`), already
     /// shown as the reply.
     signed_out: bool,
+    /// How many background tasks the CLI last said it runs.
+    background: u64,
+    /// Tasks whose notification the CLI has yet to send: each starts a
+    /// turn of its own, and may come after the task left the list
+    /// (Paseo's `awaitingNotifications`, `runtime-safety.ts`).
+    unnotified: HashSet<String>,
+    /// Whether the daemon was last told a task will wake the CLI.
+    wakes: bool,
 }
 
-/// Where a turn's prompt is in the CLI's queue. A prompt the CLI has
+/// Where a message is in the CLI's queue. A turn's prompt the CLI has
 /// queued but not started waits behind another query, such as the one a
 /// background task's notification starts: that query's `result` is not
-/// this turn's.
+/// this turn's. A steer waits for the tool calls that are running.
 struct Prompt {
     uuid: String,
     queued: bool,
@@ -195,7 +205,7 @@ struct Prompt {
 }
 
 impl Prompt {
-    /// Queued behind another query. Only a CLI that reports its queue says
+    /// Queued, and not read yet. Only a CLI that reports its queue says
     /// so; with an older one no result is held back.
     fn waiting(&self) -> bool {
         self.queued && !self.started
@@ -232,8 +242,12 @@ impl<L: Launcher> Session<L> {
             usage: Usage::default(),
             aborting: false,
             prompt: None,
+            steers: Vec::new(),
             sign_in: SignIn::default(),
             signed_out: false,
+            background: 0,
+            unnotified: HashSet::new(),
+            wakes: false,
         }
     }
 
@@ -324,6 +338,8 @@ impl<L: Launcher> Session<L> {
         self.restart_needed = false;
         self.aborting = false;
         self.prompt = None;
+        self.steers.clear();
+        self.lose_background();
         let mut initialize = json!({"subtype": "initialize"});
         if let Some(prompt) = &self.settings.append_system_prompt {
             initialize["appendSystemPrompt"] = prompt.clone().into();
@@ -340,7 +356,14 @@ impl<L: Launcher> Session<L> {
             });
             return;
         }
+        let mut waiting = VecDeque::new();
         loop {
+            let next = async {
+                match waiting.pop_front() {
+                    Some(command) => Some(command),
+                    None => commands.recv().await,
+                }
+            };
             let output = async {
                 match self.transport.as_mut() {
                     Some(transport) => transport.output.recv().await,
@@ -363,9 +386,27 @@ impl<L: Launcher> Session<L> {
                         self.on_exit(String::new());
                     }
                 },
-                command = commands.recv() => match command {
+                command = next => match command {
                     None | Some(Command::Shutdown) => break,
-                    Some(command) => self.on_command(command).await,
+                    Some(command) => {
+                        // A CLI that stopped reading keeps the write of a
+                        // prompt for good, and must still be shut down.
+                        let handled = self.on_command(command);
+                        tokio::pin!(handled);
+                        let shut = loop {
+                            tokio::select! {
+                                biased;
+                                () = &mut handled => break false,
+                                command = commands.recv() => match command {
+                                    None | Some(Command::Shutdown) => break true,
+                                    Some(command) => waiting.push_back(command),
+                                },
+                            }
+                        };
+                        if shut {
+                            break;
+                        }
+                    }
                 },
             }
         }
@@ -392,6 +433,7 @@ impl<L: Launcher> Session<L> {
         }
         warn!(%detail, "claude exited; it restarts with the next prompt");
         self.restart_needed = true;
+        self.lose_background();
     }
 
     fn ensure_process(&mut self) -> bool {
@@ -505,7 +547,8 @@ impl<L: Launcher> Session<L> {
                     });
                     return;
                 }
-                let message = self.user_message(&text, &images, &uuid_for(&message_id), true);
+                let uuid = uuid_for(&message_id);
+                let message = self.user_message(&text, &images, &uuid, true);
                 // Joined only once the frame is in stdin. A closed stdin
                 // lost it; a write that stopped part way may have delivered
                 // some of it, so it is not sent again.
@@ -523,6 +566,14 @@ impl<L: Launcher> Session<L> {
                     // that waited.
                     None => SteerAnswer::Joined,
                 };
+                if answer == SteerAnswer::Joined {
+                    self.steers.push(Prompt {
+                        uuid,
+                        queued: false,
+                        started: false,
+                    });
+                    self.free_the_turn();
+                }
                 self.emit(ProviderEvent::Steered { message_id, answer });
             }
             Command::Interrupt { expected } => {
@@ -541,6 +592,7 @@ impl<L: Launcher> Session<L> {
                 self.turn = None;
                 self.aborting = true;
                 self.prompt = None;
+                self.steers.clear();
                 // A prompt held until initialize belongs to this turn. The
                 // initialize response must not write it after the turn is
                 // canceled.
@@ -574,6 +626,16 @@ impl<L: Launcher> Session<L> {
             Command::RespondPermission { id, response } => self.answer(&id, &response),
             Command::Shutdown => {}
         }
+    }
+
+    /// Has the CLI move what the turn waits on (a command, a subagent) to
+    /// the background, as Ctrl+B does in its terminal: nothing is cut off,
+    /// and Claude reads a steer now rather than when a long command ends.
+    ///
+    /// `priority: "now"` does the same, but only for a message marked as a
+    /// human's, which an agent's must not be; any other interrupts.
+    fn free_the_turn(&mut self) {
+        self.control(json!({"subtype": "background_tasks"}));
     }
 
     fn cancel_tools(&mut self, status: &str) {
@@ -701,8 +763,38 @@ impl<L: Launcher> Session<L> {
                 {
                     let turn = Some(token.clone());
                     self.turn = None;
+                    self.steers.clear();
                     self.emit(ProviderEvent::TurnCompleted { turn, usage: None });
                 }
+            }
+            // A command can be moved only from here on, a few seconds into
+            // it: a steer that came before this is still unread.
+            Some("task_started") => {
+                if self.steers.iter().any(Prompt::waiting) {
+                    self.free_the_turn();
+                }
+            }
+            // The whole set, at each change.
+            Some("background_tasks_changed") => {
+                // Subagents and workflows have rows of their own, and Paseo
+                // does not count them either (`background-work.ts`).
+                let own_rows = |task: &Value| {
+                    matches!(
+                        task["task_type"].as_str(),
+                        Some("local_agent" | "local_workflow")
+                    )
+                };
+                let tasks = message["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+                let ids = tasks.iter().filter_map(|task| task["task_id"].as_str());
+                self.unnotified.extend(ids.map(str::to_string));
+                let running = tasks.iter().filter(|task| !own_rows(task)).count();
+                self.note_background(running as u64);
+            }
+            Some("task_notification") => {
+                if let Some(task) = message["task_id"].as_str() {
+                    self.unnotified.remove(task);
+                }
+                self.note_background(self.background);
             }
             Some("compact_boundary") => {
                 let meta = &message["compact_metadata"];
@@ -717,6 +809,21 @@ impl<L: Launcher> Session<L> {
             }
             _ => {}
         }
+    }
+
+    fn note_background(&mut self, running: u64) {
+        let wakes = !self.unnotified.is_empty();
+        if self.background != running || self.wakes != wakes {
+            self.background = running;
+            self.wakes = wakes;
+            self.emit(ProviderEvent::BackgroundWork { running, wakes });
+        }
+    }
+
+    /// The process ended, and its tasks with it.
+    fn lose_background(&mut self) {
+        self.unnotified.clear();
+        self.note_background(0);
     }
 
     fn note_mode(&mut self, mode: Option<&str>) {
@@ -893,15 +1000,14 @@ impl<L: Launcher> Session<L> {
         }
     }
 
-    /// The CLI's word on a prompt in its queue (`queued`, `started`,
-    /// `completed`), kept for the foreground turn's own prompt.
+    /// The CLI's word on a message in its queue (`queued`, `started`,
+    /// `completed`), kept for the turn's own prompt and its steers.
     fn on_lifecycle(&mut self, message: &Value) {
-        let Some(prompt) = self.prompt.as_mut() else {
+        let uuid = message["command_uuid"].as_str();
+        let mut sent = self.prompt.iter_mut().chain(&mut self.steers);
+        let Some(prompt) = sent.find(|prompt| uuid == Some(prompt.uuid.as_str())) else {
             return;
         };
-        if message["command_uuid"].as_str() != Some(prompt.uuid.as_str()) {
-            return;
-        }
         match message["state"].as_str() {
             Some("queued") => prompt.queued = true,
             Some("started") => prompt.started = true,
@@ -923,6 +1029,7 @@ impl<L: Launcher> Session<L> {
             return;
         }
         self.prompt = None;
+        self.steers.clear();
         let Some(_) = self.turn else {
             // A result after an interrupt or for a turn already closed.
             return;

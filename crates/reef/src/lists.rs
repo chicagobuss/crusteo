@@ -46,9 +46,14 @@ pub fn state(agent: &Agent) -> Bucket {
 }
 
 /// Whether the agent finished a turn nobody has looked at yet: the
-/// daemon's "ready to review", which every client opening it clears.
+/// daemon's "ready to review", which every client opening it clears. One
+/// that waits on something it started has replied all the same.
 pub fn unseen(agent: &Agent) -> bool {
-    agent.bucket() == Bucket::Attention
+    match agent.bucket() {
+        Bucket::Attention => true,
+        Bucket::Waiting => agent.requires_attention,
+        _ => false,
+    }
 }
 
 /// Whether the agent waits on a question or a permission, or failed.
@@ -62,7 +67,7 @@ fn needs_rank(agent: &Agent) -> usize {
     match agent.bucket() {
         Bucket::NeedsInput => 0,
         Bucket::Failed => 1,
-        Bucket::Attention => 2,
+        _ if unseen(agent) => 2,
         _ => 3,
     }
 }
@@ -859,6 +864,7 @@ mod tests {
             name: name.into(),
             endpoint: None,
             password: None,
+            disabled: false,
         });
         host.connection = fleet::Connection::Online;
         host.directory.projects_from_workspaces = true;

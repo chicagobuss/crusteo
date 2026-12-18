@@ -71,6 +71,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use burrow_protocol::notices::Closure;
+
 use super::receipt::Behavior;
 use super::turn::TurnKey;
 
@@ -396,9 +398,23 @@ pub enum How {
 /// How a prompt left the inbox without a turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
-    Rejected { error: String },
+    Rejected {
+        error: String,
+    },
     Withdrawn,
-    Undelivered { reason: String },
+    Undelivered {
+        reason: String,
+    },
+    /// Its agent was archived or deleted.
+    Cleared(Closure),
+}
+
+/// What who waits on a prompt is told when its agent's queue was cleared.
+pub fn cleared(closure: Closure) -> &'static str {
+    match closure {
+        Closure::Archived => ARCHIVED,
+        Closure::Deleted => DELETED,
+    }
 }
 
 /// Something the cell tells the inbox.
@@ -833,19 +849,13 @@ impl<B> Inbox<B> {
                     }
                 }
             }
-            Input::AgentDeleted => self.close(
-                End::Rejected {
-                    error: DELETED.into(),
-                },
-                &mut fx,
-            ),
+            Input::AgentDeleted => self.close(End::Cleared(Closure::Deleted), &mut fx),
             Input::Archived => {
                 let queued: Vec<MessageId> = (self.entries.iter())
                     .filter(|entry| entry.queued())
                     .map(|entry| entry.prompt.id.clone())
                     .collect();
-                let error = ARCHIVED.to_string();
-                self.end(&queued, &End::Rejected { error }, &mut fx);
+                self.end(&queued, &End::Cleared(Closure::Archived), &mut fx);
             }
             Input::Shutdown => self.shut_down(),
         }
@@ -1109,6 +1119,13 @@ impl<B> Inbox<B> {
     /// do not wait for them.
     pub fn has_pending(&self) -> bool {
         !self.entries.is_empty() && self.phase != Phase::Held
+    }
+
+    /// [`has_pending`](Self::has_pending), finish notices left out
+    /// (`hasPending` with `includeNotifications: false`, #11969).
+    pub fn has_pending_work(&self) -> bool {
+        let notice = |entry: &Entry<B>| matches!(entry.prompt.from, Sender::Notice { .. });
+        self.phase != Phase::Held && !self.entries.iter().all(notice)
     }
 
     /// The phase: a held one is the synced queue's `held`.
@@ -2578,6 +2595,19 @@ mod tests {
         assert!(!rig.inbox.has_pending());
     }
 
+    /// #11969: notices that wait are pending, and are no work; a prompt
+    /// that waits with them is, until a Stop holds it.
+    #[test]
+    fn waiting_notices_are_no_work() {
+        let mut rig = Rig::running();
+        rig.admit(notice("finish"), Behavior::Queue);
+        assert!(rig.inbox.has_pending() && !rig.inbox.has_pending_work());
+        rig.queue("report");
+        assert!(rig.inbox.has_pending_work());
+        rig.input(Input::Stop);
+        assert!(!rig.inbox.has_pending_work());
+    }
+
     /// `delivery.test.ts:379`: messages wait across quiet windows while the
     /// turn runs, and go as one batch once it has ended (seen at the next
     /// retry, with no settled event).
@@ -2929,9 +2959,7 @@ mod tests {
         rig.send(Behavior::Interrupt, "taken");
         rig.queue("waiting");
         rig.input(Input::Archived);
-        let archived = End::Rejected {
-            error: ARCHIVED.into(),
-        };
+        let archived = End::Cleared(Closure::Archived);
         assert_eq!(rig.end_of("waiting"), Some(&archived));
         assert_eq!(rig.end_of("taken"), None);
         rig.accept();
@@ -2948,9 +2976,7 @@ mod tests {
     /// `:747-751`).
     #[test]
     fn deleting_the_agent_rejects_what_waits() {
-        let deleted = End::Rejected {
-            error: DELETED.into(),
-        };
+        let deleted = End::Cleared(Closure::Deleted);
         let mut rig = Rig::running();
         rig.hold_agents = true;
         rig.send(Behavior::Interrupt, "first");

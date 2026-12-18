@@ -83,11 +83,45 @@ struct Outbox {
     tx: mpsc::UnboundedSender<Out>,
     queued: Arc<AtomicUsize>,
     overflowed: bool,
+    /// The client knows the workspace status `waiting`.
+    waiting_status: bool,
+}
+
+/// `frame` for a client that does not know the workspace status `waiting`,
+/// when it has one: Paseo's clients before 0.21 drop a workspace with a
+/// status they do not know, and showed this state as `running`
+/// (`workspace-waiting-status-compat.ts`).
+fn waiting_as_running(frame: &Value) -> Option<Value> {
+    let message = &frame["message"];
+    let kind = message["type"].as_str()?;
+    if !kind.contains("workspace") && kind != "open_project_response" {
+        return None;
+    }
+    let waits = |workspace: &Value| workspace["status"] == "waiting";
+    let payload = &message["payload"];
+    let entries = payload["entries"].as_array().map_or(&[][..], Vec::as_slice);
+    if !waits(&payload["workspace"]) && !entries.iter().any(waits) {
+        return None;
+    }
+    let mut frame = frame.clone();
+    let payload = &mut frame["message"]["payload"];
+    if waits(&payload["workspace"]) {
+        payload["workspace"]["status"] = "running".into();
+    }
+    if let Some(entries) = payload["entries"].as_array_mut() {
+        for workspace in entries.iter_mut().filter(|w| waits(w)) {
+            workspace["status"] = "running".into();
+        }
+    }
+    Some(frame)
 }
 
 impl Outbox {
     fn send(&mut self, frame: &Value) {
-        let text = frame.to_string();
+        let older = (!self.waiting_status)
+            .then(|| waiting_as_running(frame))
+            .flatten();
+        let text = older.as_ref().unwrap_or(frame).to_string();
         let len = text.len();
         if self.queued.load(Ordering::Acquire) + len > OUTBOUND_HIGH_WATER_BYTES {
             self.overflowed = true;
@@ -161,6 +195,7 @@ pub async fn run(
         tx,
         queued,
         overflowed: false,
+        waiting_status: false,
     };
 
     let timing = daemon.config.timing;
@@ -191,7 +226,9 @@ pub async fn run(
                 owned_subscriptions: hello.has(capability::OWNED_SUBSCRIPTIONS),
                 active_turn_behaviors: hello.has(capability::AGENT_ACTIVE_TURN_BEHAVIORS),
                 provider_switches: hello.has(capability::TIMELINE_PROVIDER_SWITCHES),
+                waiting_status: hello.has(capability::WORKSPACE_WAITING_STATUS),
             };
+            out.waiting_status = shape.waiting_status;
             session(&daemon, &mut stream, &mut out, shape, shutdown).await
         }
         Err(end) => end,
@@ -391,5 +428,34 @@ async fn session(
             }
             _ = shutdown.changed() => return End::Close(close::SHUTTING_DOWN),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::waiting_as_running;
+    use serde_json::json;
+
+    #[test]
+    fn a_waiting_workspace_is_running_to_a_client_that_does_not_know_waiting() {
+        let frame = |payload| json!({"type": "session", "message": {"type": "fetch_workspaces_response", "payload": payload}});
+        let list = waiting_as_running(&frame(json!({"entries": [
+            {"id": "w1", "status": "waiting"}, {"id": "w2", "status": "done"}]})))
+        .expect("changed");
+        let entries = &list["message"]["payload"]["entries"];
+        assert_eq!(entries[0]["status"], "running");
+        assert_eq!(entries[1]["status"], "done");
+        let push = json!({"type": "session", "message": {"type": "workspace_update",
+            "payload": {"kind": "upsert", "workspace": {"id": "w1", "status": "waiting"}}}});
+        let push = waiting_as_running(&push).expect("changed");
+        assert_eq!(push["message"]["payload"]["workspace"]["status"], "running");
+        assert!(waiting_as_running(&frame(json!({"entries": [{"status": "done"}]}))).is_none());
+        let opened = json!({"type": "session", "message": {"type": "open_project_response",
+            "payload": {"workspace": {"id": "w1", "status": "waiting"}, "error": null}}});
+        let opened = waiting_as_running(&opened).expect("changed");
+        assert_eq!(
+            opened["message"]["payload"]["workspace"]["status"],
+            "running"
+        );
     }
 }

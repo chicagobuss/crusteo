@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fleet::display::{ToolIcon, hidden_in_stream, tool_display};
+use fleet::display::{ToolIcon, filtered_in_stream, hidden_in_stream, tool_display};
 use fleet::images::ImageFile;
 use fleet::timeline::{ItemKind, TaskActivity, Timeline, Turn, finished_turns, turn_footer};
 use serde_json::{Map, Value, json};
@@ -164,14 +164,16 @@ pub fn older_index(timeline: &Timeline, index: usize, turns: usize, limits: &Lim
     extend_back(&starts, &visible, index, turns, limits.items_max)
 }
 
-/// The conversation from item `from` on, grouped by turn.
+/// The conversation from item `from` on, grouped by turn, without the rows
+/// naming agents `shown`, the fleet as phones see it, leaves out.
 pub fn conversation(
     timeline: &Timeline,
     host: &str,
     cwd: &str,
     from: usize,
     limits: &Limits,
-    titles: Titles,
+    names: Names,
+    shown: &fleet::Fleet,
 ) -> ConversationView {
     let items: Vec<_> = timeline.items().collect();
     let starts = starts(&items);
@@ -209,13 +211,13 @@ pub fn conversation(
                 items: Vec::new(),
             });
         }
-        if hidden_in_stream(&item.kind) {
+        if hidden_in_stream(&item.kind) || filtered_in_stream(shown, &item.kind) {
             continue;
         }
         if let Some(turn) = turns.last_mut() {
             turn.items.push((
                 item.id.clone(),
-                item_json(item, host, cwd, limits.text_max, titles),
+                item_json(item, host, cwd, limits.text_max, names),
             ));
         }
     }
@@ -233,6 +235,7 @@ pub fn conversation(
     let asks = timeline
         .permissions
         .iter()
+        .filter(|p| !fleet::display::filtered_permission(shown, &p.request))
         .map(|p| ask_json(&p.request, limits))
         .collect();
     ConversationView {
@@ -297,8 +300,16 @@ pub fn reply_files(text: &str, cwd: &str) -> Vec<(String, ImageFile)> {
         .collect()
 }
 
-/// The title of an agent on the conversation's host, when it knows it.
-pub type Titles<'a> = &'a dyn Fn(&str) -> Option<String>;
+/// The agent a row names, by whatever the row calls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub title: String,
+    /// Its host and id, for one that can be opened; none for one no host
+    /// lists any more.
+    pub at: Option<(String, String)>,
+}
+
+pub type Names<'a> = &'a dyn Fn(&fleet::display::AgentLink) -> Option<Named>;
 
 /// One timeline item, compact. Tool calls and thoughts carry only their
 /// one-line form; `detail` fetches the rest.
@@ -307,7 +318,7 @@ pub fn item_json(
     host: &str,
     cwd: &str,
     text_max: usize,
-    titles: Titles,
+    names: Names,
 ) -> Value {
     let mut out = json!({ "id": item.id, "at": item.timestamp });
     match &item.kind {
@@ -363,16 +374,20 @@ pub fn item_json(
             out["status"] = json!(tool.status);
             out["icon"] = json!(icon_name(shown.icon));
             out["detail"] = json!(fleet::display::has_details(tool));
-            // Who sent it, or whom the call is about: a link when the host
-            // knows the agent.
+            // Who sent it, or whom the call is about: a link when a host
+            // lists the agent.
             if let Some(link) = shown.agent {
-                let known = titles(&link.id);
+                let named = names(&link);
+                let at = named.as_ref().and_then(|named| named.at.clone());
                 out["agent"] = json!({
-                    "id": link.id,
-                    "title": clip(&link.label(known.clone()), 200).0,
+                    "id": at.as_ref().map_or(&link.id, |(_, id)| id),
+                    "title": clip(&link.label(named.map(|named| named.title)), 200).0,
                     "lead": link.lead,
-                    "known": known.is_some(),
+                    "known": at.is_some(),
                 });
+                if let Some((on, _)) = at.filter(|(on, _)| on != host) {
+                    out["agent"]["host"] = json!(on);
+                }
             }
         }
         ItemKind::Todo {
@@ -689,8 +704,21 @@ mod tests {
                 "status": "completed", "error": null,
                 "detail": {"type": "unknown", "input": {"agentId": "p1", "prompt": "Thanks"}, "output": null}})),
         ]}));
-        let titles = |id: &str| (id == "p1").then(|| "planner".to_string());
-        let view = conversation(&timeline, "example-a", "", 0, &Limits::default(), &titles);
+        let names = |link: &fleet::display::AgentLink| {
+            (link.id == "p1").then(|| Named {
+                title: "planner".into(),
+                at: Some(("example-a".into(), "p1".into())),
+            })
+        };
+        let view = conversation(
+            &timeline,
+            "example-a",
+            "",
+            0,
+            &Limits::default(),
+            &names,
+            &fleet::Fleet::default(),
+        );
         let items: Vec<&Value> = view
             .turns
             .iter()

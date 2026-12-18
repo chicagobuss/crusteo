@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use burrow_protocol::synced::Cursor;
 use burrow_provider::{SteerAnswer, TurnToken};
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
@@ -49,11 +50,12 @@ use super::inbox::{
 use super::live::Live;
 use super::prompts::{PromptTable, Stand};
 use super::queue;
-use super::queue_sync::{self, Cursor, QueueView};
+use super::queue_sync;
 use super::receipt::{self, Behavior, Receipt, SenderKind};
 use super::turn::{CancelCause, Origin, Pending, TurnKey, TurnOutcome};
 use crate::persist::{Persist, QueuedMessage, SavedUrgency};
 use crate::store::StoreEvent;
+use crate::synced::{self, Resource, View};
 
 /// Where a cell publishes its queue's changes: the daemon's change feed.
 pub(super) type Events = tokio::sync::broadcast::Sender<Arc<StoreEvent>>;
@@ -80,7 +82,7 @@ struct Delivery {
     unpublished: VecDeque<(u64, Vec<Value>, bool)>,
     /// The queue as clients sync it (`agent.queue.sync`): only what is on
     /// disk.
-    view: QueueView,
+    view: View,
     /// The receipt of each queued prompt, while it waits.
     receipts: std::collections::HashMap<String, Receipt>,
     /// Prompts a withdrawal has saved the queue without, until it has taken
@@ -158,6 +160,8 @@ pub(super) struct ActiveRun {
     /// rest. A replacement keeps the agent running and raises no attention
     /// for the turn it cut off.
     pub(super) cancel: Option<CancelCause>,
+    /// When a Stop first asked for its end.
+    pub(super) stop_asked: Option<Instant>,
     /// The questions and permission requests raised while it ran, in
     /// order. They are the turn's: its end denies whatever is left.
     pub(super) permissions: Vec<Pending>,
@@ -172,6 +176,9 @@ pub(super) struct ActiveRun {
     /// The queued provider switch it carries, by message id and what its
     /// request asked: its receipt is complete once the turn began.
     pub(super) receipt: Option<(String, u64)>,
+    /// Nothing but finish notices went into it: it is no work its watchers
+    /// wait on (Paseo's `notificationOnly`, #11969).
+    pub(super) notice_only: bool,
     /// Its CLI said it began, or said something of it.
     heard: bool,
     /// The steers sent into it that its CLI has not answered yet. They go
@@ -191,6 +198,8 @@ pub(super) struct Steer {
     /// One timeline row for each prompt it carries, recorded once the CLI
     /// says the message is in the turn.
     pub(super) rows: Vec<Value>,
+    /// It carries nothing but finish notices.
+    pub(super) notice_only: bool,
     /// Who sent it and waits for the answer ([`super::dispatch`]).
     answer: oneshot::Sender<SteerAnswer>,
 }
@@ -210,10 +219,12 @@ impl ActiveRun {
             origin: Origin::Prompt,
             turn_id,
             cancel: None,
+            stop_asked: None,
             permissions: Vec::new(),
             starting: Vec::new(),
             handoff: false,
             receipt: None,
+            notice_only: false,
             heard: false,
             steers: Vec::new(),
             completion: watch::channel(None).0,
@@ -227,11 +238,13 @@ impl ActiveRun {
         &mut self,
         message_id: String,
         rows: Vec<Value>,
+        notice_only: bool,
     ) -> oneshot::Receiver<SteerAnswer> {
         let (answer, answered) = oneshot::channel();
         self.steers.push(Steer {
             message_id,
             rows,
+            notice_only,
             answer,
         });
         answered
@@ -255,6 +268,9 @@ impl ActiveRun {
     /// Asks for the turn to be cut off for `cause`; the cause it had before.
     pub(super) fn cancel_for(&mut self, cause: CancelCause) -> Option<CancelCause> {
         let before = self.cancel.clone();
+        if cause == CancelCause::Stop {
+            self.stop_asked.get_or_insert_with(Instant::now);
+        }
         if before != Some(CancelCause::Stop) {
             self.cancel = Some(cause);
         }
@@ -290,9 +306,12 @@ pub(super) struct RunState {
     /// order. They are the session's: they outlive later turns, and the
     /// session's end denies whatever is left.
     pub(super) orphans: Vec<Pending>,
-    /// The session has work running outside a turn
+    /// How many things the session runs outside a turn
     /// ([`burrow_provider::ProviderEvent::BackgroundWork`]).
-    pub(super) background: bool,
+    pub(super) background: u64,
+    /// Whether that work, or a notice of its end still due, will start a
+    /// turn by itself.
+    pub(super) wakes: bool,
     /// The runs the session's CLI started by itself, newest last: what its
     /// adapter calls each, and the public id of the turn its rows go to.
     /// Kept past the run's end, for what the CLI says of it late.
@@ -526,19 +545,21 @@ pub(crate) enum Happened {
     /// still said running then, as a new turn takes the place of this one
     /// (a replacement): no end of the agent's (Paseo's `isTerminal` reads
     /// the snapshot as the event left it, `observation-stream.ts:17-23`).
+    /// `notice_only`: [`ActiveRun::notice_only`].
     TurnEnded {
         turn: String,
         outcome: TurnOutcome,
         upto: u64,
         running: bool,
+        notice_only: bool,
     },
     /// Its CLI's session ended with no turn running, or it was archived.
     Closed,
     /// It was deleted.
     Deleted,
-    /// Its CLI's background work began or ended.
+    /// Its CLI began or ended work that will start a turn by itself.
     BackgroundWork {
-        running: bool,
+        wakes: bool,
     },
     /// It messaged `caller` itself, the message saved: its report
     /// (`onEnqueued`, `finish-subscriptions/index.ts:126-142`). Kept in
@@ -626,7 +647,7 @@ impl AgentCell {
                 written: 0,
                 durable: 0,
                 unpublished: VecDeque::new(),
-                view: QueueView::default(),
+                view: queue_sync::empty(),
                 receipts: std::collections::HashMap::new(),
                 withdrawing: std::collections::HashMap::new(),
                 joined: std::collections::HashMap::new(),
@@ -757,22 +778,41 @@ impl AgentCell {
     /// The agent is deleted (`deleted`: what waits in the inbox ends), or
     /// the daemon is stopping (what waits stays saved, for the next start).
     /// Nothing more is admitted, and the pump ends once it has answered what
-    /// it is sending.
-    pub(super) fn close(&self, deleted: bool) {
+    /// it is sending. Returns the prompts that ended now; one being sent
+    /// ends later.
+    pub(super) fn close(&self, deleted: bool) -> Vec<String> {
         self.closed.store(true, Ordering::SeqCst);
         let end = if deleted {
             Input::AgentDeleted
         } else {
             Input::Shutdown
         };
-        self.drive(|inbox, facts, now| ((), inbox.on(end, facts, now)));
+        let ended = self.clear(end);
         self.wake();
+        ended
+    }
+
+    /// Gives the inbox `input`, which clears it: the prompts it ended.
+    fn clear(&self, input: Input<Body>) -> Vec<String> {
+        self.drive(|inbox, facts, now| {
+            let fx = inbox.on(input, facts, now);
+            let ended = (fx.iter())
+                .filter_map(|effect| match effect {
+                    Effect::Ended {
+                        prompt,
+                        end: End::Cleared(_),
+                    } => Some(prompt.id.clone()),
+                    _ => None,
+                })
+                .collect();
+            (ended, fx)
+        })
     }
 
     /// The agent was archived: what is queued for it is rejected (Paseo
-    /// 0.19.1's `clearRecipient` on archive).
-    pub(super) fn archived(&self) {
-        self.drive(|inbox, facts, now| ((), inbox.on(Input::Archived, facts, now)));
+    /// 0.19.1's `clearRecipient` on archive). Returns those prompts.
+    pub(super) fn archived(&self) -> Vec<String> {
+        self.clear(Input::Archived)
     }
 
     /// Puts back what was saved before the daemon stopped
@@ -822,6 +862,15 @@ impl AgentCell {
             self.publish(&mut delivery);
         }
         saved
+    }
+
+    /// [`saved`](Self::saved), for a queue just cleared, before its senders
+    /// are told: a start would send what is still on disk. One that cannot
+    /// be saved is told of all the same; the writer keeps trying.
+    pub(super) async fn cleared(&self) {
+        if let Err(error) = self.saved().await {
+            warn!(agent_id = self.id, %error, "a cleared queue is not saved");
+        }
     }
 
     /// Sends the inbox's waiting prompts to be saved, if they changed since
@@ -1187,6 +1236,11 @@ impl AgentCell {
         self.delivery().inbox.has_pending()
     }
 
+    /// [`has_pending`](Self::has_pending), finish notices left out.
+    pub(super) fn has_pending_work(&self) -> bool {
+        self.delivery().inbox.has_pending_work()
+    }
+
     /// Takes the prompt `message_id` back out of the inbox, if it still
     /// waits there. False when a batch has claimed it since: it will be
     /// sent, and is not withdrawn.
@@ -1379,6 +1433,14 @@ impl AgentCell {
                                 "a prompt got no turn"
                             );
                         }
+                        End::Cleared(closure) => {
+                            warn!(
+                                agent_id = self.id,
+                                message_id = prompt.id,
+                                why = inbox::cleared(*closure),
+                                "a prompt got no turn"
+                            );
+                        }
                     }
                     // It can be sent again.
                     delivery.receipts.remove(&prompt.id);
@@ -1415,7 +1477,7 @@ impl AgentCell {
         let held = delivery.inbox.phase() == inbox::Phase::Held;
         let same = match delivery.unpublished.back() {
             Some((_, last, was)) => *last == items && *was == held,
-            None => delivery.view.is(&items, held),
+            None => delivery.view.is(&items, &queue_sync::meta(held)),
         };
         if same {
             return;
@@ -1446,15 +1508,13 @@ impl AgentCell {
         let Some((_, items, held)) = newest else {
             return;
         };
-        let Some(change) = delivery.view.replace(items, held) else {
+        let Some(change) = delivery.view.replace(items, queue_sync::meta(held)) else {
             return;
         };
         if let Some(events) = &self.events {
             // Nobody connected is fine.
-            let _ = events.send(Arc::new(StoreEvent::Queue {
-                agent_id: self.id.clone(),
-                change,
-            }));
+            let resource = self.resource();
+            let _ = events.send(Arc::new(StoreEvent::Synced { resource, change }));
         }
     }
 
@@ -1485,13 +1545,15 @@ impl AgentCell {
 
     // ---- the queue on the wire ----
 
-    /// `agent.queue.sync.response`'s `sync` and `snapshot` or `delta` for a
-    /// client holding `cursor` ([`QueueView::read`]), with the epoch and
-    /// head they are at, for the subscription to go on from.
-    pub(super) fn queue_read(&self, cursor: Option<&Cursor>) -> (Value, String, u64) {
-        let delivery = self.delivery();
-        let view = &delivery.view;
-        (view.read(cursor), view.epoch().to_string(), view.head())
+    fn resource(&self) -> Resource {
+        Resource::Queue {
+            agent_id: self.id.clone(),
+        }
+    }
+
+    /// The queue for a client holding `cursor`.
+    pub(super) fn queue_read(&self, cursor: Option<&Cursor>) -> synced::Read {
+        self.delivery().view.read(self.resource(), cursor)
     }
 
     /// Takes the queued message `message_id` out of the inbox
@@ -1701,13 +1763,14 @@ mod tests {
             let mut run = cell.run_of(1).expect("the first session's run");
             run.state.turn_counter += 1;
             run.state.run = Some(ActiveRun::new("t4".into()));
-            run.state.background = true;
+            run.state.background = 1;
+            run.state.wakes = true;
         }
         cell.start_run(2, 0);
         assert!(cell.run_of(1).is_none(), "the old session has no run");
         let run = cell.run_of(2).expect("the new session's run");
         assert_eq!(run.state.turn_counter, 4, "counted on, not from the record");
-        assert!(run.state.active_turn().is_none() && !run.state.background);
+        assert!(run.state.active_turn().is_none() && run.state.background == 0 && !run.state.wakes);
         drop(run);
         cell.start_run(3, 9);
         assert_eq!(cell.run_of(3).unwrap().state.turn_counter, 9);

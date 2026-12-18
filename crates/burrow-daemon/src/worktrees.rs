@@ -15,13 +15,15 @@
 //!
 //! Everything here blocks on `git`: run it off the async threads.
 
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::git::{self, DEFAULT_TIMEOUT};
+use crate::git::{self, DEFAULT_TIMEOUT, GitFacts};
 
 /// Paseo's `MAX_SLUG_LENGTH`.
 const MAX_SLUG_LENGTH: usize = 50;
@@ -213,6 +215,10 @@ fn required_base_name(base: &str) -> Result<String, String> {
     }
     if name == "HEAD" {
         return Err("Base branch cannot be HEAD when creating a Paseo worktree".into());
+    }
+    // git would take it for an option.
+    if base.trim().starts_with('-') {
+        return Err(format!("Invalid base branch: {}", base.trim()));
     }
     Ok(name)
 }
@@ -522,36 +528,172 @@ fn plan(cwd: &Path, intent: &Intent, slug: &str) -> Result<Plan, WorktreeError> 
 
 /// `createWorktree`: `git worktree add` at `<root>/<hash>/<slug>[-N]`, then
 /// Paseo's metadata file, then `paseo.json` copied in when git did not
-/// bring one. `repo` is the checkout to cut from.
+/// bring one. `repo` is the checkout to cut from. `spoken_for` are folders it
+/// must not take though they may not exist: an archived workspace's, which
+/// comes back there.
 pub fn create(
     repo: &Path,
     slug: &str,
     intent: &Intent,
     base_root: &Path,
+    spoken_for: &HashSet<PathBuf>,
 ) -> Result<Created, WorktreeError> {
     let plan = plan(repo, intent, slug)?;
     let folder = project_root(repo, base_root);
     std::fs::create_dir_all(&folder)
         .map_err(|err| format!("Failed to create {}: {err}", folder.display()))?;
-    let wanted = folder.join(slug);
+    // As records have it, so that `spoken_for` is found through a symlink.
+    let wanted = git::canonical(&folder).join(slug);
     let mut path = wanted.clone();
     let mut suffix = 1;
-    while path.exists() {
+    while path.exists() || spoken_for.contains(&path) {
         path = PathBuf::from(format!("{}-{suffix}", wanted.to_string_lossy()));
         suffix += 1;
     }
-    let path_text = path.to_string_lossy().into_owned();
-    let mut args = vec!["worktree", "add", path_text.as_str()];
-    args.extend(plan.add.iter().map(String::as_str));
-    git::must(repo, &args, DEFAULT_TIMEOUT)?;
-    let path = git::canonical(&path);
-    write_metadata(&path, &plan)?;
-    seed_paseo_config(repo, &path)?;
+    let metadata = metadata(
+        Some(&plan.branch_name),
+        &plan.base_ref_name,
+        plan.base_ref.as_deref(),
+    );
+    let path = add(repo, &path, &plan.add, &metadata, base_root)?;
     Ok(Created {
         branch_name: plan.branch_name,
         worktree_path: path.to_string_lossy().into_owned(),
         comparison_base_ref: plan.base_ref.unwrap_or(plan.base_ref_name),
     })
+}
+
+/// `git worktree add <path> <args>`, then what Burrow keeps in a worktree; a
+/// worktree without that is removed again. Returns its real path.
+fn add(
+    repo: &Path,
+    path: &Path,
+    args: &[String],
+    metadata: &Value,
+    base_root: &Path,
+) -> Result<PathBuf, WorktreeError> {
+    let path_text = path.to_string_lossy().into_owned();
+    let mut command = vec!["worktree", "add", path_text.as_str()];
+    command.extend(args.iter().map(String::as_str));
+    git::must(repo, &command, DEFAULT_TIMEOUT)?;
+    let path = git::canonical(path);
+    match write_metadata_value(&path, metadata).and_then(|()| seed_paseo_config(repo, &path, &path))
+    {
+        Ok(()) => Ok(path),
+        Err(error) => Err(undo(error, repo, &path, base_root).into()),
+    }
+}
+
+/// `error`, which came after a worktree was made, once that is removed again.
+pub fn undo(error: String, repo: &Path, worktree: &Path, base_root: &Path) -> String {
+    match delete(Some(repo), worktree, base_root) {
+        Ok(()) => error,
+        Err(cleanup) => format!("{error}; rollback also failed: {cleanup}"),
+    }
+}
+
+/// Where the commit of a detached worktree is kept while its workspace is
+/// archived: with the worktree gone nothing else names it, and git would
+/// delete it in time.
+fn kept_commit(workspace_id: &str) -> String {
+    format!("refs/burrow/archived/{workspace_id}")
+}
+
+/// Whether the folder still holds the worktree of `repo` that Burrow made
+/// there. Its metadata says so, which lives and dies with the worktree: one
+/// someone made by hand in its place, of the same repository even, has none.
+pub fn is_burrows(worktree: &Path, repo: Option<&str>) -> bool {
+    let same_repo = (git::main_repo_root(worktree).zip(repo))
+        .is_some_and(|(now, repo)| git::same_path(&now, repo));
+    worktree.join(".git").is_file() && same_repo && read_metadata(worktree).is_some()
+}
+
+/// What a worktree about to be removed has checked out
+/// ([`git::head_reference`]), kept so that it can be made again. `None` when
+/// the folder is gone already; an error means it must not be removed.
+pub fn keep_head(git: &GitFacts, workspace_id: &str) -> Result<Option<String>, String> {
+    let worktree = Path::new(&git.worktree_root);
+    if !worktree.exists() {
+        return Ok(None);
+    }
+    if !is_burrows(worktree, git.main_repo_root.as_deref()) {
+        return Err("it is not the worktree Burrow made there".into());
+    }
+    let head = git::head_reference(worktree).ok_or("cannot tell what it has checked out")?;
+    if !head.starts_with("refs/heads/") {
+        let keep = ["update-ref", &kept_commit(workspace_id), &head];
+        git::must(worktree, &keep, DEFAULT_TIMEOUT)?;
+    }
+    Ok(Some(head))
+}
+
+/// Lets go of the commit kept for a workspace once its worktree, back, has it.
+pub fn release_commit(worktree: &Path, workspace_id: &str) {
+    let kept = kept_commit(workspace_id);
+    if git::succeeds(worktree, &["merge-base", "--is-ancestor", &kept, "HEAD"]) {
+        let _ = git::run(worktree, &["update-ref", "-d", &kept], &[], DEFAULT_TIMEOUT);
+    }
+}
+
+/// Makes a worktree that was removed again, at the same `path`
+/// (`recreateArchivedWorktree`): on its branch, at its commit, or, when what
+/// it had checked out was not kept (no `head`), on a new branch off its base.
+/// The branch must still exist, here or on `origin`, and be free.
+pub fn restore(
+    repo: &Path,
+    path: &Path,
+    head: Option<&str>,
+    base: Option<&str>,
+    base_root: &Path,
+) -> Result<(), WorktreeError> {
+    owned_worktree(path, base_root)
+        .ok_or_else(|| WorktreeError::unknown("Refusing to recreate a non-Paseo worktree"))?;
+    // Git still lists a worktree whose folder was deleted behind its back,
+    // and would refuse its path and its branch.
+    let _ = git::run(repo, &["worktree", "prune"], &[], Duration::from_secs(30));
+    let exact = |base: &str| resolve_base_ref(repo, base).ok();
+    let (args, metadata) = match head.map(|head| (head, head.strip_prefix("refs/heads/"))) {
+        Some((_, Some(branch))) => {
+            validate_git_branch_name(repo, branch)?;
+            ensure_local_branch(repo, branch)?;
+            if branch_checked_out(repo, branch) {
+                return Err(WorktreeError {
+                    code: "branch_already_checked_out",
+                    message: format!("Branch already checked out: {branch}"),
+                });
+            }
+            let base_name = required_base_name(base.unwrap_or(branch))?;
+            let base_ref = base.and_then(exact);
+            (
+                vec![branch.to_string()],
+                metadata(Some(branch), &base_name, base_ref.as_deref()),
+            )
+        }
+        detached_or_lost => {
+            let base_ref = match base.and_then(exact) {
+                Some(base) => base,
+                None => resolve_base_ref(repo, &require_default_branch(repo)?)?,
+            };
+            refresh_remote_base(repo, &base_ref);
+            let base_name = required_base_name(&base_ref)?;
+            match detached_or_lost {
+                Some((commit, _)) => (
+                    vec!["--detach".into(), commit.to_string()],
+                    metadata(None, &base_name, Some(&base_ref)),
+                ),
+                None => {
+                    let id = uuid::Uuid::new_v4().simple().to_string();
+                    let branch = unique_branch_name(repo, &format!("restored/{}", &id[..8]));
+                    let metadata = metadata(Some(&branch), &base_name, Some(&base_ref));
+                    (
+                        vec!["-b".into(), branch, "--no-track".into(), base_ref],
+                        metadata,
+                    )
+                }
+            }
+        }
+    };
+    add(repo, path, &args, &metadata, base_root).map(|_| ())
 }
 
 /// A worktree's own git directory: `.git` is a `gitdir:` file in a linked
@@ -593,18 +735,16 @@ fn write_metadata_value(worktree: &Path, metadata: &Value) -> Result<(), String>
     std::fs::rename(&temp, &path).map_err(|e| e.to_string())
 }
 
-fn write_metadata(worktree: &Path, plan: &Plan) -> Result<(), String> {
-    let mut metadata = json!({
-        "version": 1,
-        "baseRefName": plan.base_ref_name,
-        "changeRequestLookupTarget": {
-            "headRef": plan.branch_name, "localBranchName": plan.branch_name,
-        },
-    });
-    if let Some(base_ref) = &plan.base_ref {
-        metadata["baseRef"] = base_ref.clone().into();
+fn metadata(branch: Option<&str>, base_ref_name: &str, base_ref: Option<&str>) -> Value {
+    let mut metadata = json!({"version": 1, "baseRefName": base_ref_name});
+    if let Some(branch) = branch {
+        metadata["changeRequestLookupTarget"] =
+            json!({"headRef": branch, "localBranchName": branch});
     }
-    write_metadata_value(worktree, &metadata)
+    if let Some(base_ref) = base_ref {
+        metadata["baseRef"] = base_ref.into();
+    }
+    metadata
 }
 
 /// The port a worktree's setup scripts get as `PASEO_WORKTREE_PORT`, kept in
@@ -630,16 +770,28 @@ pub fn runtime_port(worktree: &Path) -> Result<u16, String> {
     Ok(port)
 }
 
-/// `seedPaseoConfigFile`: `paseo.json` is copied when the target has none.
-pub fn seed_paseo_config(source: &Path, target: &Path) -> Result<(), String> {
+/// Where a worktree keeps a second copy of what Burrow copied into it, at the
+/// same paths: an archive tells by it that nobody has edited the first.
+fn seeded(worktree: &Path) -> Result<PathBuf, String> {
+    Ok(git_dir(worktree)?.join("burrow").join("seeded"))
+}
+
+/// `seedPaseoConfigFile`: `paseo.json` is copied when the target, a folder of
+/// `worktree`, has none.
+pub fn seed_paseo_config(source: &Path, target: &Path, worktree: &Path) -> Result<(), String> {
     let from = source.join("paseo.json");
     let to = target.join("paseo.json");
     if !from.is_file() || to.exists() {
         return Ok(());
     }
-    std::fs::copy(&from, &to)
-        .map(|_| ())
-        .map_err(|err| format!("Failed to copy paseo.json: {err}"))
+    std::fs::copy(&from, &to).map_err(|err| format!("Failed to copy paseo.json: {err}"))?;
+    // Without it the copy only counts as a change of the user's.
+    if let (Some(path), Ok(seeded)) = (git::relative_inside(worktree, &to), seeded(worktree)) {
+        let copy = seeded.join(path);
+        let _ = (copy.parent().map_or(Ok(()), std::fs::create_dir_all))
+            .and_then(|()| std::fs::copy(&to, &copy));
+    }
+    Ok(())
 }
 
 /// `deletePaseoWorktree`: `git worktree remove --force`, then the folder,
@@ -673,6 +825,137 @@ pub fn delete(repo: Option<&Path>, worktree: &Path, base_root: &Path) -> Result<
         Some(err) if owned.exists() => Err(format!("Failed to remove worktree directory: {err}")),
         _ => Ok(()),
     }
+}
+
+/// `removeCleanWorktree`: [`delete`] for a worktree that holds nothing but what
+/// its branch has. An error means it was left, or what git could not remove
+/// of it.
+pub fn delete_clean(repo: Option<&Path>, worktree: &Path, base_root: &Path) -> Result<(), String> {
+    let owned = owned_worktree(worktree, base_root)
+        .ok_or_else(|| "Refusing to delete non-Paseo worktree".to_string())?;
+    if !owned.exists() {
+        return Ok(());
+    }
+    let repo = repo.ok_or("The worktree repository could not be located.")?;
+    // Git would not remove a worktree with them in it.
+    let copies: Vec<(PathBuf, Vec<u8>)> = (assert_disposable(&owned)?.into_iter())
+        .map(|path| owned.join(path))
+        .filter_map(|path| Some((path.clone(), std::fs::read(&path).ok()?)))
+        .filter(|(path, _)| std::fs::remove_file(path).is_ok())
+        .collect();
+    let owned_text = owned.to_string_lossy().into_owned();
+    // Git's own words are matched below.
+    let remove = |more: &[&str]| {
+        let mut args = vec!["worktree", "remove"];
+        args.extend(more);
+        args.push(&owned_text);
+        git::run(repo, &args, &[("LC_ALL", "C")], DEFAULT_TIMEOUT)
+    };
+    let mut removed = remove(&[]);
+    let refused = "working trees containing submodules cannot be moved or removed";
+    if (removed.as_ref()).is_ok_and(|o| !o.ok() && o.stderr.trim_end().ends_with(refused)) {
+        // However clean they are.
+        removed = assert_disposable(&owned).and_then(|_| remove(&["--force"]));
+    }
+    let error = match removed {
+        Ok(output) if output.ok() => return Ok(()),
+        Ok(output) => output.stderr.trim().to_string(),
+        Err(error) => error,
+    };
+    // Git lets go of a worktree even when some of its files would not go.
+    // Those stay: one may have been written since git looked. An empty folder
+    // is only waiting for a process that is ending in it.
+    for delay in [0, 100, 300, 700, 1500] {
+        std::thread::sleep(Duration::from_millis(delay));
+        if std::fs::remove_dir(&owned).is_ok() || !owned.exists() {
+            return Ok(());
+        }
+    }
+    for (path, bytes) in copies {
+        // Someone may have made one of their own meanwhile.
+        let _ = std::fs::File::create_new(path).and_then(|mut file| file.write_all(&bytes));
+    }
+    Err(error)
+}
+
+/// Whether a worktree can go without losing what git has no copy of
+/// (`assertCleanWorktree`, `assertNoNestedLinkedWorktrees`): the files in it
+/// that Burrow copied there. What git is told to ignore is not counted, except
+/// another worktree: git deletes that without a word, and agents make them in
+/// ignored folders.
+pub fn assert_disposable(worktree: &Path) -> Result<Vec<PathBuf>, String> {
+    if let Some(inner) = nested_worktree(worktree)
+        .map_err(|error| format!("Could not look through the worktree: {error}"))?
+    {
+        return Err(format!("It contains another worktree: {}", inner.display()));
+    }
+    let unknown = || "Git could not check the worktree for uncommitted changes.".to_string();
+    if !worktree.join(".git").exists() {
+        return Err(unknown());
+    }
+    // Each option overrides a setting of the user's that hides changes.
+    let args = [
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    let output = git::run(worktree, &args, git::READ_ONLY, DEFAULT_TIMEOUT)
+        .ok()
+        .filter(git::Output::ok)
+        .ok_or_else(unknown)?;
+    let seeded = seeded(worktree)?;
+    let copied = |path: &Path| {
+        let read = |root: &Path| {
+            let path = root.join(path);
+            // A link in its place, to the same text even, is the user's.
+            let file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+            file.then(|| std::fs::read(path).ok()).flatten()
+        };
+        read(worktree).is_some_and(|here| read(&seeded) == Some(here))
+    };
+    (output.stdout.split_terminator('\0'))
+        .map(|change| change.strip_prefix("?? ").map(PathBuf::from))
+        .map(|new| new.filter(|path| copied(path)))
+        .collect::<Option<_>>()
+        .ok_or_else(|| "The worktree has uncommitted changes.".into())
+}
+
+/// A linked worktree, of any repository, in a folder inside this one.
+fn nested_worktree(worktree: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut pending = vec![worktree.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() != ".git" {
+                if entry.file_type()?.is_dir() {
+                    pending.push(entry.path());
+                }
+            } else if folder != worktree && !entry.file_type()?.is_dir() && is_linked(&folder)? {
+                return Ok(Some(folder));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a folder whose `.git` is a file is a linked worktree. A submodule
+/// is not: its git directory has no `commondir`. One whose git directory is
+/// not there, on a disk that is not mounted say, may be, and so may one whose
+/// `.git` is damaged.
+fn is_linked(folder: &Path) -> std::io::Result<bool> {
+    let text = std::fs::read_to_string(folder.join(".git"))?;
+    let Some(target) = text.lines().find_map(|line| line.strip_prefix("gitdir:")) else {
+        return Ok(true);
+    };
+    let dir = git::resolve_against(folder, &git::native(target.trim()));
+    Ok(dir.join("commondir").try_exists()? || !dir.try_exists()?)
 }
 
 /// `listPaseoWorktrees`: git's worktrees of `cwd`'s repository that live in
@@ -974,6 +1257,14 @@ mod tests {
         );
         assert_eq!(hash, short_hash("/home/someone/repo"));
         assert_ne!(hash, short_hash("/home/someone/other"));
+    }
+
+    #[test]
+    fn a_base_git_would_take_for_an_option_is_refused() {
+        for base in ["--orphan", " -b", "-"] {
+            assert!(required_base_name(base).is_err(), "{base}");
+        }
+        assert_eq!(required_base_name("origin/fix-it").as_deref(), Ok("fix-it"));
     }
 
     #[test]

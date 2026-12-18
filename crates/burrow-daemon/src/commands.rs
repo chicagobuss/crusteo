@@ -231,6 +231,7 @@ pub const STATES: &[&str] = &[
     "asking",
     "running",
     "initializing",
+    "waiting",
     "idle",
     "review",
     "error",
@@ -1216,7 +1217,7 @@ pub fn title(agent: &Value) -> String {
 }
 
 /// The state worth acting on: a waiting permission, then the status, then
-/// "ready to review".
+/// what it waits on, then "ready to review".
 /// The state word people and agents read. Paseo's `closed` (the agent's CLI
 /// is not running: released when idle, or not resumed since its Burrow
 /// started) reads as `idle`: the agent takes a prompt as any idle one does,
@@ -1232,6 +1233,8 @@ pub fn state(agent: &Value) -> String {
         "asking".into()
     } else if busy(agent) || status == "error" {
         status.into()
+    } else if agent["waitingOn"].as_u64().is_some_and(|n| n > 0) {
+        "waiting".into()
     } else if agent["requiresAttention"] == true {
         "review".into()
     } else {

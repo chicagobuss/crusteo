@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::background::{self, Background, Step};
 use crate::catalog::{self, Catalog};
 use crate::process::Output;
 use crate::tools;
@@ -117,6 +118,7 @@ enum Request {
     TurnInterrupt {
         turn: TurnToken,
     },
+    BackgroundList,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,7 +171,7 @@ struct Permission {
 /// What app-server knows before a thread starts.
 #[derive(Default)]
 struct Setup {
-    models: Option<Value>,
+    models: catalog::ModelPages,
     config: Option<Value>,
     collaboration_modes: Vec<Value>,
     awaiting: usize,
@@ -240,6 +242,11 @@ pub struct Session<L: Launcher> {
     /// one is due.
     writer_retries: usize,
     resume_at: Option<tokio::time::Instant>,
+    background: Background,
+    /// When [Background] asks again.
+    background_at: Option<tokio::time::Instant>,
+    /// The list request awaited, and when it is late.
+    background_asked: Option<(u64, tokio::time::Instant)>,
 }
 
 impl<L: Launcher> Session<L> {
@@ -284,6 +291,9 @@ impl<L: Launcher> Session<L> {
             latest_usage: None,
             writer_retries: 0,
             resume_at: None,
+            background: Background::default(),
+            background_at: None,
+            background_asked: None,
         }
     }
 
@@ -378,6 +388,7 @@ impl<L: Launcher> Session<L> {
         self.setup = Setup::default();
         self.writer_retries = 0;
         self.resume_at = None;
+        self.background_restarted();
         self.request("initialize", initialize_params(), Request::Initialize);
         Ok(())
     }
@@ -398,6 +409,20 @@ impl<L: Launcher> Session<L> {
                 }
             };
             let resume_at = self.resume_at;
+            let background_at = self.background_at;
+            let background_due = async move {
+                match background_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let background_asked = self.background_asked;
+            let background_late = async move {
+                match background_asked {
+                    Some((_, at)) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             let resume_due = async move {
                 match resume_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -429,6 +454,19 @@ impl<L: Launcher> Session<L> {
                     if self.transport.is_some() && !self.restart_needed {
                         self.resume_thread();
                     }
+                }
+                () = background_due => {
+                    self.background_at = None;
+                    let step = self.background.poll();
+                    self.background_step(step);
+                }
+                () = background_late => {
+                    if let Some((id, _)) = self.background_asked.take() {
+                        self.requests.remove(&id);
+                    }
+                    warn!("codex did not answer a list of background terminals");
+                    self.background.failed(&json!({"message": "no answer"}));
+                    self.background_step(Step::Nothing);
                 }
             }
             // A session that could not open ends at once, with Codex's own
@@ -466,6 +504,7 @@ impl<L: Launcher> Session<L> {
         self.ready = false;
         self.restart_needed = true;
         self.requests.clear();
+        self.background_restarted();
         if self.turn.is_none() && !self.opened {
             self.open_failed = Some(match detail.is_empty() {
                 true => "Codex app-server exited before its session opened".into(),
@@ -492,6 +531,40 @@ impl<L: Launcher> Session<L> {
             });
         }
         warn!(%detail, "codex app-server exited; it restarts with the next prompt");
+    }
+
+    /// A new app-server, or none: the old one's terminals went with it.
+    fn background_restarted(&mut self) {
+        if let Some(running) = self.background.restart() {
+            self.emit(ProviderEvent::BackgroundWork {
+                running,
+                wakes: false,
+            });
+        }
+        self.background_at = None;
+        self.background_asked = None;
+    }
+
+    /// Something that can start or end a background terminal happened.
+    /// Before the thread is ready, asking would find no thread to list.
+    fn background_changed(&mut self) {
+        let thread = self.thread.clone().filter(|_| self.ready);
+        let step = self.background.changed(thread.as_deref());
+        self.background_step(step);
+    }
+
+    fn background_step(&mut self, step: Step) {
+        if let Step::List(params) = step {
+            let method = "thread/backgroundTerminals/list";
+            self.request(method, params, Request::BackgroundList);
+            let late = tokio::time::Instant::now() + background::ANSWER_WITHIN;
+            self.background_asked = Some((self.next_id, late));
+        }
+        self.background_at = match (self.background.poll_due, self.background_at) {
+            (false, _) => None,
+            (true, Some(at)) => Some(at),
+            (true, None) => Some(tokio::time::Instant::now() + background::POLL),
+        };
     }
 
     /// Forgets the running turn.
@@ -963,10 +1036,10 @@ impl<L: Launcher> Session<L> {
                     Request::CollaborationModes,
                 );
             }
-            Request::ModelList => {
-                self.setup.models = Some(result.clone());
-                self.setup_step();
-            }
+            Request::ModelList => match self.setup.models.add(result) {
+                Some(next) => self.request("model/list", next, Request::ModelList),
+                None => self.setup_step(),
+            },
             Request::ConfigRead => {
                 self.setup.config = Some(result.clone());
                 self.setup_step();
@@ -989,6 +1062,17 @@ impl<L: Launcher> Session<L> {
             Request::ThreadUnarchive => self.resume_thread(),
             Request::TurnStart => self.accepted(),
             Request::TurnInterrupt { .. } => {}
+            Request::BackgroundList => {
+                self.background_asked = None;
+                let (step, running) = self.background.listed(result);
+                if let Some(running) = running {
+                    self.emit(ProviderEvent::BackgroundWork {
+                        running,
+                        wakes: false,
+                    });
+                }
+                self.background_step(step);
+            }
             Request::TurnSteer { message_id } => self.emit(ProviderEvent::Steered {
                 message_id,
                 answer: SteerAnswer::Joined,
@@ -1083,6 +1167,12 @@ impl<L: Launcher> Session<L> {
                     warn!(%message, "codex refused an interrupt");
                 }
             }
+            Request::BackgroundList => {
+                debug!(%message, "codex did not list background terminals");
+                self.background_asked = None;
+                self.background.failed(error);
+                self.background_step(Step::Nothing);
+            }
         }
     }
 
@@ -1092,7 +1182,7 @@ impl<L: Launcher> Session<L> {
             return;
         }
         let fresh = Catalog::from_responses(
-            self.setup.models.as_ref().unwrap_or(&Value::Null),
+            &self.setup.models.list(),
             self.setup.config.as_ref().unwrap_or(&Value::Null),
         );
         let (model, effort) = fresh.resolve(
@@ -1169,6 +1259,7 @@ impl<L: Launcher> Session<L> {
         self.ready = true;
         self.opened = true;
         self.runtime_info();
+        self.background_changed();
         if let Some(input) = self.held.take() {
             self.send_turn_start(input);
         }
@@ -1245,12 +1336,35 @@ impl<L: Launcher> Session<L> {
                     if self.announce(&thread) && self.ready {
                         self.runtime_info();
                     }
+                    self.background_changed();
                 }
             }
-            "turn/started" => self.on_turn_started(params),
-            "turn/completed" => self.on_turn_completed(params),
-            "item/started" => self.on_item_started(&params["item"]),
-            "item/completed" => self.on_item_completed(&params["item"]),
+            "turn/started" => {
+                self.background.turn_started();
+                self.on_turn_started(params);
+            }
+            "turn/completed" => {
+                self.background.turn_settled();
+                self.background_changed();
+                self.on_turn_completed(params);
+            }
+            "item/started" => {
+                let item = &params["item"];
+                if tools::item_type(item).as_deref() == Some("commandExecution") {
+                    let process = item["processId"].as_str();
+                    self.background
+                        .command_started(item["id"].as_str(), process);
+                    self.background_changed();
+                }
+                self.on_item_started(item);
+            }
+            "item/completed" => {
+                let item = &params["item"];
+                if tools::item_type(item).as_deref() == Some("commandExecution") {
+                    self.background_changed();
+                }
+                self.on_item_completed(item);
+            }
             "item/agentMessage/delta" => self.on_agent_delta(params),
             "item/reasoning/summaryTextDelta" => {
                 let (Some(item), Some(delta)) =
@@ -1386,7 +1500,11 @@ impl<L: Launcher> Session<L> {
             }
             _ => {}
         }
-        let Some(item) = tools::thread_item(raw, false, self.cwd()) else {
+        let item = match kind.as_deref() {
+            Some("sleep") => tools::sleep_item(raw, true),
+            _ => tools::thread_item(raw, false, self.cwd()),
+        };
+        let Some(item) = item else {
             return;
         };
         if item["type"] != "tool_call" {
@@ -1545,8 +1663,7 @@ fn write_image(image: &Image) -> std::io::Result<String> {
         "image/webp" => "webp",
         _ => "png",
     };
-    let dir = std::env::temp_dir().join("burrow-codex-images");
-    std::fs::create_dir_all(&dir)?;
+    let dir = burrow_provider::owner_only::temp_folder("burrow-codex-images")?;
     let path = dir.join(format!("{}.{extension}", uuid::Uuid::new_v4().simple()));
     std::fs::write(&path, bytes)?;
     Ok(path.to_string_lossy().into_owned())

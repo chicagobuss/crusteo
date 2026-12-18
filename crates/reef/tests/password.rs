@@ -19,6 +19,7 @@ async fn reef_gives_a_burrow_the_hosts_password() {
         name: name.into(),
         endpoint: Some(running.local_addr.to_string()),
         password: password.map(str::to_string),
+        disabled: false,
     };
     let hosts = vec![
         host("right", Some("hunter2")),

@@ -1,6 +1,8 @@
 //! How Paseo labels tool calls (protocol/src/tool-call-display.ts):
 //! a display name, a one-line summary, an icon, and whether the row expands.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::agent_messages::{AgentEvent, AgentMessage};
@@ -51,11 +53,15 @@ pub struct AgentLink {
 
 impl AgentLink {
     /// What to call it: the title the fleet knows now, else the one given,
-    /// else the start of its id.
+    /// else the start of its id, or the name it was sent by.
     pub fn label(&self, known: Option<String>) -> String {
-        known
-            .or_else(|| self.title.clone())
-            .unwrap_or_else(|| self.id.chars().take(8).collect())
+        known.or_else(|| self.title.clone()).unwrap_or_else(|| {
+            let is_id = |c: char| c.is_ascii_hexdigit() || c == '-';
+            match self.id.chars().all(is_id) {
+                true => self.id.chars().take(8).collect(),
+                false => self.id.clone(),
+            }
+        })
     }
 }
 
@@ -76,6 +82,14 @@ pub fn permission_call(request: &Value) -> ToolCall {
         },
         metadata: Default::default(),
         agent_message: None,
+    }
+}
+
+/// The agent [`tool_display`] links to, without working out the rest.
+pub fn linked_agent(tool: &ToolCall) -> Option<AgentLink> {
+    match &tool.agent_message {
+        Some(message) => agent_message_display(message).agent,
+        None => paseo_tool_display(&paseo_leaf(&tool.name)?, &tool.detail).agent,
     }
 }
 
@@ -308,6 +322,21 @@ const PASEO_TOOLS: &[(&str, &str, Context)] = &[
     ("browser_evaluate", "Run JavaScript", Context::Field(&["function"])),
 ];
 
+/// What a Paseo tool answered: Codex gives the tool's result whole, Claude what
+/// its text says, unparsed when Burrow put a count before it.
+fn paseo_answer(detail: &Value) -> Cow<'_, Value> {
+    let output = &detail["output"];
+    if let Some(text) = output["output"].as_str() {
+        let json = text.find('{').map_or("", |at| &text[at..]);
+        return Cow::Owned(serde_json::from_str(json).unwrap_or_default());
+    }
+    let answer = ["structuredContent", "output"]
+        .iter()
+        .map(|wrapped| &output[*wrapped])
+        .find(|answer| answer.is_object());
+    Cow::Borrowed(answer.unwrap_or(output))
+}
+
 /// A Paseo tool call, as Paseo labels it. A message to another agent
 /// names it as a message from one names its sender ("To worker", then the
 /// prompt's first line), and calls on an agent link to it.
@@ -334,17 +363,22 @@ fn paseo_tool_display(leaf: &str, detail: &Value) -> ToolDisplay {
     };
     let field = |keys: &[&str]| keys.iter().find_map(|key| context_text(&input[*key]));
     let (name, summary, icon, agent) = match (leaf, context) {
-        ("send_agent_prompt", _) if agent_id.is_some() => (
-            "To".to_string(),
-            field(&["prompt"]),
-            ToolIcon::Send,
-            agent_id.map(|id| link(id, None)),
-        ),
+        ("send_agent_prompt", _) if agent_id.is_some() => {
+            // It may have been sent by a name that agents on two hosts have.
+            let answer = paseo_answer(detail);
+            let target = &answer["target"];
+            let went_to = (target["agentId"].as_str()).map(|id| link(id, target["title"].as_str()));
+            (
+                "To".to_string(),
+                field(&["prompt"]),
+                ToolIcon::Send,
+                went_to.or_else(|| agent_id.map(|id| link(id, None))),
+            )
+        }
         // Once made, the new agent can be opened.
         ("create_agent", _) => {
-            let made = detail["output"]["agentId"]
-                .as_str()
-                .filter(|id| !id.is_empty());
+            let answer = paseo_answer(detail);
+            let made = answer["agentId"].as_str().filter(|id| !id.is_empty());
             match made {
                 Some(id) => (
                     label.to_string(),
@@ -427,6 +461,37 @@ pub fn hidden_in_stream(kind: &crate::timeline::ItemKind) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a filter ([`crate::filter`]) leaves this item out: a row naming
+/// an agent that is not shown, or a Paseo call that may (`list_agents`
+/// answers with all of them) and links to none.
+pub fn filtered_in_stream(fleet: &crate::Fleet, kind: &crate::timeline::ItemKind) -> bool {
+    let crate::timeline::ItemKind::Tool(tool) = kind else {
+        return false;
+    };
+    if !fleet.filtered() {
+        return false;
+    }
+    match linked_agent(tool) {
+        // Unless the answer says who it went to, one of the same name on the
+        // host it was meant for may be hidden.
+        Some(link) => {
+            !fleet.shows_agent(&link.id)
+                || (tool.detail["input"]["serverId"].as_str()).is_some_and(|id| !id.is_empty())
+                    && !paseo_answer(&tool.detail)["target"]["agentId"].is_string()
+        }
+        None => {
+            tool.agent_message.is_none()
+                && paseo_leaf(&tool.name).is_some_and(|leaf| !leaf.starts_with("browser_"))
+        }
+    }
+}
+
+/// [`filtered_in_stream`] for a permission waiting to be answered.
+pub fn filtered_permission(fleet: &crate::Fleet, request: &Value) -> bool {
+    let call = crate::timeline::ItemKind::Tool(Box::new(permission_call(request)));
+    filtered_in_stream(fleet, &call)
 }
 
 /// `web_fetch` → `Web fetch`; names with `:`, `.`, `/` or `__` stay verbatim.
@@ -678,6 +743,30 @@ mod tests {
             metadata: Default::default(),
             agent_message: None,
         }
+    }
+
+    #[test]
+    fn a_call_links_to_the_agent_its_answer_names() {
+        let input = json!({"agentId": "worker", "serverId": "srv_b", "prompt": "go"});
+        let receipt = json!({"success": true,
+            "target": {"agentId": "0f3a9c2e-77aa", "title": "worker", "host": "b"}});
+        let call = |leaf: &str, input: &Value, output: Value| {
+            let detail = json!({"type": "unknown", "input": input, "output": output});
+            linked_agent(&tool(&format!("mcp__paseo__{leaf}"), detail)).map(|link| link.id)
+        };
+        let from_codex = json!({"content": [], "structuredContent": receipt});
+        let from_claude = json!({"output": receipt});
+        for output in [from_codex, from_claude] {
+            let id = call("send_agent_prompt", &input, output);
+            assert_eq!(id.as_deref(), Some("0f3a9c2e-77aa"));
+        }
+        for output in [Value::Null, json!({"output": "Agent not found"})] {
+            let id = call("send_agent_prompt", &input, output);
+            assert_eq!(id.as_deref(), Some("worker"));
+        }
+        let made = json!({"output": "availableModes_count=2\n\n{\"agentId\": \"b2\"}"});
+        let id = call("create_agent", &json!({"title": "helper"}), made);
+        assert_eq!(id.as_deref(), Some("b2"));
     }
 
     #[test]

@@ -16,9 +16,9 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::gpui::{
-    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window,
-    div, px, rgb,
+    AnyElement, App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, px, rgb,
 };
 use gpui_kit::prelude::FluentBuilder;
 
@@ -519,9 +519,11 @@ impl NewAgent {
     }
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.creating || self.attachments.pending {
+        if self.creating || self.attachments.pending() {
             return;
         }
+        // A refused drop's message would stand in for what is wrong now.
+        self.attachments.error = None;
         let text = self.input.read(cx).value().trim().to_string();
         let prompt = self.attachments.prompt(text.clone());
         let said = !text.is_empty() || !prompt.images.is_empty();
@@ -707,6 +709,9 @@ impl HasAttachments for NewAgent {
     }
     fn attachments_disabled(&self) -> bool {
         self.creating
+    }
+    fn focus_message(&self, window: &mut Window, cx: &mut App) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
     }
 }
 
@@ -1140,6 +1145,9 @@ impl NewAgent {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(p.border)
+                    .group_drag_over::<ExternalPaths>(attachments::DROP_AREA, |s| {
+                        s.border_color(p.accent)
+                    })
                     .bg(p.surface0)
                     .p(px(8.))
                     .flex()
@@ -1151,7 +1159,7 @@ impl NewAgent {
                             cx.entity().downgrade(),
                         ))
                     })
-                    .when(self.attachments.pending, |d| {
+                    .when(self.attachments.pending(), |d| {
                         d.child(div().text_color(p.muted).child("Preparing image…"))
                     })
                     .child(
@@ -1183,7 +1191,7 @@ impl Render for NewAgent {
         };
         let tall = window.viewport_size().height * 0.72;
         let lane = self.lane_section(cx);
-        div()
+        attachments::drop_area(div(), cx.entity().downgrade())
             .key_context("NewAgent")
             .on_action(cx.listener(|this, _: &CreateAgent, window, cx| this.create(window, cx)))
             .flex()

@@ -9,6 +9,7 @@ use burrow_provider::Command;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use super::cell::AgentCell;
 use super::create::PARENT_AGENT_LABEL;
 use super::live::{Holding, Live, interrupt};
 use super::turn::{CancelCause, Retire};
@@ -31,10 +32,28 @@ pub(super) fn retire(daemon: &Daemon, agent_id: &str, live: &Arc<Live>) {
     cell.set_retiring(live);
     if (daemon.agents.live(agent_id)).is_some_and(|now| Arc::ptr_eq(&now, live)) {
         daemon.agents.forget(agent_id);
+        daemon.waiting.changed(agent_id);
     }
     // What it asked goes with it: the next session starts with none.
     super::live::deny_pending(daemon, agent_id, live);
     let _ = live.commands.send(Command::Shutdown);
+}
+
+/// Ends the agent's session, if it has one, for good (`how`: a close or an
+/// archive), under the agent's lock. Who follows the agent learns it closed
+/// (Paseo's `closed` state; Codex's M6b review 15, Gemini's 14) before the
+/// session goes, and the work it ran with it: after, they would find an
+/// agent with nothing left to do, and take it for one that settled.
+pub(super) async fn shut(daemon: &Arc<Daemon>, agent_id: &str, cell: &AgentCell, how: Retire) {
+    let live = daemon.agents.live(agent_id);
+    if let Some(live) = &live {
+        let cause = CancelCause::Retire(how);
+        let _ = interrupt(daemon, agent_id, live, cause, Holding::Op).await;
+    }
+    cell.happened(super::cell::Happened::Closed);
+    if let Some(live) = &live {
+        retire(daemon, agent_id, live);
+    }
 }
 
 /// Waits, at most [`SESSION_END_WAIT`], for the CLI of the agent's session
@@ -124,26 +143,18 @@ pub async fn close(daemon: &Arc<Daemon>, key: &str) -> Result<String, String> {
     // releases starts its CLI after that, not under it.
     let cell = daemon.agents.cell(&agent_id);
     let _gate = cell.op.lock().await;
-    if let Some(live) = daemon.agents.live(&agent_id) {
-        let close = CancelCause::Retire(Retire::Close);
-        let _ = interrupt(daemon, &agent_id, &live, close, Holding::Op).await;
-        retire(daemon, &agent_id, &live);
-    }
+    shut(daemon, &agent_id, &cell, Retire::Close).await;
     update_quietly(daemon, &agent_id, |agent| {
         agent.status = AgentStatus::Closed;
         agent.active_turn = None;
         agent.pending_permissions.clear();
         agent.cli = None;
     });
-    // Who follows it learns it closed, as from a CLI that exits by itself:
-    // its session is let go of already, so that exit says nothing (Paseo's
-    // `closed` state; Codex's M6b review 15, Gemini's 14).
-    cell.happened(super::cell::Happened::Closed);
     Ok(agent_id)
 }
 
-/// Closes an idle agent's session when its provider was found again since
-/// it started (its CLI was upgraded), so the batch about to be sent starts
+/// Closes an idle agent's session when its provider's CLI was upgraded
+/// since it started, so the batch about to be sent starts
 /// the new CLI on the same provider session. A running agent keeps its CLI.
 /// Called under the agent's lock, by the step sending the batch.
 pub(super) async fn restart_superseded(daemon: &Arc<Daemon>, agent_id: &str) {
@@ -151,8 +162,8 @@ pub(super) async fn restart_superseded(daemon: &Arc<Daemon>, agent_id: &str) {
     let Some(live) = daemon.agents.live(agent_id) else {
         return;
     };
-    let current = daemon.agents.provider(&live.info.id);
-    if current.is_none_or(|current| Arc::ptr_eq(&current, &live.provider)) {
+    let offered = daemon.agents.offered(&live.info.id);
+    if offered.is_none_or(|offered| offered.install == live.install) {
         return;
     }
     let idle = {
