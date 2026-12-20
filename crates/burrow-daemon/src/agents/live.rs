@@ -24,7 +24,7 @@ use super::placement::{AGENT_UNSET, agent_env};
 use super::turn::{CancelCause, Pending, Retire, TurnKey, TurnOutcome};
 use super::{Offered, capabilities, last_turn_number, modes, publish, record, stream, update};
 use crate::clock;
-use crate::coalesce::{Coalescer, coalescable};
+use crate::coalesce::{Coalescer, Entry, coalescable};
 use crate::daemon::Daemon;
 use crate::store::StoreEvent;
 
@@ -66,6 +66,8 @@ pub(super) struct Live {
     /// Rows the event loop holds to run together ([`Coalescer`]): written
     /// when it flushes them, or by a switch letting go of the session.
     held: Mutex<Coalescer>,
+    /// The reply being written, for the images it names.
+    reply: Mutex<crate::reply_images::Reply>,
 }
 
 /// A session's view of the agent's run ([`Live::run`]).
@@ -208,6 +210,7 @@ pub(super) fn install(
         detached: Default::default(),
         forced: watch::channel(false).0,
         held: Mutex::new(Coalescer::default()),
+        reply: Default::default(),
     });
     cell.set_session(live.clone());
     live
@@ -279,7 +282,7 @@ async fn drive(
                     _ = sleep_until_opt(deadline), if deadline.is_some() => {
                         let _gate = live.gate();
                         if !live.is_detached() {
-                            live.flush_held(&daemon, &agent_id);
+                            live.flush_whole(&daemon, &agent_id);
                         }
                         continue;
                     }
@@ -329,15 +332,28 @@ async fn drive(
             if coalescable(&item) {
                 let full = live.held().push(turn, item, Instant::now());
                 if full {
-                    live.flush_held(&daemon, &agent_id);
+                    live.flush_whole(&daemon, &agent_id);
                 }
             } else {
                 live.flush_held(&daemon, &agent_id);
-                record(&daemon, &agent_id, turn, item);
+                live.record(&daemon, &agent_id, turn, item);
             }
             continue;
         }
-        live.flush_held(&daemon, &agent_id);
+        // Some CLIs report usage in the middle of a sentence.
+        let aside = matches!(
+            event,
+            ProviderEvent::UsageUpdated { .. }
+                | ProviderEvent::RuntimeInfo { .. }
+                | ProviderEvent::BackgroundWork { .. }
+                | ProviderEvent::ModeChanged { .. }
+                | ProviderEvent::ModesAvailable { .. }
+        );
+        if aside {
+            live.flush_whole(&daemon, &agent_id);
+        } else {
+            live.flush_held(&daemon, &agent_id);
+        }
         if !on_event(&daemon, &agent_id, &live, event) {
             break;
         }
@@ -1247,16 +1263,42 @@ impl Live {
 
     /// Writes the rows held to run together. Called under the gate.
     pub(super) fn flush_held(&self, daemon: &Daemon, agent_id: &str) {
+        self.flush(daemon, agent_id, Coalescer::take);
+    }
+
+    /// [`flush_held`](Self::flush_held) while the agent is still writing: an
+    /// image link it has not finished stays held.
+    fn flush_whole(&self, daemon: &Daemon, agent_id: &str) {
+        self.flush(daemon, agent_id, Coalescer::take_whole);
+    }
+
+    fn flush(
+        &self,
+        daemon: &Daemon,
+        agent_id: &str,
+        take: fn(&mut Coalescer, Instant) -> Vec<Entry>,
+    ) {
         let entries = {
             let mut held = self.held();
             if held.is_empty() {
                 return;
             }
-            held.take(Instant::now())
+            take(&mut held, Instant::now())
         };
         for entry in entries {
-            record(daemon, agent_id, entry.turn, entry.item);
+            self.record(daemon, agent_id, entry.turn, entry.item);
         }
+    }
+
+    /// Records a row the session said.
+    fn record(&self, daemon: &Daemon, agent_id: &str, turn: Option<String>, mut item: Value) {
+        (self.reply.lock().unwrap_or_else(|p| p.into_inner())).row(
+            daemon,
+            agent_id,
+            turn.as_deref(),
+            &mut item,
+        );
+        record(daemon, agent_id, turn, item);
     }
 
     /// Whether the session was let go of with its CLI still talking.

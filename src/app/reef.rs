@@ -1,11 +1,12 @@
 //! Reef mode: with `reef.json` in the data dir, the desktop takes its hosts
 //! from a Reef (`GET /api/hosts`) instead of its own `hosts.json`, keeps
 //! following that list, and reaches every host's daemon through Reef:
-//! `ws://<reef>/daemon/<id>/ws` with the device token, Reef reaching the
+//! `ws://<reef>/daemon/<id>/ws` (`wss://` for an `https://` Reef) with the
+//! device token, Reef reaching the
 //! daemon with its own address, ssh and password for it, as it does for
 //! Skiff. Nothing is connected to directly, and nothing in `reef.json`
-//! changes a host. A Reef this desktop cannot reach daemons through (an
-//! `https://` one, or one from before 0.2.1) is refused, saying why.
+//! changes a host. A Reef from before 0.2.1, which daemons cannot be reached
+//! through, is refused, saying why.
 //!
 //! Reef keeps the fleet's labels too (`/api/labels`); in reef mode they
 //! belong to agents ([`fleet::labels`]), and Lanes places agents by them.
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use fleet::labels::Catalog;
 use fleet::{HostConfig, HostId};
+use http_lines::{Service, Url, encode};
 use paseo_client::LinkHealth;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,7 +27,8 @@ use serde_json::Value;
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReefLink {
-    /// Where Reef is, such as `http://192.0.2.10:6798`.
+    /// Where Reef is, such as `http://192.0.2.10:6798`, or encrypted
+    /// `https://192.0.2.10:6798?pin=sha256-…`, with the pin `reef --pin` prints.
     pub url: String,
     /// A device token, unless Reef runs `--open`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,40 +38,46 @@ pub struct ReefLink {
 /// How often the list is asked for again.
 pub const EVERY: Duration = Duration::from_secs(30);
 
+/// The most an answer of Reef's `/api` may be.
+const ANSWER_MAX: usize = 10 * 1024 * 1024;
+
 impl ReefLink {
-    /// Reef's address as a WebSocket's, `ws://192.0.2.10:6798`, for its
-    /// pass-through. None for an `https://` Reef, which this desktop's
-    /// client cannot open a socket to yet.
-    fn socket_base(&self) -> Option<String> {
-        let url = self.url.trim();
-        let rest = match url.split_once("://") {
-            Some(("http" | "ws", rest)) => rest,
-            Some(_) => return None,
-            None => url,
-        };
-        let authority = rest.split('/').next()?;
-        (!authority.is_empty()).then(|| format!("ws://{authority}"))
+    pub(super) fn parsed(&self) -> Result<Url, String> {
+        let url = Url::parse(self.url.trim()).map_err(|error| format!("Reef's address {error}"))?;
+        Ok(url.strict())
+    }
+
+    /// What Reef serves at `path`, with the device token.
+    pub fn service(&self, path: &str) -> Result<Service, String> {
+        let mut url = self.parsed()?;
+        url.path.push_str(path);
+        Ok(Service::new(url, self.token.clone()))
+    }
+
+    /// The WebSocket address of `path` at this Reef, in two parts: up to
+    /// `path`, and the pin after it, if Reef has one.
+    fn socket(&self) -> Result<(String, String), String> {
+        let url = self.parsed()?;
+        let scheme = if url.tls { "wss" } else { "ws" };
+        let pin = (url.pin).map_or_else(String::new, |pin| format!("?pin={pin}"));
+        Ok((format!("{scheme}://{}{}", url.authority(), url.path), pin))
     }
 
     /// Whether `endpoint` is this Reef's, a daemon through its pass-through:
     /// it is opened with the device token.
     pub fn passes(&self, endpoint: &str) -> bool {
-        self.socket_base()
-            .is_some_and(|base| endpoint.starts_with(&format!("{base}/")))
+        self.socket().is_ok_and(|(base, pin)| {
+            (endpoint.strip_suffix(&pin))
+                .is_some_and(|endpoint| endpoint.starts_with(&format!("{base}/")))
+        })
     }
 
     /// The hosts in Reef's answer to `/api/hosts`, each reached through
-    /// Reef's pass-through (`relay`). A Reef without one, or one this desktop
-    /// cannot open a socket to, is refused, saying why.
+    /// Reef's pass-through (`relay`). A Reef without one is refused, saying
+    /// why.
     pub fn hosts(&self, answer: &Value) -> Result<Vec<HostConfig>, String> {
         let list = answer["hosts"].as_array().ok_or("Reef sent no host list")?;
-        let base = self.socket_base().ok_or_else(|| {
-            format!(
-                "Reef at {} is not an http:// address: this desktop reaches daemons \
-                 through Reef over plain WebSockets, so give its http:// address",
-                self.url
-            )
-        })?;
+        let (base, pin) = self.socket()?;
         let relay = answer["relay"].as_str().ok_or_else(|| {
             format!(
                 "Reef at {} does not pass daemons through (it is older than 0.2.1): upgrade it",
@@ -86,7 +95,7 @@ impl ReefLink {
             hosts.push(HostConfig {
                 id: HostId::new(id),
                 name: name.to_string(),
-                endpoint: Some(format!("{base}{relay}{}/ws", encode(id))),
+                endpoint: Some(format!("{base}{relay}{}/ws{pin}", encode(id))),
                 // Reef adds the daemon's password; the desktop sends its token.
                 password: None,
                 disabled: false,
@@ -124,7 +133,7 @@ impl ReefLink {
 pub struct ReefHost {
     pub id: HostId,
     pub name: String,
-    /// The address Reef dials (`host:port` or `ssh://...`), not the relay URL.
+    /// The address Reef dials, not the relay URL.
     pub endpoint: Option<String>,
     pub has_password: bool,
     pub disabled: bool,
@@ -233,19 +242,15 @@ impl ReefLink {
     }
 
     fn call_raw(&self, path: &str, body: Option<&Value>) -> Result<(u16, String), String> {
-        let url = format!("{}/api/{path}", self.url.trim_end_matches('/'));
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(8)))
-            // A 401 is an answer to look at, not an error.
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let response = self.send(&agent, &url, body, self.token.as_deref());
-        let mut response = response.map_err(|error| format!("Reef at {}: {error}", self.url))?;
-        let status = response.status().as_u16();
-        let text = (response.body_mut().read_to_string())
-            .map_err(|error| format!("Reef at {}: {error}", self.url))?;
-        Ok((status, text))
+        let body = body.map(Value::to_string);
+        self.service("")?
+            .call(
+                &format!("/api/{path}"),
+                body.as_deref(),
+                Duration::from_secs(8),
+                ANSWER_MAX,
+            )
+            .map_err(|error| format!("Reef at {}: {error}", self.url))
     }
 
     /// `GET /api/<path>`, or a POST of `body`, as JSON. The token goes in an
@@ -257,33 +262,6 @@ impl ReefLink {
             return Err(format!("Reef at {} answered {status}", self.url));
         }
         serde_json::from_str(&text).map_err(|error| format!("Reef's {path}: {error}"))
-    }
-
-    /// One request, with `token` (if any) in the `Authorization` header.
-    fn send(
-        &self,
-        agent: &ureq::Agent,
-        url: &str,
-        body: Option<&Value>,
-        token: Option<&str>,
-    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let bearer = token.map(|token| format!("Bearer {token}"));
-        match body {
-            Some(body) => {
-                let mut request = (agent.post(url)).header("content-type", "application/json");
-                if let Some(bearer) = &bearer {
-                    request = request.header("authorization", bearer);
-                }
-                request.send(body.to_string())
-            }
-            None => {
-                let mut request = agent.get(url);
-                if let Some(bearer) = &bearer {
-                    request = request.header("authorization", bearer);
-                }
-                request.call()
-            }
-        }
     }
 }
 
@@ -309,18 +287,6 @@ fn host_links(answer: &Value) -> HashMap<HostId, LinkHealth> {
 fn catalog(answer: &Value) -> Result<Catalog, String> {
     serde_json::from_value(answer["catalog"].clone())
         .map_err(|error| format!("Reef's labels: {error}"))
-}
-
-/// A token for a query string: `+`, `/` and `=` would not survive as they are.
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -359,14 +325,59 @@ mod tests {
         assert!(!reef.passes("192.0.2.20:6767"));
         assert!(!reef.passes("ws://192.0.2.10:67980/daemon/devbox/ws"));
 
-        // A Reef that passes no daemons through, or an https:// one, is refused.
+        // A Reef that passes no daemons through is refused.
         let mut old = answer.clone();
         old.as_object_mut().unwrap().remove("relay");
         let refused = reef.hosts(&old).unwrap_err();
         assert!(refused.contains("older than 0.2.1"), "{refused}");
-        let refused = link("https://reef.example").hosts(&answer).unwrap_err();
-        assert!(refused.contains("http://"), "{refused}");
         assert!(reef.hosts(&json!({})).is_err());
+    }
+
+    #[test]
+    fn an_encrypted_reef_is_reached_over_tls_for_everything_and_by_its_pin() {
+        let answer = json!({"relay": "/daemon/", "hosts": [{"id": "devbox", "name": "devbox"}]});
+        let pin = format!("?pin=sha256-{}", "ab".repeat(32));
+        for slash in ["", "/"] {
+            let reef = link(&format!("https://192.0.2.10:6798{slash}{pin}"));
+            let endpoint = reef.hosts(&answer).unwrap()[0].endpoint.clone().unwrap();
+            assert_eq!(
+                endpoint,
+                format!("wss://192.0.2.10:6798/daemon/devbox/ws{pin}")
+            );
+            assert!(reef.passes(&endpoint), "so it is sent the token");
+            let target = paseo_client::tls::Target::parse(&endpoint)
+                .unwrap()
+                .unwrap();
+            assert!(target.pin.is_some());
+            // The token goes to this Reef over TLS, and nowhere else.
+            let other = format!("?pin=sha256-{}", "cd".repeat(32));
+            for elsewhere in [
+                endpoint.replace(&pin, &other),
+                endpoint.replace(&pin, ""),
+                endpoint.replace("wss://", "ws://"),
+                endpoint.replace("192.0.2.10", "192.0.2.11"),
+            ] {
+                assert!(!reef.passes(&elsewhere), "{elsewhere}");
+            }
+        }
+        // One without a pin, behind a proxy the web's authorities vouch for.
+        let reef = link("https://reef.example");
+        let hosts = reef.hosts(&answer).unwrap();
+        assert_eq!(
+            hosts[0].endpoint.as_deref(),
+            Some("wss://reef.example/daemon/devbox/ws")
+        );
+        // Under a path of the proxy's, as the calls are.
+        let reef = link("https://proxy.example/reef/");
+        let hosts = reef.hosts(&answer).unwrap();
+        let endpoint = hosts[0].endpoint.as_deref().unwrap();
+        assert_eq!(endpoint, "wss://proxy.example/reef/daemon/devbox/ws");
+        assert!(reef.passes(endpoint));
+        assert!(!reef.passes("wss://proxy.example/daemon/devbox/ws"));
+        // A pin that nothing would check is refused before anything is sent.
+        let plain = link(&format!("http://192.0.2.10:6798{pin}"));
+        let refused = plain.call("hosts", None).unwrap_err();
+        assert!(refused.contains("https://"), "{refused}");
     }
 
     #[test]

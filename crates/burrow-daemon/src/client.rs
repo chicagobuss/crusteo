@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_client::ssh;
+use paseo_client::{Transport, ssh, tls};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -24,10 +24,6 @@ const SSH_WAIT: Duration = Duration::from_secs(30);
 /// Paseo's port, used when an address names none.
 pub const DEFAULT_PORT: u16 = 6767;
 
-/// What the WebSocket runs over: a TCP connection, or ssh's standard streams.
-trait Transport: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Transport for T {}
-
 type Ws = WebSocketStream<Box<dyn Transport>>;
 
 /// A connection a hello has been answered on.
@@ -40,12 +36,12 @@ pub struct Client {
 }
 
 /// `host`, `host:port`, `ws://host:port/ws`, `tcp://host:port?…`: the
-/// `host:port` to dial. An `ssh://` address is kept as it is.
+/// `host:port` to dial. An `ssh://` or `wss://` address is kept as it is.
 pub fn endpoint(address: &str) -> String {
-    if address.trim().starts_with("ssh://") {
-        return address.trim().to_string();
-    }
     let address = address.trim();
+    if address.starts_with("ssh://") || tls::Target::parse(address).is_some() {
+        return address.to_string();
+    }
     let address = match address.strip_prefix("tcp://") {
         Some(rest) => rest.split('?').next().unwrap_or_default(),
         None => address,
@@ -96,18 +92,12 @@ impl Credential {
     }
 }
 
-/// Whether `address` asks for TLS (`wss://` or `tcp://…?ssl=true|1`).
-/// `burrow` CLI only speaks plaintext `ws://` (or `ssh://`), so it refuses
-/// rather than silently stripping TLS and sending credentials in the clear.
-pub fn requests_tls(address: &str) -> bool {
-    let address = address.trim();
-    if address
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("wss://"))
-    {
-        return true;
-    }
+/// Whether `address` asks for TLS as Paseo's CLI does (`tcp://…?ssl=true|1`).
+/// Burrow's takes `wss://` instead, and refuses this one rather than strip
+/// the TLS and send credentials in the clear.
+pub fn requests_paseo_tls(address: &str) -> bool {
     let Some(query) = address
+        .trim()
         .strip_prefix("tcp://")
         .and_then(|rest| rest.split_once('?'))
         .map(|(_, q)| q)
@@ -121,6 +111,10 @@ pub fn requests_tls(address: &str) -> bool {
         key.eq_ignore_ascii_case("ssl") && (value.eq_ignore_ascii_case("true") || value == "1")
     })
 }
+
+/// Why [`requests_paseo_tls`] addresses are refused.
+pub const PASEO_TLS: &str = "`ssl=true` addresses are not supported: use \
+     wss://host:port?pin=sha256-… (`burrow pin` on that host prints the pin)";
 
 /// Replaces any `password=` query parameter value in `host` with `REDACTED`
 /// so CLI errors and hints never print a daemon password.
@@ -240,7 +234,7 @@ fn percent_decoded(text: &str) -> String {
 }
 
 impl Client {
-    /// Connects to `endpoint` (`host:port`, or `ssh://…` through ssh) and
+    /// Connects to `endpoint` (`host:port`, `wss://…`, or `ssh://…` through ssh) and
     /// waits for the hello's answer.
     pub async fn connect(endpoint: &str) -> Result<Client, String> {
         Self::connect_with(endpoint, None).await
@@ -251,22 +245,23 @@ impl Client {
         endpoint: &str,
         credential: Option<&Credential>,
     ) -> Result<Client, String> {
-        if requests_tls(endpoint) {
-            return Err(
-                "TLS (`ssl=true` / `wss://`) is not supported by burrow CLI; \
-                 refusing plaintext WebSocket"
-                    .into(),
-            );
+        if requests_paseo_tls(endpoint) {
+            return Err(PASEO_TLS.into());
         }
-        let (mut ws, url) = match ssh::Target::parse(endpoint) {
-            Some(target) => {
-                let target =
-                    target.map_err(|err| format!("{}: {err}", redact_host_uri(endpoint)))?;
-                (through_ssh(endpoint, &target).await?, endpoint.to_string())
-            }
-            None => {
-                let url = format!("ws://{endpoint}/ws");
-                (direct(endpoint, &url).await?, url)
+        let (mut ws, url) = if let Some(target) = tls::Target::parse(endpoint) {
+            let target = target.map_err(|err| format!("{}: {err}", redact_host_uri(endpoint)))?;
+            (over_tls(&target).await?, target.url().to_string())
+        } else {
+            match ssh::Target::parse(endpoint) {
+                Some(target) => {
+                    let target =
+                        target.map_err(|err| format!("{}: {err}", redact_host_uri(endpoint)))?;
+                    (through_ssh(endpoint, &target).await?, endpoint.to_string())
+                }
+                None => {
+                    let url = format!("ws://{endpoint}/ws");
+                    (direct(endpoint, &url).await?, url)
+                }
             }
         };
         let mut hello = json!({
@@ -303,7 +298,8 @@ impl Client {
         Ok(client)
     }
 
-    /// Where it is connected: `ws://host:port/ws`, or the `ssh://` address.
+    /// Where it is connected: `ws://host:port/ws`, its `wss://` like, or the
+    /// `ssh://` address.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -413,11 +409,30 @@ async fn direct(endpoint: &str, url: &str) -> Result<Ws, String> {
             .await
             .map_err(std::io::Error::other)
     };
+    answered(url, dial).await
+}
+
+/// The WebSocket `dial` opens to `url`, within [`WAIT`] in all.
+async fn answered<R>(
+    url: &str,
+    dial: impl Future<Output = std::io::Result<(Ws, R)>>,
+) -> Result<Ws, String> {
     match timeout(WAIT, dial).await {
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(err)) => Err(format!("nothing answers at {url}: {err}")),
         Err(_) => Err(format!("{url} did not answer within {}s", WAIT.as_secs())),
     }
+}
+
+async fn over_tls(target: &tls::Target) -> Result<Ws, String> {
+    let url = target.url();
+    let dial = async {
+        let stream: Box<dyn Transport> = Box::new(target.open().await?);
+        tokio_tungstenite::client_async(url, stream)
+            .await
+            .map_err(std::io::Error::other)
+    };
+    answered(url, dial).await
 }
 
 /// The WebSocket to the daemon on `target`'s loopback, through ssh; what
@@ -466,6 +481,7 @@ mod tests {
         assert_eq!(endpoint("[::1]"), "[::1]:6767");
         assert_eq!(endpoint("[::1]:6797"), "[::1]:6797");
         assert_eq!(endpoint(" ssh://dev@box "), "ssh://dev@box");
+        assert_eq!(endpoint(" wss://box:6797 "), "wss://box:6797");
         assert_eq!(endpoint("tcp://10.0.0.5:6767?password=x"), "10.0.0.5:6767");
     }
 
@@ -522,11 +538,14 @@ mod tests {
 
     #[test]
     fn tls_requests_are_detected_and_passwords_are_redacted() {
-        assert!(requests_tls("tcp://10.0.0.5:6767?ssl=true&password=pw"));
-        assert!(requests_tls("tcp://10.0.0.5:6767?SSL=1"));
-        assert!(requests_tls("wss://10.0.0.5:6767/ws"));
-        assert!(!requests_tls("tcp://10.0.0.5:6767?ssl=false&password=pw"));
-        assert!(!requests_tls("ws://10.0.0.5:6767/ws"));
+        assert!(requests_paseo_tls(
+            "tcp://10.0.0.5:6767?ssl=true&password=pw"
+        ));
+        assert!(requests_paseo_tls("tcp://10.0.0.5:6767?SSL=1"));
+        assert!(!requests_paseo_tls(
+            "tcp://10.0.0.5:6767?ssl=false&password=pw"
+        ));
+        assert!(!requests_paseo_tls("ws://10.0.0.5:6767/ws"));
         assert_eq!(
             redact_host_uri("tcp://10.0.0.5:6767?ssl=false&password=s3cret"),
             "tcp://10.0.0.5:6767?ssl=false&password=REDACTED"

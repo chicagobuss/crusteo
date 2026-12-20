@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 burrow-protocol.workspace = true
+burrow-tls.workspace = true
 burrow-provider.workspace = true
 burrow-provider-claude.workspace = true
 burrow-provider-codex.workspace = true
@@ -51,6 +52,9 @@ paseo-client.workspace = true
 # client attaching to one is sent.
 portable-pty = "0.9"
 term.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # The provider a test drives by hand, for races between a CLI and the daemon.

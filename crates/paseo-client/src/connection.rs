@@ -361,7 +361,7 @@ fn authority(url: &str) -> Option<(&str, u16)> {
 /// connect wins. Trying addresses one by one stalls on an address that drops
 /// packets instead of refusing: Windows resolves `localhost` to `::1` first,
 /// and a WSL daemon forwarded to `127.0.0.1` never answers there.
-async fn dial(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
+pub(crate) async fn dial(host: &str, port: u16) -> std::io::Result<tokio::net::TcpStream> {
     let mut addresses: std::collections::VecDeque<std::net::SocketAddr> =
         tokio::net::lookup_host((host, port)).await?.collect();
     let mut attempts = tokio::task::JoinSet::new();
@@ -546,6 +546,7 @@ async fn connect(config: &Config, ssh: &mut Option<crate::ssh::Watch>) -> Result
         Some(Ok(target)) => Some(target),
         Some(Err(err)) => return Err(err.into()),
     };
+    let tls = crate::tls::Target::parse(&config.endpoint).transpose()?;
     // ssh may make two hops and a key exchange before the daemon answers.
     let within = if target.is_some() {
         SSH_CONNECT_TIMEOUT
@@ -563,19 +564,23 @@ async fn connect(config: &Config, ssh: &mut Option<crate::ssh::Watch>) -> Result
                 .map_err(|_| "the token cannot go in a header".to_string())?;
             request.headers_mut().insert("authorization", value);
         }
-        let transport: Box<dyn Transport> = match (&target, authority(&url)) {
-            (Some(target), _) => {
-                let (stream, watch) = crate::ssh::open(target, config.ssh_program.as_deref())?;
-                *ssh = Some(watch);
-                Box::new(stream)
-            }
-            (None, Some((host, port))) => {
-                Box::new(dial(host, port).await.map_err(|e| e.to_string())?)
-            }
-            (None, None) => {
-                return Err(Failed::Lost(format!(
-                    "{url}: only host:port, ws:// and ssh:// addresses are supported"
-                )));
+        let transport: Box<dyn Transport> = if let Some(tls) = &tls {
+            Box::new(tls.open().await.map_err(|e| e.to_string())?)
+        } else {
+            match (&target, authority(&url)) {
+                (Some(target), _) => {
+                    let (stream, watch) = crate::ssh::open(target, config.ssh_program.as_deref())?;
+                    *ssh = Some(watch);
+                    Box::new(stream)
+                }
+                (None, Some((host, port))) => {
+                    Box::new(dial(host, port).await.map_err(|e| e.to_string())?)
+                }
+                (None, None) => {
+                    return Err(Failed::Lost(format!(
+                        "{url}: only host:port, ws://, wss:// and ssh:// addresses are supported"
+                    )));
+                }
             }
         };
         tokio_tungstenite::client_async_with_config(request, transport, Some(ws_config))

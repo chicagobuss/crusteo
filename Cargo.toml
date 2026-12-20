@@ -10,7 +10,7 @@ exclude = ["vendor"]
 # coming release's version with `-internal` (builds then call themselves
 # 0.2.0-internal-<commit>, and no tag can match); the release cut sets the
 # plain version.
-version = "0.3.3"
+version = "0.3.4-internal"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/chicagobuss/crusteo"
@@ -29,6 +29,7 @@ http-lines = { path = "crates/http-lines" }
 sampler = { path = "crates/sampler" }
 # Burrow: a daemon that speaks the Paseo protocol.
 burrow-protocol = { path = "crates/burrow-protocol" }
+burrow-tls = { path = "crates/burrow-tls" }
 burrow-daemon = { path = "crates/burrow-daemon" }
 burrow-provider = { path = "crates/burrow-provider" }
 burrow-provider-claude = { path = "crates/burrow-provider-claude" }

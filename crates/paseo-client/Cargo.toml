@@ -14,6 +14,7 @@ doc = false
 
 [dependencies]
 burrow-protocol.workspace = true
+burrow-tls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "process", "io-util"] }

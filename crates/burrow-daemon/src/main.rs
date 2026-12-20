@@ -88,6 +88,11 @@ struct Args {
     /// such as a VPN's address that comes up after Burrow.
     #[arg(long, env = "BURROW_LISTEN", value_delimiter = ',')]
     listen: Vec<SocketAddr>,
+    /// Refuse unencrypted connections (ws://) from other machines: they
+    /// must use wss://, with the pin `burrow pin` prints. Paseo's app and
+    /// browsers cannot. Without it, both are served on the same port.
+    #[arg(long, env = "BURROW_REQUIRE_TLS")]
+    require_tls: bool,
     /// State directory, used as given. Defaults to $BURROW_HOME, then
     /// ~/.burrow.
     #[arg(long)]
@@ -401,6 +406,10 @@ enum Subcommand {
         #[command(flatten)]
         find: FindArgs,
     },
+    /// Print the pin clients know this Burrow by over TLS, to go in its
+    /// address: wss://<host>:<port>?pin=<pin>. It is public, but take it
+    /// from here and not from the network, or it proves nothing.
+    Pin,
     /// Copy a Paseo home's agents (of every provider burrow runs), projects,
     /// workspaces and labels into the state directory, once. Stop burrow on
     /// that directory first.
@@ -477,7 +486,8 @@ struct FindArgs {
 #[derive(Debug, clap::Args)]
 struct Target {
     /// The Burrow to talk to (`host` or `host:port`; port 6767 when left
-    /// out), or `ssh://[user@]host[:port][?daemonPort=N]` through ssh.
+    /// out), `wss://host:port?pin=…` over TLS (its `burrow pin` prints the
+    /// pin), or `ssh://[user@]host[:port][?daemonPort=N]` through ssh.
     /// Defaults to this host's: the address in Paseo's daemon lock, then
     /// --listen or $BURROW_LISTEN, then 127.0.0.1:6797.
     #[arg(long, env = "PASEO_HOST")]
@@ -692,7 +702,7 @@ async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path
         Subcommand::Archive { target, .. } => ("archive", target),
         Subcommand::Search { find, .. } => ("search", &find.target),
         Subcommand::Ask { find } => ("ask", &find.target),
-        Subcommand::ImportPaseo { .. } | Subcommand::McpBridge { .. } => {
+        Subcommand::Pin | Subcommand::ImportPaseo { .. } | Subcommand::McpBridge { .. } => {
             unreachable!("not a command that talks to a running Burrow")
         }
     };
@@ -700,12 +710,9 @@ async fn command(command: Subcommand, listen: &[SocketAddr], state: Option<&Path
     let host = target.host.clone();
     if host
         .as_deref()
-        .is_some_and(burrow_daemon::client::requests_tls)
+        .is_some_and(burrow_daemon::client::requests_paseo_tls)
     {
-        eprintln!(
-            "burrow {name}: TLS (`ssl=true` / `wss://`) is not supported by burrow CLI; \
-             refusing to send credentials over plaintext WebSocket"
-        );
+        eprintln!("burrow {name}: {}", burrow_daemon::client::PASEO_TLS);
         std::process::exit(1);
     }
     // As Paseo's CLI: the address's password, PASEO_PASSWORD, else the
@@ -1132,6 +1139,14 @@ async fn main() -> anyhow::Result<()> {
     // The commands that talk to a running Burrow print only what they say.
     match args.command {
         None | Some(Subcommand::ImportPaseo { .. }) | Some(Subcommand::McpBridge { .. }) => {}
+        Some(Subcommand::Pin) => {
+            let home = (args.home.clone().or_else(home::existing_home))
+                .context("no state directory; pass --home")?;
+            let identity = burrow_tls::Identity::existing_in(&home)?
+                .with_context(|| format!("no Burrow with TLS has run on {} yet", home.display()))?;
+            println!("{}", identity.pin());
+            return Ok(());
+        }
         // Only looked at: a command never moves a state directory.
         Some(other) => {
             let state = args.home.clone().or_else(home::existing_home);
@@ -1212,6 +1227,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config {
         listen,
         also_listen,
+        require_tls: args.require_tls,
         home,
         server_id,
         hostname,

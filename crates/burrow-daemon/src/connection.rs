@@ -12,7 +12,6 @@ use burrow_protocol::hello::{Hello, capability};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, sleep_until, timeout};
@@ -27,7 +26,7 @@ use crate::handlers;
 use crate::server::HeaderAuth;
 use crate::subscriptions::Subscriptions;
 
-type Socket = WebSocketStream<TcpStream>;
+type Socket = WebSocketStream<burrow_tls::Conn>;
 
 enum Out {
     Text(String),

@@ -143,6 +143,7 @@ Reef.
 |---|---|---|
 | `--listen` | `127.0.0.1:6797` (`BURROW_LISTEN`, comma-separated) | Repeatable. The first must bind at start; the others are retried until they bind (a VPN that comes up later). Bound wider than loopback, give it a password, or keep it on a locked-down network. |
 | `--password-file` | none (`BURROW_PASSWORD_FILE`; `PASEO_PASSWORD` wins) | The daemon password, as Paseo's: clients must give it. See [install.md](install.md#give-it-a-password). |
+| `--require-tls` | off (`BURROW_REQUIRE_TLS`) | Refuses `ws://` from other machines; they use `wss://` with the pin `burrow pin` prints. See [install.md](install.md#encrypt-it). |
 | `--home` | `$BURROW_HOME`, else `~/.burrow` | Records, timelines and `server-id`, the identity clients key the host by. |
 | `--worktrees-root` | `<home>/worktrees` (`BURROW_WORKTREES_ROOT`) | Where new git worktrees go, as `<project hash>/<slug>`. |
 | `--claude-bin`, `--no-claude` | `claude` on PATH | Claude is offered when found. |

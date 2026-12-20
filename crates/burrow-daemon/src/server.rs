@@ -16,6 +16,8 @@ use crate::daemon::{Config, Daemon};
 pub struct Running {
     pub daemon: Arc<Daemon>,
     pub local_addr: SocketAddr,
+    /// What a `wss://` client knows this daemon by.
+    pub pin: burrow_tls::Pin,
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -24,6 +26,11 @@ impl Running {
     /// `ws://<addr>/ws`.
     pub fn url(&self) -> String {
         format!("ws://{}/ws", self.local_addr)
+    }
+
+    /// `wss://<addr>?pin=…`, as a client takes it.
+    pub fn tls_endpoint(&self) -> String {
+        format!("wss://{}?pin={}", self.local_addr, self.pin)
     }
 
     /// Closes every socket with 1001 and stops accepting.
@@ -40,6 +47,9 @@ impl Running {
 /// when this returns: connects queue in the backlog until the accept loop
 /// runs.
 pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
+    let identity = burrow_tls::Identity::kept_in(daemon.config.home.as_deref())?;
+    let pin = identity.pin();
+    let tls = Arc::new(burrow_tls::Server::new(identity)?);
     let listener = TcpListener::bind(daemon.config.listen).await?;
     let local_addr = listener.local_addr()?;
     // Only advertise the socket we actually bound, never an unbound secondary
@@ -47,8 +57,10 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
     let _ = (daemon.local_endpoint).set(crate::daemon::local_endpoint(local_addr, &[]));
     let (shutdown, shutdown_rx) = watch::channel(false);
     info!(%local_addr, server_id = %daemon.config.server_id, "listening on ws://{local_addr}/ws");
+    info!("and on wss://{local_addr}?pin={pin}");
     let mut tasks = vec![tokio::spawn(accept_loop(
         daemon.clone(),
+        tls.clone(),
         listener,
         local_addr,
         shutdown_rx.clone(),
@@ -56,6 +68,7 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
     for &addr in &daemon.config.also_listen {
         tasks.push(tokio::spawn(listen_when_possible(
             daemon.clone(),
+            tls.clone(),
             addr,
             local_addr,
             shutdown_rx.clone(),
@@ -82,6 +95,7 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
     Ok(Running {
         daemon,
         local_addr,
+        pin,
         shutdown,
         tasks,
     })
@@ -92,6 +106,7 @@ pub async fn start(daemon: Arc<Daemon>) -> std::io::Result<Running> {
 /// try.
 async fn listen_when_possible(
     daemon: Arc<Daemon>,
+    tls: Arc<burrow_tls::Server>,
     addr: SocketAddr,
     primary_addr: SocketAddr,
     mut shutdown: watch::Receiver<bool>,
@@ -114,11 +129,12 @@ async fn listen_when_possible(
         }
     };
     info!(%addr, "listening on ws://{addr}/ws");
-    accept_loop(daemon, listener, primary_addr, shutdown).await;
+    accept_loop(daemon, tls, listener, primary_addr, shutdown).await;
 }
 
 async fn accept_loop(
     daemon: Arc<Daemon>,
+    tls: Arc<burrow_tls::Server>,
     listener: TcpListener,
     primary_addr: SocketAddr,
     mut shutdown: watch::Receiver<bool>,
@@ -130,6 +146,7 @@ async fn accept_loop(
                 Ok((stream, peer)) => {
                     connections.spawn(upgrade(
                         daemon.clone(),
+                        tls.clone(),
                         stream,
                         peer,
                         primary_addr,
@@ -146,12 +163,14 @@ async fn accept_loop(
     while connections.join_next().await.is_some() {}
 }
 
-/// How long an unauthenticated TCP peer has to finish the HTTP upgrade.
+/// How long an unauthenticated TCP peer has to finish the HTTP upgrade, and
+/// TLS before it.
 const UPGRADE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[allow(clippy::result_large_err)] // tungstenite's callback error type
 async fn upgrade(
     daemon: Arc<Daemon>,
+    tls: Arc<burrow_tls::Server>,
     stream: TcpStream,
     peer: SocketAddr,
     primary_addr: SocketAddr,
@@ -159,15 +178,26 @@ async fn upgrade(
 ) {
     let config = daemon.config.clone();
     let mut header = HeaderAuth::None;
-    let check = |request: &Request, response: Response| {
-        let (response, said) = check_upgrade(&config, Some(primary_addr), request, response)?;
-        header = said;
-        Ok(response)
+    let upgrade = async {
+        let conn = tls.accept(stream).await?;
+        let refused = config.require_tls && !conn.is_private();
+        let check = |request: &Request, response: Response| {
+            if refused {
+                return Err(refuse(
+                    StatusCode::UPGRADE_REQUIRED,
+                    "This daemon takes wss:// only",
+                ));
+            }
+            let (response, said) = check_upgrade(&config, Some(primary_addr), request, response)?;
+            header = said;
+            Ok(response)
+        };
+        tokio_tungstenite::accept_hdr_async(conn, check).await
     };
     let upgraded = tokio::select! {
         res = tokio::time::timeout(
             UPGRADE_TIMEOUT,
-            tokio_tungstenite::accept_hdr_async(stream, check),
+            upgrade,
         ) => match res {
             Ok(upgraded) => upgraded,
             Err(_) => {

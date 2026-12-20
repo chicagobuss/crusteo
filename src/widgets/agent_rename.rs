@@ -1,14 +1,14 @@
 //! A title edited in place: Enter or clicking away saves, Escape cancels.
 //! Used for an agent by the expanded Lanes card and the active Paseo agent
-//! tab, and for a workspace by its Lanes box.
+//! tab, and for a workspace by its Lanes box and an agent's details.
 
 use fleet::HostId;
 use fleet::requests;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::gpui::{
-    AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Subscription, Window, div, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div, px,
 };
 
 use crate::app::Core;
@@ -34,6 +34,12 @@ pub struct AgentRename {
 }
 
 impl EventEmitter<RenameDone> for AgentRename {}
+
+impl Focusable for AgentRename {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+}
 
 impl AgentRename {
     /// Starts editing an agent's title, selected.
@@ -93,7 +99,7 @@ impl AgentRename {
             &input,
             window,
             |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.finish(true, cx),
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.save(cx),
                 _ => {}
             },
         );
@@ -120,6 +126,11 @@ impl AgentRename {
     /// Whether this edits `workspace` on `host`.
     pub fn edits_workspace(&self, host: &HostId, workspace: &str) -> bool {
         &self.host == host && self.target == Target::Workspace(workspace.to_string())
+    }
+
+    /// Ends the edit, saving it.
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        self.finish(true, cx);
     }
 
     fn finish(&mut self, save: bool, cx: &mut Context<Self>) {

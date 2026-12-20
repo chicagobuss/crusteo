@@ -63,6 +63,8 @@ as it is:
 ```
 
 - `endpoint` is `host:port`: 6767 for Paseo's daemon, 6797 for a Burrow next to it.
+- Or `wss://host:port?pin=sha256-…` for a Burrow over TLS, with the pin its `burrow pin` prints. See
+  [Encrypt it](../burrow/install.md#encrypt-it).
 - Or `ssh://[user@]host[:port]` to go through SSH, as Paseo's desktop app does. See
   [Hosts through SSH](#hosts-through-ssh).
 - `password` is optional, for daemons that require one.
@@ -71,6 +73,37 @@ as it is:
 - Names must be unique, without a `/`, and at most 64 characters; Reef stops at start, naming the
   entry, if one is not. Reef knows hosts by name, so it writes each host's `id` as its name; an `id`
   the desktop app gave a host is replaced.
+
+### Encrypt the desktop app
+
+Reef takes encrypted connections on the port it already has, beside plain ones, with nothing to set
+up. It makes its own certificate on first run, and the desktop app knows it by its pin. Reef prints the
+address to use when it starts (put in the machine's own, if Reef listens on all of them), and `--pin`
+prints the pin alone:
+
+```sh
+./reef hosts.json --pin        # sha256-…, with the hosts file or --data-dir it runs with
+```
+
+Then, in the desktop's `reef.json`:
+
+```json
+{"url": "https://192.0.2.10:6798?pin=sha256-…", "token": "…"}
+```
+
+Everything the desktop sends Reef then goes over TLS: the token, its requests, and every agent and
+terminal it passes through. What a pin does and does not prove, and how strong the encryption is, is
+under [Burrow's](../burrow/install.md#encrypt-it); it is the same here.
+
+- **Reef to each daemon** is a stretch of its own: give those `wss://` or `ssh://` addresses too.
+- **Phones** cannot use this address, as browsers do not know pins. Give them HTTPS through a proxy
+  such as `tailscale serve` on Reef's machine.
+- **`--require-tls`** refuses plain connections from other machines, phones' included. Those from
+  Reef's own machine, such as that proxy's, still work. Move every desktop to the `https://` address
+  as well: one still using `http://` has sent its token by the time it is refused.
+- **An `https://` address without a pin** is for Reef behind such a proxy. Its certificate must be one
+  the web's authorities vouch for, and it must offer a post-quantum key exchange.
+- **Keep `tls-identity.pem`** in Reef's data dir: it holds the private key, and a new one has a new pin.
 
 ### Hosts through SSH
 
@@ -115,6 +148,7 @@ elsewhere). It makes them on first start:
 |---|---|
 | `reef-client-id.json` | The client id Reef gives every daemon. Never shared with the desktop app. |
 | `reef-tokens.json` | Device tokens, `[{"name": "phone", "token": "<hex>"}]`. Add a device by adding an entry with a long random token; revoke one by removing it, then restart Reef. |
+| `tls-identity.pem` | Reef's certificate for the [desktop app](#encrypt-the-desktop-app), and its private key. |
 | `reef-settings.json` | Reef-wide settings, which phones change from the page: turn-finished notifications on by default (`notify_default`), each agent's own choice by `host/agent` (`notify`), and whether lists show Paseo 0.12's background workspaces (`show_background`). `examples/reef-settings.json` shows the format; there is no need to write it by hand. |
 
 ## Try it
@@ -130,11 +164,13 @@ token. `./reef --demo` serves a made-up fleet instead, contacting no daemon.
 
 | Option | Default | |
 |---|---|---|
-| `--bind <addr>` | `127.0.0.1` | `0.0.0.0` serves every network the machine is on, over plain HTTP. |
+| `--bind <addr>` | `127.0.0.1` | `0.0.0.0` serves every network the machine is on. |
 | `--port <n>` | `6798` | |
 | `--data-dir <dir>` | `reef-data` beside the hosts file | |
 | `--token <token>` | | Accept this one token instead of the tokens file. |
 | `--open` | off | No device tokens: anyone who can reach Reef can act on every agent. Only where reaching Reef at all is the lock. |
+| `--require-tls` | off | Refuse unencrypted connections from other machines. See [Encrypt the desktop app](#encrypt-the-desktop-app). |
+| `--pin` | | Print the pin for the desktop app's `https://` address, and stop. |
 | `--host-name <name>` | | A DNS name Reef is reached by (repeatable). Requests with any other `Host` than an IP address, `localhost` or these get a 403. |
 | `--usage <url>` | | Also show account usage from a usage feed (an `http://` base URL serving `/v1/usage`; uses the feed's own `pace` when present and fresh). |
 | `--demo` | | A made-up fleet from fake daemons in the process. |

@@ -30,10 +30,24 @@ pub async fn run(make: Option<Make>) {
         println!("reef {}", crate::VERSION);
         return;
     }
-    if let Err(problem) = serve(args, make).await {
+    let done = if args.pin {
+        print_pin(&args)
+    } else {
+        serve(args, make).await
+    };
+    if let Err(problem) = done {
         eprintln!("reef: {problem}");
         std::process::exit(1);
     }
+}
+
+fn print_pin(args: &config::Args) -> Result<(), String> {
+    let dir = args.data_dir();
+    let identity = burrow_tls::Identity::existing_in(&dir).map_err(|err| err.to_string())?;
+    let identity =
+        identity.ok_or_else(|| format!("no Reef with TLS has run on {} yet", dir.display()))?;
+    println!("{}", identity.pin());
+    Ok(())
 }
 
 async fn serve(args: config::Args, make: Option<Make>) -> Result<(), String> {
@@ -99,6 +113,7 @@ async fn serve(args: config::Args, make: Option<Make>) -> Result<(), String> {
         proxy: Some(proxy),
         open: args.open,
         bind: args.bind,
+        require_tls: args.require_tls,
         // The demo keeps its settings in memory.
         data_dir: (!args.demo).then(|| data_dir.clone()),
         hosts_file: args.hosts_file.clone().filter(|_| !args.demo),
@@ -132,9 +147,23 @@ async fn serve(args: config::Args, make: Option<Make>) -> Result<(), String> {
         crate::VERSION,
         handle.addr
     );
+    let port = handle.addr.port();
+    let desktop = match handle.addr.ip().is_unspecified() {
+        true => format!("<this machine's address>:{port}"),
+        false => handle.addr.to_string(),
+    };
+    println!(
+        "For the desktop app, encrypted: https://{desktop}?pin={}",
+        handle.pin
+    );
     println!("Hosts: {}", names.join(", "));
     if args.open {
-        println!("Open http://{} to use it.", handle.addr);
+        let here = if args.require_tls {
+            " on this machine"
+        } else {
+            ""
+        };
+        println!("Open http://{}{here} to use it.", handle.addr);
     } else if args.demo || args.token.is_some() {
         println!(
             "Open http://{}/#token={} on this machine to try it.",
@@ -250,6 +279,7 @@ async fn demo_fleet() -> Result<Vec<HostConfig>, String> {
             // A Paseo 0.12 host, with a background workspace.
             daemon.set_background_workspaces(true);
             fake::seed(&daemon, prefix);
+            fake::seed_tiers(&daemon, prefix);
             fake::seed_agent_messages(&daemon, prefix);
             fake::seed_images(&daemon, "agt_a_orch");
             // It waits on the subagent it asked.

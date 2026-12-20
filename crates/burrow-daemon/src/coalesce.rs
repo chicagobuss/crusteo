@@ -9,6 +9,10 @@
 //! text entries with the same type, turn and `messageId` are concatenated;
 //! each resulting entry becomes one row with its own seq. Empty text is
 //! dropped.
+//!
+//! Unlike Paseo's, a timer's flush keeps back an image a reply is in the
+//! middle of writing: it has to be whole for its file to be kept
+//! ([`crate::reply_images`]), and no client can draw half of one.
 
 use std::time::Duration;
 
@@ -16,6 +20,10 @@ use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 pub const WINDOW: Duration = Duration::from_millis(60);
+
+/// How long an unfinished image waits for more of the reply. A model that
+/// paused was not writing one: it may just have ended a sentence with `!`.
+const HOLD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -28,6 +36,8 @@ pub struct Coalescer {
     entries: Vec<Entry>,
     last_flush: Option<Instant>,
     deadline: Option<Instant>,
+    /// When what [`take_whole`](Self::take_whole) kept back goes out anyway.
+    held_until: Option<Instant>,
 }
 
 pub fn coalescable(item: &Value) -> bool {
@@ -45,9 +55,9 @@ fn is_text(item: &Value) -> bool {
 }
 
 impl Coalescer {
-    /// When the trailing timer fires, if one is armed.
+    /// When a timer fires, if one is armed.
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.deadline.into_iter().chain(self.held_until).min()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -93,10 +103,37 @@ impl Coalescer {
         false
     }
 
+    /// [`take`](Self::take), but for an image the last reply is in the middle
+    /// of writing, which waits for the rest of it.
+    pub fn take_whole(&mut self, now: Instant) -> Vec<Entry> {
+        let waited = self.held_until.is_some_and(|until| now >= until);
+        let mut out = self.take(now);
+        if waited {
+            return out;
+        }
+        let Some(last) = (out.last_mut()).filter(|e| e.item["type"] == "assistant_message") else {
+            return out;
+        };
+        let text = last.item["text"].as_str().unwrap_or_default().to_string();
+        let Some(at) = fleet::images::unfinished_image(&text) else {
+            return out;
+        };
+        let mut rest = last.clone();
+        rest.item["text"] = text[at..].into();
+        last.item["text"] = text[..at].into();
+        self.entries.push(rest);
+        self.held_until = Some(now + HOLD);
+        if at == 0 {
+            out.pop();
+        }
+        out
+    }
+
     /// Takes everything buffered, with adjacent text chunks joined.
     pub fn take(&mut self, now: Instant) -> Vec<Entry> {
         self.last_flush = Some(now);
         self.deadline = None;
+        self.held_until = None;
         let mut out: Vec<Entry> = Vec::new();
         for entry in self.entries.drain(..) {
             if let Some(last) = out.last_mut()
@@ -164,6 +201,39 @@ mod tests {
 
     fn text(t: &str) -> Value {
         json!({"type": "assistant_message", "text": t, "messageId": "m1"})
+    }
+
+    #[test]
+    fn an_image_being_written_waits_for_the_rest_of_it() {
+        let reply = |t: &str| json!({"type": "assistant_message", "text": t, "messageId": "m1"});
+        let texts = |entries: Vec<Entry>| -> Vec<String> {
+            (entries.iter())
+                .map(|e| e.item["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut c = Coalescer::default();
+        let now = Instant::now();
+        c.push(None, reply("Here: ![chart](/tmp/"), now);
+        assert_eq!(texts(c.take_whole(now)), ["Here: "]);
+        assert!(!c.is_empty());
+        c.push(None, reply("a.p"), now);
+        assert!(c.take_whole(now).is_empty());
+        c.push(None, reply("ng) done"), now);
+        assert_eq!(texts(c.take_whole(now)), ["![chart](/tmp/a.png) done"]);
+        assert!(c.is_empty());
+        // A pause says it was no image.
+        c.push(None, reply("Done!"), now);
+        assert_eq!(texts(c.take_whole(now)), ["Done"]);
+        let later = c.deadline().expect("a timer");
+        assert_eq!(later, now + HOLD);
+        assert_eq!(texts(c.take_whole(later)), ["!"]);
+        assert_eq!(c.deadline(), None);
+        // What comes next, or the end, waits for nothing.
+        c.push(None, reply("![never"), now);
+        assert_eq!(texts(c.take(now)), ["![never"]);
+        c.push(None, reply("![never"), now);
+        c.push(None, json!({"type": "reasoning", "text": "hm"}), now);
+        assert_eq!(texts(c.take_whole(now)), ["![never", "hm"]);
     }
 
     #[test]

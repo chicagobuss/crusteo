@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use burrow_tls::Conn;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
@@ -62,11 +63,13 @@ pub(crate) struct Gate {
     pub devices: Vec<Device>,
     pub open: bool,
     pub host_names: Vec<String>,
+    pub require_tls: bool,
 }
 
-/// What the listener serves itself, beside Reef's state: Find, and the
-/// services reached through Reef.
+/// What the listener has of its own, beside Reef's state: how it takes TLS,
+/// Find, and the services reached through Reef.
 pub(crate) struct Services {
+    pub tls: burrow_tls::Server,
     pub search: Arc<crate::search::Search>,
     pub proxy: Arc<crate::proxy::Proxy>,
 }
@@ -267,7 +270,7 @@ fn origin_allowed(head: &Head) -> bool {
 }
 
 async fn handle(
-    mut stream: TcpStream,
+    stream: TcpStream,
     conn: u64,
     stranger: Stranger,
     gate: Arc<Gate>,
@@ -275,6 +278,12 @@ async fn handle(
     reef: mpsc::UnboundedSender<FromServer>,
     services: Arc<Services>,
 ) {
+    // One wait for the handshake and the head, as a stranger's place is held
+    // through both.
+    let by = tokio::time::Instant::now() + limits.hello_timeout;
+    let Ok(Ok(mut stream)) = timeout_at(by, services.tls.accept(stream)).await else {
+        return;
+    };
     // Read the request head; the WebSocket handshake reads it again from
     // what was buffered here.
     let mut buffer = Vec::with_capacity(1024);
@@ -294,7 +303,7 @@ async fn handle(
             }
         }
     };
-    let Ok(Some(end)) = timeout(limits.hello_timeout, read_head).await else {
+    let Ok(Some(end)) = timeout_at(by, read_head).await else {
         return;
     };
     let Some(head) = parse_head(&buffer[..end]) else {
@@ -307,6 +316,16 @@ async fn handle(
             "403 Forbidden",
             "text/plain",
             "Host not allowed: start Reef with --host-name <the name you use>",
+        )
+        .await;
+        return;
+    }
+    if gate.require_tls && !stream.is_private() {
+        let _ = respond(
+            &mut stream,
+            "426 Upgrade Required",
+            "text/plain",
+            "This Reef takes encrypted connections only: use its https:// address",
         )
         .await;
         return;
@@ -647,7 +666,7 @@ async fn handle(
 }
 
 async fn write_all_idle(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     mut data: &[u8],
     wait: std::time::Duration,
 ) -> std::io::Result<()> {
@@ -674,7 +693,7 @@ async fn write_all_idle(
 }
 
 async fn respond_with_wait(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     status: &str,
     content_type: &str,
     body: &str,
@@ -698,7 +717,7 @@ async fn respond_with_wait(
 }
 
 pub(crate) async fn respond(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     status: &str,
     content_type: &str,
     body: &str,
@@ -752,7 +771,7 @@ pub(crate) fn body_deadline(base: std::time::Duration, length: usize) -> tokio::
 /// head (`read`) and the rest of the stream, bounded by an idle read timeout
 /// and a total deadline scaled by `length`.
 async fn read_body(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     read: &[u8],
     length: Option<usize>,
     limits: &Limits,
@@ -780,7 +799,7 @@ async fn read_body(
 }
 
 async fn respond_body_error(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     problem: &'static str,
     limits: &Limits,
 ) -> std::io::Result<()> {
@@ -802,7 +821,7 @@ async fn respond_body_error(
 
 /// `/api/labels`: the catalog, after `edit` if one came, as JSON.
 async fn labels(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     edit: Option<Value>,
     reef: &mpsc::UnboundedSender<FromServer>,
 ) -> std::io::Result<()> {
@@ -820,7 +839,7 @@ async fn labels(
 /// with what Find offers (whether there is Ask, and which backends) and the
 /// proxy's targets, which are Reef's config and not edited here.
 async fn settings(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     edit: Option<Value>,
     reef: &mpsc::UnboundedSender<FromServer>,
     services: &Services,
@@ -842,7 +861,7 @@ async fn settings(
 /// `/api/extensions/<name>`: what the extension answers, after `edit` if
 /// one came.
 async fn extension(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     name: &str,
     edit: Option<Value>,
     reef: &mpsc::UnboundedSender<FromServer>,
@@ -864,7 +883,7 @@ async fn extension(
 
 /// `/api/hosts`: the fleet for a desktop in reef mode, after `edit` if one came, as JSON.
 async fn hosts(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     edit: Option<Value>,
     reef: &mpsc::UnboundedSender<FromServer>,
 ) -> std::io::Result<()> {
@@ -882,7 +901,7 @@ async fn hosts(
 /// since its key is its contents, or one a daemon keeps in a file, read
 /// from the daemon.
 async fn image(
-    stream: &mut TcpStream,
+    stream: &mut Conn,
     key: &str,
     reef: &mpsc::UnboundedSender<FromServer>,
 ) -> std::io::Result<()> {
@@ -1098,7 +1117,7 @@ fn carries_images(message: &ClientMsg) -> bool {
 struct Prefixed {
     prefix: Vec<u8>,
     at: usize,
-    inner: TcpStream,
+    inner: Conn,
     /// Bytes read from the socket so far, while not signed in.
     read: usize,
     signed_in: Arc<AtomicBool>,
@@ -1177,6 +1196,7 @@ mod tests {
             }],
             open,
             host_names: Vec::new(),
+            require_tls: false,
         };
         let head = |path: &str, authorization: Option<&str>| {
             let mut text = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:6798\r\n");
@@ -1307,7 +1327,8 @@ mod tests {
         sock.set_recv_buffer_size(16 * 1024).unwrap();
         let (server_res, client_res) = tokio::join!(
             async {
-                let (mut stream, _) = listener.accept().await.unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = Conn::Plain(stream);
                 respond_with_wait(&mut stream, "200 OK", "text/plain", &body, wait).await
             },
             async {
@@ -1336,7 +1357,8 @@ mod tests {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         sock.set_recv_buffer_size(16 * 1024).unwrap();
         let _client = sock.connect(addr).await.unwrap();
-        let (mut stream, _) = listener.accept().await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = Conn::Plain(stream);
         let started = tokio::time::Instant::now();
         let err = respond_with_wait(&mut stream, "200 OK", "text/plain", &huge_body, wait)
             .await

@@ -184,6 +184,52 @@ password.
 On Windows, Burrow does not check who can read the password file, as for the Claude token
 below.
 
+## Encrypt it
+
+Burrow serves `wss://` (the same WebSocket over TLS 1.3) beside `ws://`, on the same port, with
+nothing to set up. On its first run it makes a certificate of its own, and clients know it by that
+certificate's **pin**, as `ssh` knows a host by its key. On the host:
+
+```sh
+~/burrow/burrow pin        # sha256-…
+```
+
+Then give clients the address with the pin:
+
+```
+wss://192.0.2.10:6797?pin=sha256-…
+```
+
+- **Where it goes:** an `endpoint` in Reef's `hosts.json`, the address of Add host in crusteo or on
+  Reef's page, or `burrow`'s `--host`.
+- **A DNS name** in the address must be one Burrow accepts: start it with `--allow-host <name>`. An IP
+  address needs nothing.
+- **The pin is not a secret,** but copy it from the host itself, over ssh or its own screen. One
+  read over the network it is meant to protect proves nothing.
+- **It is not a password.** TLS keeps others from reading or changing the traffic, and proves which
+  daemon answers; it does not say who may connect. [Set a password](#give-it-a-password) too.
+- **`--require-tls`** (or `BURROW_REQUIRE_TLS=true`) refuses `ws://` from other machines. Paseo's app
+  and CLI then cannot connect from them: they do not know pins. Connections from the host itself still
+  may, and so may whatever is passed on by something on it: ssh, a proxy, a container's port
+  forwarding, or a Reef, which takes plain connections of its own.
+- **Move every client to `wss://`,** too. Refusing one does not protect it: a client still using `ws://`
+  may have sent its password by then, and someone on the network can answer it in Burrow's place.
+- **Keep `~/.burrow/tls-identity.pem`.** It holds the private key, and a new one has a new pin, which
+  every client must then be given. Burrow does not start when it cannot read it, rather than make
+  another. On Unix it is readable only by you; on Windows Burrow does not restrict it.
+
+A `wss://` address without a pin is for a TLS proxy in front of Burrow: its certificate must be one
+the web's authorities vouch for. `--allow-host` the name if the proxy passes it on as `Host`.
+
+The key exchange is always a post-quantum one, combined with a classical one so that both must be
+broken to read recorded traffic: ML-KEM-1024 with P-384, or ML-KEM-768 with X25519 for proxies. There
+is no fallback to anything less. Burrow's certificate is signed with ML-DSA-87. A proxy's is as its
+authority signs it, which is not post-quantum today.
+
+This covers the way to Burrow. [Reef has the same](../reef/install.md#encrypt-the-desktop-app) for the
+desktop app on its way to Reef. Reef reads what it passes on: each stretch is encrypted by itself, not
+end to end.
+
 ## Run it as a service
 
 Run Burrow under a service manager, not from a terminal: it logs to standard output, and a

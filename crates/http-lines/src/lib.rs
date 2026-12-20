@@ -1,5 +1,5 @@
 //! A small HTTP/1.1 client, for Reef's search backends and proxy targets and
-//! for the desktop's Find through Reef. Not a blocking client, for two
+//! for everything the desktop asks of Reef. Not a blocking client, for two
 //! reasons: a request that is dropped closes its connection at once, so a
 //! client that moves on stops the work it asked for (and Reef, in turn, the
 //! backend's); and a body can be read as it comes, line by line, which
@@ -10,28 +10,33 @@
 //! or end when the connection does.
 //!
 //! [`request`] runs on the caller's tokio runtime. [`lines`] runs on this
-//! crate's own, for a caller with none, such as a GPUI app.
+//! crate's own, for a caller with none, such as a GPUI app; and
+//! [`Service::call`] there too, waiting on the caller's thread.
 
 mod lines;
 
+mod service;
+
 pub use lines::{Call, Lines, lines};
+pub use service::Service;
 
 use std::collections::BTreeMap;
 use std::io;
-use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
+use burrow_tls::{Conn, Pin};
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
 
 /// The most an answer's head may be.
 const MAX_HEAD: usize = 64 * 1024;
+
+/// The most a body may be to be copied in after the head.
+const SMALL_BODY: usize = 16 * 1024;
 
 /// How long connecting and writing may take, apart from the answer's own
 /// deadline. An unreachable host fails here rather than waiting out the
@@ -60,10 +65,14 @@ pub struct Url {
     pub port: u16,
     /// The base path, without a slash at the end: empty for the root.
     pub path: String,
+    /// The certificate the service must hold, for one that made its own.
+    pub pin: Option<Pin>,
+    strict: bool,
 }
 
 impl Url {
-    /// `http://host[:port][/path]` or `https://…`. No user name or password
+    /// `http://host[:port][/path]` or `https://…`, which may end in
+    /// `?pin=sha256-…` ([`burrow_tls`]). No user name or password
     /// in it: a credential belongs in the config's headers, which are never
     /// logged, and not in an address, which is.
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -80,6 +89,13 @@ impl Url {
         if text.contains(char::is_whitespace) {
             return Err(bad("has a space in it"));
         }
+        let (rest, pin) = match rest.split_once("?pin=") {
+            Some(_) if !tls => {
+                return Err(bad("has a pin, which only an https:// address can"));
+            }
+            Some((rest, pin)) => (rest, Some(pin.parse::<Pin>().map_err(|err| bad(&err))?)),
+            None => (rest, None),
+        };
         if rest.contains(['?', '#']) {
             return Err(bad("has a query or fragment; give only a base address"));
         }
@@ -96,6 +112,7 @@ impl Url {
         let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
             let (host, after) = inner
                 .split_once(']')
+                .filter(|(host, _)| host.parse::<std::net::Ipv6Addr>().is_ok())
                 .ok_or_else(|| bad("is not an address"))?;
             let port = match after.strip_prefix(':') {
                 Some(port) => port.parse().map_err(|_| bad("has a bad port"))?,
@@ -115,12 +132,27 @@ impl Url {
         if host.is_empty() {
             return Err(bad("has no host"));
         }
+        if port == 0 || (host.contains(':') && !authority.starts_with('[')) {
+            return Err(bad("is not an address"));
+        }
         Ok(Self {
             tls,
             host,
             port,
             path: path.trim_end_matches('/').to_string(),
+            strict: pin.is_some(),
+            pin,
         })
+    }
+
+    /// This address with TLS only as [`burrow_tls`] makes it, as the
+    /// WebSockets to the same service are: else a server that can never take
+    /// those would be given the token first, over weaker encryption.
+    pub fn strict(self) -> Self {
+        Self {
+            strict: true,
+            ..self
+        }
     }
 
     /// The Host header's value.
@@ -168,6 +200,26 @@ pub fn shown(text: &str) -> String {
     format!("{scheme}{authority}{path}{tail}")
 }
 
+/// `text` as one part of a target, percent-encoded.
+pub fn encode(text: &str) -> String {
+    (text.bytes())
+        .map(
+            |b| match b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                true => (b as char).to_string(),
+                false => format!("%{b:02X}"),
+            },
+        )
+        .collect()
+}
+
+/// `pairs` as a target's query, with its `?`.
+pub fn query(pairs: &[(&str, &str)]) -> String {
+    let pairs: Vec<String> = (pairs.iter())
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect();
+    format!("?{}", pairs.join("&"))
+}
+
 /// A token, as HTTP has them for methods and header names.
 pub fn token(text: &str) -> bool {
     !text.is_empty()
@@ -187,64 +239,17 @@ fn request_target(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// A connection, plain or over TLS.
-enum Conn {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
-}
-
-impl AsyncRead for Conn {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Conn::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
-            Conn::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for Conn {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Conn::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
-            Conn::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Conn::Plain(stream) => Pin::new(stream).poll_flush(cx),
-            Conn::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Conn::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
-            Conn::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
-        }
-    }
-}
-
-/// The web's usual roots, on ring, as ureq has them for the recorder's
-/// `http` sinks.
+/// The web's usual roots, as ureq has them for the recorder's `http` sinks.
 fn tls() -> TlsConnector {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG.get_or_init(|| {
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default versions")
+            .expect("aws-lc-rs supports the default versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         Arc::new(config)
@@ -259,10 +264,13 @@ async fn connect(url: &Url) -> io::Result<Conn> {
     if !url.tls {
         return Ok(Conn::Plain(stream));
     }
+    if url.strict {
+        return burrow_tls::connect(&url.host, url.pin, stream).await;
+    }
     let name = rustls::pki_types::ServerName::try_from(url.host.clone())
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let stream = tls().connect(name, stream).await?;
-    Ok(Conn::Tls(Box::new(stream)))
+    Ok(Conn::Tls(Box::new(stream.into())))
 }
 
 /// How an answer's body ends.
@@ -340,10 +348,21 @@ pub(crate) async fn send(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
+    // A small body goes with the head. A server may refuse a request by its
+    // head alone and close; a body still on its way then resets the
+    // connection, and the refusal can be lost with it.
+    let mut first = head.into_bytes();
+    let rest = match body.len() <= SMALL_BODY {
+        true => {
+            first.extend_from_slice(body);
+            &[][..]
+        }
+        false => body,
+    };
     let sent = tokio::time::timeout(SEND_LIMIT, async {
         let mut conn = connect(url).await?;
-        conn.write_all(head.as_bytes()).await?;
-        conn.write_all(body).await?;
+        conn.write_all(&first).await?;
+        conn.write_all(rest).await?;
         conn.flush().await?;
         Ok(Response {
             status: 0,
@@ -619,6 +638,23 @@ mod tests {
         assert_eq!((url.port, url.path.as_str()), (443, ""));
         assert_eq!(url.authority(), "search.example");
         assert_eq!(url.target("/ask"), "/ask");
+        let pin = format!("sha256-{}", "ab".repeat(32));
+        for slash in ["", "/"] {
+            let url = Url::parse(&format!("https://box:6798{slash}?pin={pin}")).unwrap();
+            assert_eq!((url.port, url.path.as_str()), (6798, ""));
+            assert_eq!(url.pin.unwrap().to_string(), pin);
+        }
+        for wrong in [
+            format!("http://box?pin={pin}"),
+            format!("https://box?pin={pin}&a=b"),
+            "https://box?pin=sha256-12".into(),
+            "https://box?Pin=x".into(),
+            "http://box:0".into(),
+            "http://2001:db8::1".into(),
+            "http://[box]:80".into(),
+        ] {
+            assert!(Url::parse(&wrong).is_err(), "{wrong}");
+        }
         let url = Url::parse("http://[::1]:9000").unwrap();
         assert_eq!((url.host.as_str(), url.port), ("::1", 9000));
         assert_eq!(url.authority(), "[::1]:9000");

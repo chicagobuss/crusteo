@@ -11,7 +11,7 @@ use crate::client::{Client, WAIT};
 /// What a running Burrow says about itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
-    /// `host:port`, as asked.
+    /// The address, as asked.
     pub endpoint: String,
     pub server_id: String,
     pub hostname: Option<String>,
@@ -48,7 +48,7 @@ impl Report {
     pub fn render(&self) -> String {
         let mut out = String::new();
         let host = self.hostname.as_deref().unwrap_or("this host");
-        let at = if self.endpoint.starts_with("ssh://") {
+        let at = if self.endpoint.contains("://") {
             self.endpoint.clone()
         } else {
             format!("ws://{}/ws", self.endpoint)
@@ -101,7 +101,7 @@ impl Report {
     }
 }
 
-/// Connects to `endpoint` (`host:port`), says hello as a CLI does, and asks
+/// Connects to `endpoint`, says hello as a CLI does, and asks
 /// for the daemon's status and its agents.
 pub async fn fetch(endpoint: &str) -> Result<Report, String> {
     fetch_with(endpoint, None).await
@@ -127,9 +127,10 @@ pub async fn fetch_with(
     client.close().await;
     let mut report = report(endpoint, &info, &status, &agents);
     // The same lookup Burrow makes for each CLI it starts, for a Burrow here.
+    let address = endpoint.trim_start_matches("wss://");
     let here = ["127.", "localhost:", "[::1]:"]
         .iter()
-        .any(|local| endpoint.starts_with(local));
+        .any(|local| address.starts_with(local));
     if cfg!(target_os = "linux") && here {
         report.session_bus = Some(burrow_provider::session_bus::address());
     }

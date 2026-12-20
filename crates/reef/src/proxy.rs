@@ -26,7 +26,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::search::http::{self, Headers, Url};
 
@@ -282,7 +281,7 @@ fn returned(name: &str) -> bool {
 /// Passes one request to its target and the answer back. `head` is the
 /// request's head as it came, and `rest` what was read after it.
 pub(crate) async fn pass(
-    stream: &mut TcpStream,
+    stream: &mut burrow_tls::Conn,
     head: &[u8],
     rest: &[u8],
     proxy: &Proxy,
@@ -456,13 +455,8 @@ pub(crate) async fn pass(
         loop {
             tokio::time::sleep(wait).await;
             wait = Duration::from_millis(250);
-            let stream: &TcpStream = client.as_ref();
-            if !matches!(stream.take_error(), Ok(None)) {
+            if client.is_reset() {
                 return;
-            }
-            match client.try_read(&mut buffer) {
-                Err(err) if err.kind() != std::io::ErrorKind::WouldBlock => return,
-                _ => {}
             }
         }
     };
@@ -473,7 +467,7 @@ pub(crate) async fn pass(
 }
 
 struct ProxyWriter<'a> {
-    out: tokio::net::tcp::WriteHalf<'a>,
+    out: burrow_tls::WriteHalf<'a>,
     prefix_sent: bool,
     started: bool,
 }

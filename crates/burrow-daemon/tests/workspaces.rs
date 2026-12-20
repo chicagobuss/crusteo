@@ -282,6 +282,57 @@ async fn projects_are_added_with_paseos_keys() {
 }
 
 /// Paseo's CLI finds the workspace of `paseo run --workspace <id>`, and of
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workspace_is_renamed_and_goes_back_to_its_own_name() {
+    let home = scratch("home");
+    let folder = scratch("renamed");
+    let h = harness(&home, "srv_rename").await;
+    let made = h
+        .create(json!({"source": {"kind": "directory", "path": text(&folder)}}))
+        .await;
+    let id = made["workspace"]["id"].as_str().unwrap().to_string();
+    let derived = made["workspace"]["name"].clone();
+    let rename = |title: Value| {
+        h.request(
+            json!({"type": "workspace.title.set.request", "workspaceId": id,
+                         "title": title}),
+        )
+    };
+
+    let renamed = rename(json!("  Payments work  ")).await;
+    assert_eq!(renamed["accepted"], true, "{renamed}");
+    assert_eq!(renamed["title"], "Payments work");
+    assert!(renamed["error"].is_null());
+    h.until("the new name", |m| {
+        m["type"] == "workspace_update"
+            && m["payload"]["workspace"]["id"] == id.as_str()
+            && m["payload"]["workspace"]["name"] == "Payments work"
+    })
+    .await;
+
+    let cleared = rename(json!("   ")).await;
+    assert_eq!(cleared["accepted"], true, "{cleared}");
+    assert!(cleared["title"].is_null());
+    h.until("its own name", |m| {
+        m["type"] == "workspace_update"
+            && m["payload"]["workspace"]["id"] == id.as_str()
+            && m["payload"]["workspace"]["name"] == derived
+    })
+    .await;
+
+    rename(json!("Kept")).await;
+    let missing = h
+        .request(json!({"type": "workspace.title.set.request",
+                        "workspaceId": "wks_0000000000000000", "title": "X"}))
+        .await;
+    assert_eq!(missing["accepted"], false);
+    assert_eq!(missing["error"], "Workspace not found");
+    h.stop().await;
+    let saved = std::fs::read_to_string(home.join("workspaces.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(saved.contains("\"title\": \"Kept\""), "{saved}");
+}
+
 /// `PASEO_WORKSPACE_ID` in a terminal, by asking for workspaces matching the
 /// id and taking the one that has it (`cli/src/commands/agent/run.ts`
 /// `resolveExistingRunWorkspace`).

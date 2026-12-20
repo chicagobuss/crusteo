@@ -37,6 +37,9 @@ pub struct ReefConfig {
     /// networks where reaching Reef at all is the lock.
     pub open: bool,
     pub bind: SocketAddr,
+    /// Refuses unencrypted requests from other machines. Those from this
+    /// host are let in, a TLS proxy's for phones among them.
+    pub require_tls: bool,
     pub limits: Limits,
     /// Where settings are saved; None keeps them in memory.
     pub data_dir: Option<PathBuf>,
@@ -73,6 +76,7 @@ impl ReefConfig {
             devices,
             open: false,
             bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            require_tls: false,
             limits: Limits::default(),
             data_dir: None,
             hosts_file: None,
@@ -120,6 +124,10 @@ pub struct Args {
     pub usage: Option<String>,
     /// Print the version and stop.
     pub version: bool,
+    /// Print the pin clients know this Reef by over TLS, and stop.
+    pub pin: bool,
+    /// See [`ReefConfig::require_tls`].
+    pub require_tls: bool,
 }
 
 pub const USAGE: &str = "\
@@ -133,6 +141,9 @@ options:
                     (default: a `reef-data` folder next to the hosts file)
   --token <token>   accept this device token instead of the tokens file
   --open            no device tokens: anyone who can reach Reef can use it
+  --require-tls     refuse unencrypted connections from other machines. The
+                    desktop app then needs an https:// address with the pin,
+                    and phones a proxy on this machine (`tailscale serve`)
   --host-name <name>  a DNS name Reef is reached by, such as the one
                     `tailscale serve` gives it; repeat for more. IP
                     addresses and localhost always work.
@@ -140,6 +151,8 @@ options:
                     http:// base URL serving /v1/usage), besides what the
                     daemons report
   --demo           serve a made-up fleet; no daemon is contacted
+  --pin             print the pin that goes in this Reef's https:// address,
+                    and stop; needs the hosts file or --data-dir it runs with
   -V, --version     print the version and commit, and stop
 ";
 
@@ -154,6 +167,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
         host_names: Vec::new(),
         usage: None,
         version: false,
+        pin: false,
+        require_tls: false,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -172,6 +187,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             "--data-dir" => parsed.data_dir = Some(PathBuf::from(value("--data-dir")?)),
             "--token" => parsed.token = Some(value("--token")?),
             "--open" => parsed.open = true,
+            "--require-tls" => parsed.require_tls = true,
+            "--pin" => parsed.pin = true,
             "--host-name" => parsed
                 .host_names
                 .push(value("--host-name")?.to_ascii_lowercase()),
@@ -193,6 +210,14 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
                 parsed.hosts_file = Some(PathBuf::from(path));
             }
         }
+    }
+    if parsed.pin {
+        // The demo's lasts one run, and a folder not named may be another
+        // Reef's.
+        return match parsed.hosts_file.is_some() || parsed.data_dir.is_some() {
+            true if !parsed.demo => Ok(parsed),
+            _ => Err("--pin needs the hosts file or --data-dir of a Reef".into()),
+        };
     }
     if parsed.hosts_file.is_none() && !parsed.demo && !parsed.version {
         return Err("no hosts file given".into());

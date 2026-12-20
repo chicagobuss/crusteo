@@ -17,6 +17,7 @@ paseo-client.workspace = true
 # The pause points routing's tests arm.
 burrow-protocol.workspace = true
 fleet.workspace = true
+burrow-tls.workspace = true
 usage-source.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "process"] }
 # Recording: scrubbing patterns, and the dedupe key.

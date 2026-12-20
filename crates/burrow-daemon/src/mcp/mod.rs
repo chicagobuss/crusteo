@@ -379,6 +379,13 @@ fn identify(daemon: &Daemon, headers: &http::HeaderMap) -> Caller {
     }
 }
 
+/// Told to every agent with the tools, since none would guess it
+/// ([`crate::reply_images`]).
+const PICTURES: &str = "The person you work for reads your replies as Markdown, in an app that \
+    shows pictures. To show one, such as a chart you made or a screenshot you took, put its file \
+    in your reply: ![what it shows](/absolute/path.png). It can be a PNG, JPEG, GIF or WebP of up \
+    to 8 MB, in your working folder or the temporary folder.";
+
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         // Paseo's server names itself so.
@@ -389,6 +396,7 @@ impl ServerHandler for Handler {
                 .build(),
         )
         .with_server_info(Implementation::new("agent-mcp", "2.0.0"))
+        .with_instructions(PICTURES)
     }
 
     fn accepted_subscription_filter(

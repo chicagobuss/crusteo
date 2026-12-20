@@ -203,6 +203,16 @@ fn base(handle: &ReefHandle) -> Url {
     Url::parse(&format!("http://{}", handle.addr)).unwrap()
 }
 
+async fn connected(handle: &ReefHandle, tls: bool) -> burrow_tls::Conn {
+    let stream = TcpStream::connect(handle.addr).await.unwrap();
+    match tls {
+        true => burrow_tls::connect("127.0.0.1", Some(handle.pin), stream)
+            .await
+            .unwrap(),
+        false => burrow_tls::Conn::Plain(stream),
+    }
+}
+
 fn signed_in() -> Vec<(String, String)> {
     vec![
         ("Authorization".into(), format!("Bearer {TOKEN}")),
@@ -541,10 +551,12 @@ async fn the_contract_holds_for_the_built_in_index_through_reef() {
     let dir = Dir::new("contract-builtin");
     let oracle = dir.filled();
     let handle = reef(&dir, reef::search::Config::default()).await;
-    let target = Target::reef(&format!("http://{}", handle.addr), TOKEN).unwrap();
-    let report = contract::check(&target, oracle.as_ref()).await;
-    report.assert_ok();
-    assert!(report.passed.len() >= 10, "{:?}", report.passed);
+    for url in [format!("http://{}", handle.addr), handle.tls_url()] {
+        let target = Target::reef(&url, TOKEN).unwrap();
+        let report = contract::check(&target, oracle.as_ref()).await;
+        report.assert_ok();
+        assert!(report.passed.len() >= 10, "{url}: {:?}", report.passed);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -808,22 +820,24 @@ async fn a_client_that_closes_its_sending_side_still_gets_its_answer() {
         .await;
     let dir = Dir::new("half-close");
     let handle = reef(&dir, with_mock(&mock, json!({ "timeout_ms": 5000 }))).await;
-    let mut stream = TcpStream::connect(handle.addr).await.unwrap();
-    let body = r#"{"q":"checklist"}"#;
-    let request = format!(
-        "POST /api/search HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\n\
+    for tls in [false, true] {
+        let mut stream = connected(&handle, tls).await;
+        let body = r#"{"q":"checklist"}"#;
+        let request = format!(
+            "POST /api/search HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\n\
          Content-Length: {}\r\n\r\n{body}",
-        handle.addr,
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).await.unwrap();
-    stream.shutdown().await.unwrap();
-    let mut answer = Vec::new();
-    let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut answer)).await;
-    let answer = String::from_utf8_lossy(&answer);
-    assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
-    assert_eq!(answer.matches("HTTP/1.1").count(), 1, "{answer}");
-    assert!(answer.contains("agt_docs"), "{answer}");
+            handle.addr,
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut answer)).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+        assert_eq!(answer.matches("HTTP/1.1").count(), 1, "{answer}");
+        assert!(answer.contains("agt_docs"), "{answer}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1104,9 +1118,14 @@ async fn a_client_hanging_up_drops_the_backends_request() {
     mock.set(Act::Hold, Act::Hold).await;
     let dir = Dir::new("abort");
     let handle = reef(&dir, with_mock(&mock, json!({ "timeout_ms": 10_000 }))).await;
-    for path in ["/api/ask", "/api/search"] {
+    for (path, tls) in [
+        ("/api/ask", false),
+        ("/api/search", false),
+        ("/api/ask", true),
+        ("/api/search", true),
+    ] {
         let hung_up = mock.calls.hung_up.load(Ordering::SeqCst);
-        let mut stream = TcpStream::connect(handle.addr).await.unwrap();
+        let mut stream = connected(&handle, tls).await;
         let body = r#"{"q":"release"}"#;
         let request = format!(
             "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\n\
@@ -1115,6 +1134,7 @@ async fn a_client_hanging_up_drops_the_backends_request() {
             body.len()
         );
         stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
         eventually("the backend to have the request", async || {
             (mock.calls.holding.load(Ordering::SeqCst) == 1).then_some(())
         })

@@ -28,13 +28,17 @@ fn host(name: &str, endpoint: String, password: Option<&str>) -> fleet::HostConf
 }
 
 async fn reef(hosts: Vec<fleet::HostConfig>) -> std::net::SocketAddr {
+    handle(hosts).await.addr
+}
+
+async fn handle(hosts: Vec<fleet::HostConfig>) -> reef::ReefHandle {
     let device = Device {
         name: "test desktop".into(),
         token: TOKEN.into(),
     };
     let mut config = ReefConfig::new(hosts, "cid_reef_relay", vec![device]);
     config.bind = "127.0.0.1:0".parse().unwrap();
-    reef::start(config).await.unwrap().addr
+    reef::start(config).await.unwrap()
 }
 
 /// A paseo-client to `id`'s daemon through the Reef at `addr`, with `token`.
@@ -79,6 +83,28 @@ async fn dials_again(client: &Client) -> bool {
     tokio::time::timeout(Duration::from_secs(4), again)
         .await
         .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_desktop_reaches_burrow_through_reef_over_tls_all_the_way() {
+    let running = burrow_daemon::start(Daemon::new(Config::ephemeral()))
+        .await
+        .unwrap();
+    let reef = handle(vec![host("devbox", running.tls_endpoint(), None)]).await;
+    let desktop = |pin, token: &str| {
+        let endpoint = format!("wss://{}/daemon/devbox/ws?pin={pin}", reef.addr);
+        let mut config = paseo_client::Config::new(endpoint, "cid_test_desktop");
+        config.bearer = Some(token.into());
+        Client::connect(config)
+    };
+    let client = desktop(reef.pin, TOKEN);
+    let info = first_state(&client).await.expect("connected through Reef");
+    assert_eq!(info.server_id, running.daemon.config.server_id);
+    // The token still counts, and the pin is Reef's, not the daemon's.
+    let (refused, auth) = first_state(&desktop(reef.pin, "wrong")).await.unwrap_err();
+    assert!(auth && refused.contains("401"), "{refused}");
+    let (refused, _) = first_state(&desktop(running.pin, TOKEN)).await.unwrap_err();
+    assert!(refused.contains("not the one pinned"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

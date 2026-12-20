@@ -22,8 +22,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::{
     App, AppContext, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    InteractiveElement, IntoElement, KeyBinding, NoAction, ParentElement, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_kit::prelude::FluentBuilder;
 use std::collections::BTreeMap;
@@ -34,15 +34,22 @@ gpui_kit::actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    use gpui_kit::gpui::KeyBinding;
-    cx.bind_keys([
+    cx.bind_keys(key_bindings());
+}
+
+pub(super) fn key_bindings() -> [KeyBinding; 6] {
+    [
         KeyBinding::new("down", NextLabel, Some("WorkspaceLabels > Input")),
         KeyBinding::new("up", PreviousLabel, Some("WorkspaceLabels > Input")),
         // Handled here: the search field passes Enter on, and the popover
         // around the picker takes it as "close".
         KeyBinding::new("enter", AddLabel, Some("WorkspaceLabels > Input")),
         KeyBinding::new("enter", ApplyTierEdit, Some("TierLabels > Input")),
-    ]);
+        // The popover takes space as "close" too, and macOS asks it before
+        // typing one.
+        KeyBinding::new("space", NoAction, Some("WorkspaceLabels")),
+        KeyBinding::new("space", NoAction, Some("TierLabels")),
+    ]
 }
 
 const DEFAULT_LABEL_COLOR: &str = "violet";

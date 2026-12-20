@@ -9,18 +9,33 @@ use gpui_kit::component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
     popover::Popover,
+    tooltip::Tooltip,
 };
 use gpui_kit::gpui::{
-    Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, ElementId, Entity,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, point, px, rgb, size as extent,
+    Anchor, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, ElementId,
+    Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, NoAction,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    point, px, rgb, size as extent,
 };
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::Core;
 use crate::app::store::LabelChange;
 use crate::theme::{palette, size};
+use crate::widgets::agent_rename::{AgentRename, RenameDone};
 use crate::widgets::label_picker::{ApplyLabels, LabelPicker};
+
+const RENAMING: &str = "RenamingInDetails";
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(key_bindings());
+}
+
+/// The popover takes these as "close", space too where bindings come before
+/// typing, as on macOS; while a name is edited they are the field's.
+fn key_bindings() -> [KeyBinding; 3] {
+    ["enter", "space", "escape"].map(|key| KeyBinding::new(key, NoAction, Some(RENAMING)))
+}
 
 /// The popover's width.
 pub const WIDTH: f32 = 380.;
@@ -337,16 +352,10 @@ fn body(
         );
 
     let mut where_ = section("Where");
-    if let Some(workspace) = &details.workspace {
-        where_ = where_.child(fact(
-            core,
-            "Paseo workspace",
-            workspace,
-            Some(workspace),
-            false,
+    if let (Some(workspace), Some(id)) = (&details.workspace, &details.workspace_id) {
+        where_ = where_.child(workspace_name(
+            core, host, id, workspace, popover, window, cx,
         ));
-    }
-    if let (Some(_), Some(id)) = (&details.workspace, &details.workspace_id) {
         let labels = workspace_labels(core, host, id, &details, popover, window, cx);
         where_ = where_.children(labels);
     }
@@ -462,6 +471,100 @@ fn body(
         .child(timeline)
         .child(footer)
         .into_any_element()
+}
+
+/// The workspace's name, which a click renames in place, as a click on an
+/// agent's title does.
+fn workspace_name(
+    core: &Core,
+    host: &HostId,
+    workspace: &str,
+    name: &String,
+    popover: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    const FACT: &str = "Paseo workspace";
+    let p = palette();
+    let key = format!("agent-details-workspace-name-{}-{workspace}", host.as_str());
+    let state = window.use_keyed_state(SharedString::from(key), cx, |_, _| WorkspaceName {
+        rename: None,
+        popover: popover.clone(),
+    });
+    if let Some((editor, _)) = &state.read(cx).rename {
+        let (shown, left) = (editor.clone(), editor.clone());
+        let field = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .key_context(RENAMING)
+            // A click outside the popover takes the field away before it
+            // hears that it lost focus, which is what saves elsewhere.
+            .on_mouse_down_out(move |_, _, cx| left.update(cx, |editor, cx| editor.save(cx)))
+            .child(shown);
+        return fact_with(core, FACT, field.into_any_element(), None);
+    }
+    let (editor_core, host, workspace) = (core.clone(), host.clone(), workspace.to_string());
+    let shown = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .child(
+            div()
+                .id("agent-details-workspace-name")
+                .min_w(px(0.))
+                .px(px(4.))
+                .mx(px(-4.))
+                .rounded(px(4.))
+                .text_color(p.foreground)
+                .cursor(CursorStyle::IBeam)
+                .hover(move |name| name.bg(p.surface3))
+                .child(name.clone())
+                .tooltip(|window, cx| Tooltip::new("Rename workspace").build(window, cx))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    state.update(cx, |state, cx| {
+                        state.start(&editor_core, &host, &workspace, window, cx)
+                    });
+                }),
+        )
+        .into_any_element();
+    fact_with(core, FACT, shown, Some(name))
+}
+
+/// The editor of a workspace's name in the popover, while it is being
+/// renamed.
+struct WorkspaceName {
+    rename: Option<(Entity<AgentRename>, Subscription)>,
+    /// The popover's, which focus goes back to after Enter or Escape, so the
+    /// next Escape closes it.
+    popover: FocusHandle,
+}
+
+impl WorkspaceName {
+    fn start(
+        &mut self,
+        core: &Core,
+        host: &HostId,
+        workspace: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| AgentRename::workspace(core, host, workspace, window, cx));
+        let done = cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, _: &RenameDone, window, cx| {
+                if editor.focus_handle(cx).is_focused(window) {
+                    window.focus(&this.popover, cx);
+                }
+                this.rename = None;
+                cx.notify();
+            },
+        );
+        self.rename = Some((editor, done));
+        cx.notify();
+    }
 }
 
 /// The workspace's labels, and where its host takes changes, a button that
@@ -821,9 +924,7 @@ fn id_fact(core: &Core, id: &str) -> AnyElement {
                 ),
             ),
         )
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
-        })
+        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
         .into_any_element();
     fact_with(core, "Agent id", shown, Some(&id.to_string()))
 }
@@ -954,6 +1055,35 @@ mod tests {
             directory.agents.insert(agent.id.clone(), agent);
         }
         (fleet, host)
+    }
+
+    #[test]
+    fn keys_in_a_field_of_the_popover_do_not_close_it() {
+        use gpui_kit::base::actions::{Cancel, Confirm};
+        use gpui_kit::gpui::{KeyContext, Keymap, Keystroke};
+        // As gpui-component binds them for every popover.
+        let close = || Confirm { secondary: false };
+        let mut bindings = vec![
+            KeyBinding::new("enter", close(), Some("Popover")),
+            KeyBinding::new("space", close(), Some("Popover")),
+            KeyBinding::new("escape", Cancel, Some("Popover")),
+        ];
+        bindings.extend(crate::widgets::label_picker::key_bindings());
+        bindings.extend(key_bindings());
+        let keymap = Keymap::new(bindings);
+        let closes = |field: &str, key: &str| {
+            let stack = ["Popover", field, "Input"].map(|c| KeyContext::parse(c).unwrap());
+            let (found, _) = keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
+            (found.iter())
+                .any(|b| b.action().partial_eq(&close()) || b.action().partial_eq(&Cancel))
+        };
+        for key in ["enter", "space", "escape"] {
+            assert!(closes("AnotherField", key), "{key}");
+            assert!(!closes(RENAMING, key), "{key}");
+        }
+        for field in ["WorkspaceLabels", "TierLabels"] {
+            assert!(!closes(field, "space"), "{field}");
+        }
     }
 
     #[test]

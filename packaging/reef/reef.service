@@ -20,10 +20,11 @@ After=network-online.target
 Type=simple
 User=user
 WorkingDirectory=/home/user/reef
-# --bind 0.0.0.0 serves every network the machine is on, over plain HTTP; leave
-# it out to keep Reef on 127.0.0.1 behind `tailscale serve`. Phones then need
-# a device token, printed on first start. Add --open to do without tokens, but
-# only on a network where reaching Reef at all is the lock.
+# --bind 0.0.0.0 serves every network the machine is on, plain HTTP included
+# unless --require-tls is given; leave it out to keep Reef on 127.0.0.1 behind
+# `tailscale serve`. Phones then need a device token, printed on first start.
+# Add --open to do without tokens, but only on a network where reaching Reef at
+# all is the lock.
 #
 # $REEF_ARGS adds more options without editing this line; see usage.conf.
 Environment=REEF_ARGS=

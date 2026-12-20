@@ -120,7 +120,7 @@ started ended when it was archived, and the agents' CLIs ended with a Burrow res
 Still missing, by how often they come up:
 - **Live git state** of workspaces: branch, diff counts and PR state are read when a workspace is
   made and not again; a worktree removed by hand stays listed.
-- **Requests not answered:** `workspace rename`, `project rename`, `worktree create` and `worktree
+- **Requests not answered:** `project rename`, `worktree create` and `worktree
   archive` (`run --new-workspace worktree` and `workspace archive` do the same),
   `usage`, plugins, Hub, `reload` (the daemon's config), and `daemon stop` and `restart` given
   `--host`.
@@ -876,6 +876,7 @@ Advertised: `projectAdd`, `stableProjectIdentity` (Paseo's app adds projects onl
 | `validate_branch_request {cwd, branchName}` | `.response {exists, resolvedRef, isRemote, error}` | Whether a branch exists here or on `origin` |
 | `paseo_worktree_list_request {cwd? \| repoRoot?}` | `.response {worktrees, error}` | Burrow's worktrees of a repository |
 | `workspace_setup_status_request {workspaceId}` | `.response {workspaceId, snapshot}` | The last setup snapshot |
+| `workspace.title.set.request {workspaceId, title}` | `.response {workspaceId, accepted, title, error}` | Renames a workspace; a null or blank title goes back to the name it had |
 | `archive_workspace_request {workspaceId}` | `.response {workspaceId, archivedAt, error}` | Archives a workspace and removes its worktree |
 | `workspace.archive.list.request {limit, query?, workspaceId?, includeBackground?, before?}` | `.response {workspaces, hasMore}` | Archived workspaces, the latest first |
 | `workspace.recovery.inspect.request {workspaceId}` | `.response {state}` | What unarchiving a workspace takes, or why it cannot be done |
@@ -1409,11 +1410,33 @@ them, on purpose:
 - Each image is written once to `<home>/attachments/<sha256>.<ext>` (a temporary directory without
   a home), and the `user_message` lists them as `images: [{path, mimeType}]`. Paseo's clients drop
   the unknown field; crusteo shows them.
-- `file_explorer_request` (mode `file`) serves those files and nothing else, base64 in the JSON
-  reply, `maxBytes` honoured, as Paseo serves the image files its agents save. Any other path is refused with Paseo's "Access outside of workspace is not allowed", and a
-  listing with an error.
+- `file_explorer_request` (mode `file`) serves the files in `attachments` (these, and the
+  [pictures in replies](#pictures-in-replies)) and nothing else, base64 in the JSON reply, `maxBytes`
+  honoured, as Paseo serves the image files its agents save. Any other path is refused with Paseo's
+  "Access outside of workspace is not allowed", and a listing with an error.
 - Images that cannot be decoded, or are not of an image type, are left out of the list; the
   prompt still goes through.
+
+## Pictures in replies
+
+A reply that names an image file, `![a chart](/tmp/chart.png)`, shows the picture in crusteo and Skiff.
+As the reply is recorded, Burrow copies the file to `<home>/attachments`, as it keeps a
+prompt's images, and points the link at the copy. Unless the agent gave the picture a title, its title
+is then the path the agent wrote. Each reply so keeps the picture it was written with, whatever becomes of the file.
+
+- **Which files:** PNG, JPEG, GIF or WebP by their contents, of at most 8 MB, inside the agent's
+  folder or workspace, the temporary folder, or where Antigravity, Cursor and Codex put the pictures
+  they make (`~/.gemini`, `~/.cursor/projects`, `~/.codex/generated_images`). Links are followed first.
+  For any other, the link stays as it was and clients show a placeholder.
+- **Where it looks:** Markdown images outside code. An `<img>` tag, a web address or a `data:` URL is
+  left alone.
+- **While a reply streams,** an image link is sent once it is whole, not in pieces, or after two
+  seconds without more of it.
+- **Agents are told** that they can, in the instructions of the agent tools' MCP server. Paseo's says
+  nothing there.
+
+Not done: the images a tool returns (an MCP screenshot, say) without the reply naming a file.
+Not tried: Paseo's apps, which read a reply's images with the same request.
 
 ## Open incompatibilities
 

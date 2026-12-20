@@ -125,7 +125,7 @@ the agent snapshot (`pendingPermissions`, authoritative) and on `agent_stream`.
 | `workspace.create.request` (+ `workspace.create.update`*) | Create a directory or worktree workspace, with an initial agent. Served: both sources, background, `callerAgentId`, receipts in memory; not change-request checkouts | yes | P1 |
 | `archive_workspace_request` | Archive a workspace (and its Paseo worktree, which is kept if it has uncommitted changes, unless `force`). Served | yes | P1 |
 | `workspace.pin.set.request` | Pin / unpin | yes | P1 |
-| `workspace.title.set.request` | Rename | yes | P1 |
+| `workspace.title.set.request` | Rename. Served | yes | P1 |
 | `workspace.clear_attention.request` / `workspace.mark_unread.request` | Read / unread | yes | P1 |
 | `script_status_update` (D→C) | Workspace script states (event subscription) | yes | P1 |
 | `workspace_setup_progress` (D→C) | Setup script progress. Sent | | P1 |
@@ -212,7 +212,7 @@ state), `0x05` restore. Slots are per socket.
 | `checkout_switch_branch_request`, `checkout.rename_branch.request` | Branches | | P2 |
 | `stash_save_request`, `stash_pop_request`, `stash_list_request` | Stash | | P2 |
 | `forge.search.request`, `github_search_request` (legacy) | Issue / PR search, for a PR's worktree. Not served: needs the forge services | | P2 |
-| `file_explorer_request` (may answer with `0x10`/`0x11`/`0x12` binary file frames) | Browse and read files. Crusteo reads images with it (mode `file`, no binary frames); Burrow serves only the prompt images it keeps | yes | P1 |
+| `file_explorer_request` (may answer with `0x10`/`0x11`/`0x12` binary file frames) | Browse and read files. Crusteo reads images with it (mode `file`, no binary frames); Burrow serves only the images it keeps: those of prompts, and those replies name | yes | P1 |
 | `fs.file.subscribe.request` → `fs.file.update`, `fs.file.unsubscribe.request` | Watch a file | | P2 |
 | `fs.file.write.request` | Write with optimistic concurrency | | P2 |
 | `fs.entry.create/rename/duplicate/delete.request` | File tree edits | | P2 |

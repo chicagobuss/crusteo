@@ -7,6 +7,38 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Agents can show you pictures.** A reply from an agent on a Burrow that names an image file, such as
+  a chart or a screenshot, shows the picture in crusteo and Skiff. Burrow keeps a copy, so it is still
+  there when the file is overwritten or deleted, and tells agents they can do this.
+- **Burrow serves `wss://`**, beside `ws://` on the same port: TLS 1.3, always with a post-quantum key
+  exchange (ML-KEM-1024 with P-384). It makes its own certificate, and `burrow pin` prints the pin
+  that goes in its address, `wss://<host>:<port>?pin=…`, in crusteo, Reef and `burrow --host`.
+  `--require-tls` refuses `ws://` from other machines. See
+  [Encrypt it](docs/burrow/install.md#encrypt-it).
+- **Reef takes encrypted connections from the desktop app** the same way: `reef --pin` prints its pin,
+  and `reef.json` takes `https://<reef>:<port>?pin=…`. Reef has `--require-tls` too. A Reef behind an
+  HTTPS proxy works for the desktop app as well. Phones still need such a proxy for HTTPS. See
+  [Encrypt the desktop app](docs/reef/install.md#encrypt-the-desktop-app).
+- **Click a workspace's name in an agent's details to rename it**, as an agent's title already does.
+- **Burrow renames workspaces** for crusteo, the Paseo app and `paseo workspace rename`. It refused
+  before.
+
+### Fixed
+
+- On macOS, typing a space in a label field no longer closes it.
+
+### Security
+
+- rustls, rustls-webpki and webpki-roots are updated past their advisories of October 2026
+  (RUSTSEC-2026-0346 to 0349, 0381 and 0382).
+
+### Changed
+
+- `reef --demo` files each workspace's agents in one lane, so the Board's cards name a lane that
+  fits the workspace; one workspace spans two lanes and one has no t1.
+
 ## [0.3.3] - 2026-12-18
 
 0.3.3 names each Board card's lane and filters the Board by t1, and makes terminals easier to

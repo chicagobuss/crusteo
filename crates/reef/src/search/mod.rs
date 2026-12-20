@@ -43,7 +43,6 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
@@ -412,7 +411,7 @@ impl Search {
         &self,
         verb: Verb,
         body: &Value,
-        stream: &mut tokio::net::TcpStream,
+        stream: &mut burrow_tls::Conn,
     ) -> io::Result<()> {
         let request = match Request::parse(body) {
             Ok(request) => request,
@@ -954,7 +953,7 @@ fn add_note(answer: &mut Value, note: &str) {
 /// side, and still read. So Reef then sends the status line, which every
 /// answer here starts with, and a client that has gone altogether resets
 /// the connection on it, which shows.
-async fn hung_up(client: &mut ReadHalf<'_>, writer: &tokio::sync::Mutex<Writer<'_>>) {
+async fn hung_up(client: &mut burrow_tls::ReadHalf<'_>, writer: &tokio::sync::Mutex<Writer<'_>>) {
     let mut buffer = [0u8; 512];
     loop {
         match client.read(&mut buffer).await {
@@ -995,13 +994,8 @@ async fn hung_up(client: &mut ReadHalf<'_>, writer: &tokio::sync::Mutex<Writer<'
         tokio::time::sleep(wait).await;
         wait = GONE_EVERY;
         probes = probes.wrapping_add(1);
-        let stream: &tokio::net::TcpStream = client.as_ref();
-        if !matches!(stream.take_error(), Ok(None)) {
+        if client.is_reset() {
             return;
-        }
-        match client.try_read(&mut buffer) {
-            Err(err) if err.kind() != io::ErrorKind::WouldBlock => return,
-            _ => {}
         }
         if probes == 1 || probes.is_multiple_of(4) {
             let mut writer = writer.lock().await;
@@ -1022,7 +1016,7 @@ async fn hung_up(client: &mut ReadHalf<'_>, writer: &tokio::sync::Mutex<Writer<'
 /// The client's side to write to, shared with [`hung_up`], which may send
 /// the status line first.
 struct Writer<'a> {
-    out: WriteHalf<'a>,
+    out: burrow_tls::WriteHalf<'a>,
     status_sent: bool,
     /// The answer's head has begun.
     started: bool,

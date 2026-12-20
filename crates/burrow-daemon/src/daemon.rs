@@ -31,6 +31,9 @@ pub struct Config {
     /// More addresses, each bound once it can be: one on an interface not
     /// up yet (a VPN's, just after boot) is tried again until it is.
     pub also_listen: Vec<SocketAddr>,
+    /// Refuses `ws://` from other machines. This host's own clients keep it,
+    /// and so does what reaches it through ssh or a proxy here.
+    pub require_tls: bool,
     /// Where persistent state lives. Phase 0 keeps only `server-id` there.
     pub home: Option<PathBuf>,
     /// Stable daemon identity (`srv_…`). Clients key hosts by it.
@@ -131,6 +134,7 @@ impl Config {
         Self {
             listen: "127.0.0.1:0".parse().expect("literal address"),
             also_listen: Vec::new(),
+            require_tls: false,
             home: None,
             server_id: crate::ids::server_id(),
             hostname: Some("example-host".into()),

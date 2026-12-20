@@ -8,6 +8,8 @@
 //! at all, so a prompt image sent from another client never reaches here.
 //! Both kinds are read with `file_explorer_request`, as Paseo's app reads them.
 
+use std::ops::Range;
+
 use serde_json::Value;
 
 use crate::prompt::ImageAttachment;
@@ -142,54 +144,150 @@ pub fn markdown_files(text: &str, cwd: Option<&str>) -> (Vec<ImageFile>, Vec<(St
 /// `<img src="dest">`, outside code. Backslash escapes are undone, as a
 /// Markdown parser does, so each matches what a renderer is handed.
 pub fn markdown_images(text: &str) -> Vec<String> {
+    (images_in(text).into_iter())
+        .map(|image| image.destination)
+        .collect()
+}
+
+/// A Markdown image in a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownImage {
+    pub destination: String,
+    /// Where the destination is written in the text, its `<…>` included.
+    /// `None` for an `<img>` tag's.
+    pub at: Option<Range<usize>>,
+    /// A title follows the destination.
+    pub titled: bool,
+    /// A backtick before it on its line is not closed yet: in a text with more
+    /// to come, it may turn out to be in code.
+    pub maybe_code: bool,
+}
+
+/// The images [`markdown_images`] finds, and where.
+pub fn images_in(text: &str) -> Vec<MarkdownImage> {
     if !text.contains("![") && !text.contains("<img") {
         return Vec::new();
     }
     let mut found = Vec::new();
-    let mut fence: Option<&str> = None;
-    for line in text.lines() {
+    let mut fence: Option<(char, usize)> = None;
+    let mut start = 0;
+    for whole in text.split_inclusive('\n') {
+        let line = whole.trim_end_matches(['\n', '\r']);
+        let line_at = start;
+        start += whole.len();
         let trimmed = line.trim_start();
-        if let Some(open) = fence {
-            if trimmed.starts_with(open) {
+        let run = |mark: char| trimmed.chars().take_while(|c| *c == mark).count();
+        if let Some((mark, opened)) = fence {
+            // Closed by as many marks and nothing after them, so that a longer
+            // fence can show a shorter one.
+            let marks = run(mark);
+            if marks >= opened && trimmed[marks..].trim().is_empty() {
                 fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(&trimmed[..3]);
-            continue;
+        if let Some(mark) = ['`', '~'].into_iter().find(|mark| run(*mark) >= 3) {
+            let marks = run(mark);
+            // Backticks with another after them are a code span.
+            if mark == '~' || !trimmed[marks..].contains('`') {
+                fence = Some((mark, marks));
+                continue;
+            }
         }
-        line_images(line, &mut found);
+        line_images(line, line_at, &mut found);
     }
     found
 }
 
-fn line_images(line: &str, found: &mut Vec<String>) {
+/// The longest image link waited for: longer than any path, shorter than a
+/// picture written into the text as a `data:` URL.
+const UNFINISHED_MAX: usize = 4096;
+
+/// Where an image that the end of `text` is in the middle of writing begins:
+/// for a reply that comes in pieces, so one is not shown, or read, by half.
+pub fn unfinished_image(text: &str) -> Option<usize> {
+    let line_at = text.rfind('\n').map_or(0, |at| at + 1);
+    let line = &text[line_at..];
     let bytes = line.as_bytes();
+    let mut i = 0;
+    let at = loop {
+        match bytes.get(i)? {
+            b'\\' => i += 2,
+            b'`' => match code_span(line, i) {
+                Some(end) => i = end,
+                // The image may be in code: its closing backtick tells.
+                None if line[i..].contains("![") => break i,
+                None => i += line[i..].bytes().take_while(|b| *b == b'`').count(),
+            },
+            b'!' if i + 1 == bytes.len() => break i,
+            b'!' if bytes[i + 1] == b'[' => {
+                let rest = &line[i + 2..];
+                match image_destination(rest) {
+                    Some(link) => i += 2 + link.end,
+                    None if may_be_image(rest) => break i,
+                    None => i += 2,
+                }
+            }
+            _ => i += 1,
+        }
+    };
+    (line.len() - at <= UNFINISHED_MAX).then_some(line_at + at)
+}
+
+/// Where the code span that the backticks at `at` open ends; `None` when
+/// nothing on the line closes it.
+fn code_span(line: &str, at: usize) -> Option<usize> {
+    let run = line[at..].bytes().take_while(|b| *b == b'`').count();
+    let inside = at + run;
+    (line[inside..].find(&line[at..inside])).map(|end| inside + end + run)
+}
+
+/// Whether what follows a `![`, not yet an image, can still become one.
+fn may_be_image(rest: &str) -> bool {
+    match alt_end(rest) {
+        None => true,
+        Some(close) => {
+            let after = &rest[close + 1..];
+            after.is_empty() || after.starts_with('(')
+        }
+    }
+}
+
+fn line_images(line: &str, line_at: usize, found: &mut Vec<MarkdownImage>) {
+    let bytes = line.as_bytes();
+    let mut maybe_code = false;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => i += 2,
-            // An inline code span: skip to the run that closes it.
             b'`' => {
-                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-                let ticks = &line[i..i + run];
-                i = match line[i + run..].find(ticks) {
-                    Some(end) => i + run + end + run,
-                    None => i + run,
-                };
+                i = code_span(line, i).unwrap_or_else(|| {
+                    maybe_code = true;
+                    i + bytes[i..].iter().take_while(|&&b| b == b'`').count()
+                });
             }
             b'!' if bytes.get(i + 1) == Some(&b'[') => match image_destination(&line[i + 2..]) {
-                Some((dest, used)) => {
-                    found.push(dest);
-                    i += 2 + used;
+                Some(link) => {
+                    let from = line_at + i + 2;
+                    found.push(MarkdownImage {
+                        destination: link.destination,
+                        at: Some(from + link.at.start..from + link.at.end),
+                        titled: link.titled,
+                        maybe_code,
+                    });
+                    i += 2 + link.end;
                 }
                 None => i += 2,
             },
             b'<' if bytes.len() > i + 4 && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"img") => {
                 let tag_end = line[i..].find('>').map_or(line.len(), |end| i + end);
                 if let Some(src) = html_src(&line[i..tag_end]) {
-                    found.push(src);
+                    found.push(MarkdownImage {
+                        destination: src,
+                        at: None,
+                        titled: false,
+                        maybe_code,
+                    });
                 }
                 i = tag_end + 1;
             }
@@ -198,23 +296,36 @@ fn line_images(line: &str, found: &mut Vec<String>) {
     }
 }
 
-/// After `![`: the alt text, `](`, and the destination up to its `)` or
-/// title. Returns the destination and how much of `rest` it took.
-fn image_destination(rest: &str) -> Option<(String, usize)> {
+/// Where the alt text that begins `rest` ends: its `]`.
+fn alt_end(rest: &str) -> Option<usize> {
     let mut depth = 0usize;
     let mut chars = rest.char_indices();
-    let close = loop {
+    loop {
         let (at, c) = chars.next()?;
         match c {
             '\\' => {
                 chars.next();
             }
             '[' => depth += 1,
-            ']' if depth == 0 => break at,
+            ']' if depth == 0 => return Some(at),
             ']' => depth -= 1,
             _ => {}
         }
-    };
+    }
+}
+
+struct ImageLink {
+    destination: String,
+    /// Where the destination is, and where the link ends.
+    at: Range<usize>,
+    end: usize,
+    titled: bool,
+}
+
+/// After `![`: the alt text, `](`, and the destination up to its `)` or
+/// title.
+fn image_destination(rest: &str) -> Option<ImageLink> {
+    let close = alt_end(rest)?;
     let after = rest[close + 1..].strip_prefix('(')?;
     let start = close + 2;
     let leading = after.len() - after.trim_start().len();
@@ -222,12 +333,24 @@ fn image_destination(rest: &str) -> Option<(String, usize)> {
     if let Some(angled) = body.strip_prefix('<') {
         let end = angled.find('>')?;
         let tail = angled[end + 1..].find(')')?;
-        return Some((
-            unescape(&angled[..end]),
-            start + leading + 1 + end + 1 + tail + 1,
-        ));
+        let from = start + leading;
+        return Some(ImageLink {
+            destination: unescape(&angled[..end]),
+            at: from..from + end + 2,
+            end: from + 1 + end + 1 + tail + 1,
+            titled: !angled[end + 1..end + 1 + tail].trim().is_empty(),
+        });
     }
     let mut dest = String::new();
+    let link = |destination, at, end, titled| {
+        let from = start + leading;
+        Some(ImageLink {
+            destination,
+            at: from..from + at,
+            end: from + end,
+            titled,
+        })
+    };
     let mut parens = 0usize;
     let mut chars = body.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
@@ -243,7 +366,7 @@ fn image_destination(rest: &str) -> Option<(String, usize)> {
                 parens += 1;
                 dest.push(c);
             }
-            ')' if parens == 0 => return Some((dest, start + leading + at + 1)),
+            ')' if parens == 0 => return link(dest, at, at + 1, false),
             ')' => {
                 parens -= 1;
                 dest.push(c);
@@ -251,7 +374,8 @@ fn image_destination(rest: &str) -> Option<(String, usize)> {
             c if c.is_whitespace() => {
                 // A title follows; the destination has ended.
                 let tail = body[at..].find(')')?;
-                return Some((dest, start + leading + at + tail + 1));
+                let titled = !body[at..at + tail].trim().is_empty();
+                return link(dest, at, at + tail + 1, titled);
             }
             c => dest.push(c),
         }
@@ -437,6 +561,63 @@ mod tests {
                 "content": "hi", "mimeType": "text/plain"}}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_image_says_where_its_destination_is() {
+        let text = "One ![a](/tmp/a.png)\r\n```\n![no](x.png)\n```\nthen \
+                    ![b [c]](</tmp/b c.png> \"B\") and ![d]( /tmp/d.png ) <img src='e.png'>";
+        let found = images_in(text);
+        let written: Vec<Option<&str>> = (found.iter())
+            .map(|image| image.at.clone().map(|at| &text[at]))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                Some("/tmp/a.png"),
+                Some("</tmp/b c.png>"),
+                Some("/tmp/d.png"),
+                None
+            ]
+        );
+        let titled: Vec<bool> = found.iter().map(|image| image.titled).collect();
+        assert_eq!(titled, [false, true, false, false]);
+    }
+
+    #[test]
+    fn a_longer_fence_holds_a_shorter_one() {
+        let text = "````\n```\n![no](a.png)\n```\n![no](b.png)\n````\n![yes](c.png)";
+        assert_eq!(markdown_images(text), ["c.png"]);
+        assert_eq!(markdown_images("```` x ` ````\n![yes](a.png)"), ["a.png"]);
+    }
+
+    #[test]
+    fn an_image_still_being_written_is_seen_at_every_cut() {
+        let text = "Look: ![the chart](/tmp/a.png) there";
+        let (from, to) = (text.find('!').unwrap(), text.find(") there").unwrap() + 1);
+        for cut in 1..text.len() {
+            let want = (cut > from && cut < to).then_some(from);
+            assert_eq!(unfinished_image(&text[..cut]), want, "{:?}", &text[..cut]);
+        }
+        // One with another in its alt text, and one that may be in code.
+        let nested = "![a ![b](c.png)](d.png)";
+        for cut in 1..nested.len() {
+            assert_eq!(
+                unfinished_image(&nested[..cut]),
+                Some(0),
+                "{:?}",
+                &nested[..cut]
+            );
+        }
+        assert_eq!(unfinished_image("so `![a](b.png)"), Some(3));
+        assert_eq!(unfinished_image("so `![a](b.png)`"), None);
+        assert_eq!(unfinished_image("so `![a](b.png)\n"), None);
+        // Not an image after all, or one too long to wait for.
+        for done in ["![allow(x)]\n", "![a] b", "![a][ref]", "![a](b\nc"] {
+            assert_eq!(unfinished_image(done), None, "{done:?}");
+        }
+        let data = format!("![a](data:image/png;base64,{}", "A".repeat(5000));
+        assert_eq!(unfinished_image(&data), None);
     }
 
     #[test]

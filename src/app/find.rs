@@ -49,9 +49,9 @@ impl ReefFind {
     }
 
     fn call(&self, path: &str, body: Value, first: Duration, all: Duration) -> Answers {
-        let url = match http_lines::Url::parse(self.link.url.trim()) {
+        let url = match self.link.parsed() {
             Ok(url) => url,
-            Err(err) => return Answers::once(Err(format!("Reef's address {err}"))),
+            Err(err) => return Answers::once(Err(err)),
         };
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
         if let Some(token) = &self.link.token {

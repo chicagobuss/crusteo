@@ -135,15 +135,17 @@ impl HostsPane {
         Self {
             core,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. workstation")),
-            endpoint: cx
-                .new(|cx| InputState::new(window, cx).placeholder("host:port, or ssh://user@host")),
+            endpoint: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("host:port, wss://… or ssh://user@host")
+            }),
             password: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("Password, if it has one")
                     .masked(true)
             }),
-            edit_endpoint: cx
-                .new(|cx| InputState::new(window, cx).placeholder("host:port, or ssh://user@host")),
+            edit_endpoint: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("host:port, wss://… or ssh://user@host")
+            }),
             edit_password: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("New password")
@@ -229,18 +231,13 @@ impl HostsPane {
         if endpoint.is_empty() {
             self.error = Some((
                 HostErrorAt::Edit(name),
-                "A host needs an address, like host:port or ssh://user@host.".into(),
+                "A host needs an address, like host:port, wss://host:port?pin=… or ssh://user@host.".into(),
             ));
             cx.notify();
             return;
         }
-        if let Some(Err(err)) = paseo_client::ssh::Target::parse(&endpoint) {
-            self.error = Some((
-                HostErrorAt::Edit(name),
-                format!(
-                    "{err}. An SSH address is ssh://[user@]host[:port], with ?daemonPort=N when the daemon is not on 6767."
-                ),
-            ));
+        if let Err(err) = paseo_client::check_endpoint(&endpoint) {
+            self.error = Some((HostErrorAt::Edit(name), err));
             cx.notify();
             return;
         }
@@ -379,13 +376,8 @@ impl HostsPane {
             }
             return;
         }
-        if let Some(Err(err)) = paseo_client::ssh::Target::parse(&endpoint) {
-            self.error = Some((
-                HostErrorAt::Add,
-                format!(
-                    "{err}. An SSH address is ssh://[user@]host[:port], with ?daemonPort=N when the daemon is not on 6767."
-                ),
-            ));
+        if let Err(err) = paseo_client::check_endpoint(&endpoint) {
+            self.error = Some((HostErrorAt::Add, err));
             cx.notify();
             return;
         }

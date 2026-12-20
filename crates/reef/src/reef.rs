@@ -74,11 +74,18 @@ pub(crate) enum FromServer {
 pub struct ReefHandle {
     /// Where it listens; with port 0 in the config, the port picked.
     pub addr: SocketAddr,
+    /// What a client over TLS knows this Reef by.
+    pub pin: burrow_tls::Pin,
     task: tokio::task::JoinHandle<()>,
     listener: tokio::task::AbortHandle,
 }
 
 impl ReefHandle {
+    /// Its address over TLS, as a desktop takes it.
+    pub fn tls_url(&self) -> String {
+        format!("https://{}?pin={}", self.addr, self.pin)
+    }
+
     /// Runs until Reef stops, which it does not on its own.
     pub async fn wait(self) {
         let _ = self.task.await;
@@ -95,6 +102,8 @@ impl ReefHandle {
 /// Binds the listener, dials every host and starts serving. Call inside a
 /// tokio runtime.
 pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
+    let tls = burrow_tls::Server::new(burrow_tls::Identity::kept_in(config.data_dir.as_deref())?)?;
+    let pin = tls.pin();
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
     let (events_tx, events_rx) = mpsc::channel::<HostEvent>(256);
@@ -105,6 +114,7 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
         devices: config.devices.clone(),
         open: config.open,
         host_names: config.host_names.clone(),
+        require_tls: config.require_tls,
     });
     // Find, and the services reached through Reef: served on the listener's
     // own tasks, beside Reef's state rather than in it.
@@ -123,6 +133,7 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
         search.show_only(Some(Default::default()));
     }
     let services = Arc::new(crate::server::Services {
+        tls,
         search: search.clone(),
         proxy: Arc::new(crate::proxy::Proxy::new(config.proxy.clone())),
     });
@@ -207,6 +218,7 @@ pub async fn start(config: ReefConfig) -> std::io::Result<ReefHandle> {
     });
     Ok(ReefHandle {
         addr,
+        pin,
         task,
         listener,
     })
@@ -343,6 +355,11 @@ fn parse_endpoint(raw: &str) -> Result<String, &'static str> {
         target.map_err(|_| {
             "That ssh:// address is not one Reef can use: ssh://[user@]host[:port][?daemonPort=N]"
         })?;
+    }
+    if let Some(target) = paseo_client::tls::Target::parse(endpoint) {
+        target.map_err(
+            |_| "That wss:// address is not one Reef can use: wss://host[:port][?pin=sha256-…]",
+        )?;
     }
     Ok(if endpoint.contains(':') {
         endpoint.to_string()

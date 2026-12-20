@@ -13,6 +13,7 @@ mod connection;
 mod events;
 pub mod proto;
 pub mod ssh;
+pub mod tls;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -73,7 +74,8 @@ impl std::error::Error for Error {}
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// `host:port`, `ws://host:port`, or `ssh://[user@]host[:port][?daemonPort=N]`
+    /// `host:port`, `ws://host:port`, `wss://host:port?pin=sha256-…` (see [`tls`]),
+    /// or `ssh://[user@]host[:port][?daemonPort=N]`
     /// to go through SSH ([`ssh`]).
     pub endpoint: String,
     pub client_id: String,
@@ -122,8 +124,11 @@ impl Config {
         if let Some(Ok(target)) = ssh::Target::parse(&self.endpoint) {
             return target.url();
         }
+        if let Some(Ok(target)) = tls::Target::parse(&self.endpoint) {
+            return target.url().to_string();
+        }
         let endpoint = self.endpoint.trim().trim_end_matches('/');
-        if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
+        if endpoint.starts_with("ws://") {
             if endpoint.ends_with("/ws") {
                 endpoint.to_string()
             } else {
@@ -133,6 +138,22 @@ impl Config {
             format!("ws://{endpoint}/ws")
         }
     }
+}
+
+/// Whether a host can be saved with `endpoint`: what is wrong with an
+/// `ssh://` or `wss://` one, for a person to read.
+pub fn check_endpoint(endpoint: &str) -> Result<(), String> {
+    if let Some(target) = ssh::Target::parse(endpoint) {
+        target.map_err(|err| {
+            format!(
+                "{err}. An SSH address is ssh://[user@]host[:port], with ?daemonPort=N when the daemon is not on 6767."
+            )
+        })?;
+    }
+    if let Some(target) = tls::Target::parse(endpoint) {
+        target.map_err(|err| format!("That address is not valid: {err}."))?;
+    }
+    Ok(())
 }
 
 pub(crate) enum Command {

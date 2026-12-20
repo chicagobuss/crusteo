@@ -89,6 +89,7 @@ pub fn handle(
             crate::suggestions::handle(daemon, &message, late);
             Ok(Vec::new())
         }
+        "workspace.title.set.request" => parse(&message).map(|r| workspace_title(daemon, r)),
         "workspace.label.list.request" => parse(&message).and_then(|r| label_list(daemon, subs, r)),
         "workspace.label.assignment.set.request" => {
             parse(&message).and_then(|r| label_assignment(daemon, r))
@@ -868,6 +869,31 @@ struct LabelUpdateRequest {
 struct LabelNameRequest {
     request_id: String,
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceTitleRequest {
+    request_id: String,
+    workspace_id: String,
+    // Paseo refuses a request without one. Serde would read that as null,
+    // which clears the title.
+    #[serde(deserialize_with = "Option::deserialize")]
+    title: Option<String>,
+}
+
+/// `workspace.title.set.request`: renames a workspace; null or blank goes
+/// back to the name it had.
+fn workspace_title(daemon: &Daemon, request: WorkspaceTitleRequest) -> Vec<Value> {
+    let id = &request.workspace_id;
+    let title = (request.title.as_deref().map(str::trim)).filter(|title| !title.is_empty());
+    let accepted = daemon.apply(|store| store.set_workspace_title(id, title));
+    vec![session(
+        "workspace.title.set.response",
+        json!({"requestId": request.request_id, "workspaceId": id, "accepted": accepted,
+               "title": title.filter(|_| accepted),
+               "error": (!accepted).then_some("Workspace not found")}),
+    )]
 }
 
 fn label_failure(error: LabelError) -> Failure {

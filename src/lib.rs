@@ -107,6 +107,7 @@ pub fn run_with(extensions: Vec<Box<dyn extensions::Extension>>) {
             layouts::paseo::bind_keys(cx);
             layouts::paseo::bind_terminal_keys(cx);
             widgets::label_picker::bind_keys(cx);
+            widgets::agent_details::bind_keys(cx);
             widgets::add_project::bind_keys(cx);
             widgets::workspace_form::bind_keys(cx);
             widgets::new_agent::bind_keys(cx);

@@ -142,7 +142,8 @@ Paseo's apps and Paseo's CLI all connect to it.
   both, upgrades, and going back.
 - **Not yet:** diffs, file editing, voice, Paseo's connected hosts and relay pairing, and
   terminals that outlive a restart of Burrow. Off loopback, give it a password
-  (`--password-file`) or keep it on a locked-down network such as a VPN.
+  (`--password-file`) or keep it on a locked-down network such as a VPN, and reach it over
+  [`wss://`](docs/burrow/install.md#encrypt-it).
 
 Try it with a placeholder project and agent:
 
@@ -249,7 +250,8 @@ the data directory:
 
   `token` is a device token Reef prints when it starts (not needed with `--open`). The desktop
   then connects only to Reef, which passes each daemon through with its own address, ssh and
-  password for it. Reef must be 0.2.1 or later and at an `http://` address. A `reef.json` that
+  password for it. Reef must be 0.2.1 or later. An `https://…?pin=…` address
+  [encrypts all of it](docs/reef/install.md#encrypt-the-desktop-app). A `reef.json` that
   does not read, or that still has `direct` or `overrides` (dropped in 0.3.0), is shown as an
   error on the Hosts screen, and the desktop does not fall back to its own host list.
 

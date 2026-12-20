@@ -715,6 +715,20 @@ impl Store {
         self.workspace_changed(&id).into_iter().collect()
     }
 
+    /// Titles a workspace, or with none goes back to its derived name.
+    /// Returns whether it is in the directory.
+    pub fn set_workspace_title(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+    ) -> (bool, Vec<StoreEvent>) {
+        let Some(mut workspace) = self.workspaces.get(id).cloned() else {
+            return (false, Vec::new());
+        };
+        workspace.title = title.map(str::to_string);
+        (true, self.upsert_workspace(workspace))
+    }
+
     /// Takes a workspace out of the directory and keeps it as archived. Its
     /// agents are the caller's to archive first. The removal names the
     /// project when no workspace is left in it.

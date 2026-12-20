@@ -1,4 +1,5 @@
-//! Prompt images, kept so every client can show them.
+//! Images, kept so every client can show them: those sent with a prompt, and
+//! those an agent's reply names ([`crate::reply_images`]).
 //!
 //! Paseo records only a prompt's text: its images go to the provider and
 //! no client but the sender ever sees them. Burrow keeps each image as a
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use burrow_provider::Image;
+use fleet::images::MAX_IMAGE_BYTES;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tracing::warn;
@@ -144,12 +146,47 @@ impl Attachments {
             .collect()
     }
 
+    /// Keeps a copy of the image file at `path`, when it is one a client can
+    /// show and is inside one of `folders`, links followed.
+    pub fn keep_file(&self, path: &Path, folders: &[PathBuf]) -> Result<PathBuf, String> {
+        use std::io::Read;
+        let file = path.canonicalize().map_err(|e| e.to_string())?;
+        let inside =
+            |folder: &PathBuf| (folder.canonicalize()).is_ok_and(|folder| file.starts_with(folder));
+        if !folders.iter().any(inside) {
+            return Err(OUTSIDE.into());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Opening a pipe would otherwise wait for a writer.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let opened = options.open(&file).map_err(|e| e.to_string())?;
+        if !opened.metadata().is_ok_and(|m| m.is_file()) {
+            return Err("not a regular file".into());
+        }
+        let mut bytes = Vec::new();
+        (opened.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(format!("over {MAX_IMAGE_BYTES} bytes"));
+        }
+        let mime_type = sniff(&bytes).ok_or("not an image")?;
+        self.keep_bytes(&bytes, extension(mime_type).ok_or("not an image type")?)
+    }
+
     fn keep_one(&self, image: &Image) -> Result<PathBuf, String> {
         let extension = extension(&image.mime_type).ok_or("not an image type")?;
         let bytes = STANDARD
             .decode(image.data.trim())
             .map_err(|e| e.to_string())?;
-        let hash: String = Sha256::digest(&bytes)
+        self.keep_bytes(&bytes, extension)
+    }
+
+    fn keep_bytes(&self, bytes: &[u8], extension: &str) -> Result<PathBuf, String> {
+        let hash: String = Sha256::digest(bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
@@ -162,7 +199,7 @@ impl Attachments {
             // whoever wrote it, is the image.
             let unique = uuid::Uuid::new_v4();
             let temp = self.dir.join(format!("{hash}.{extension}.{unique}.tmp"));
-            std::fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
+            std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
             if let Err(error) = std::fs::rename(&temp, &path) {
                 let _ = std::fs::remove_file(&temp);
                 if !path.is_file() {
@@ -275,6 +312,51 @@ mod tests {
             data: STANDARD.encode(data),
             mime_type: mime.into(),
         }
+    }
+
+    #[test]
+    fn a_file_is_kept_only_from_its_folders_and_only_if_it_is_an_image() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+        let (attachments, home) = scratch();
+        let (work, other) = (home.join("work"), home.join("other"));
+        for dir in [&work, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let put = |path: PathBuf, bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let folders = [work.clone(), home.join("missing")];
+        let keep = |path: &Path| attachments.keep_file(path, &folders);
+
+        let shot = put(work.join("shot.txt"), PNG);
+        let kept = keep(&shot).unwrap();
+        assert_eq!(kept.extension().unwrap(), "png", "by what it is");
+        std::fs::remove_file(&shot).unwrap();
+        let read = attachments.read("", &kept.to_string_lossy(), None).unwrap();
+        assert_eq!(read["content"], STANDARD.encode(PNG));
+
+        let secret = put(other.join("secret.png"), PNG);
+        assert_eq!(keep(&secret), Err(OUTSIDE.into()));
+        assert_eq!(keep(&work.join("../other/secret.png")), Err(OUTSIDE.into()));
+        assert!(keep(&work).is_err(), "a folder");
+        assert!(keep(&work.join("gone.png")).is_err());
+        assert!(keep(&put(work.join("notes.png"), b"password=1")).is_err());
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES as usize + 1, 0);
+        assert!(keep(&put(work.join("big.png"), &big)).is_err());
+        #[cfg(unix)]
+        {
+            let link = work.join("link.png");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert_eq!(keep(&link), Err(OUTSIDE.into()));
+            let pipe = work.join("pipe.png");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            if made.is_ok_and(|status| status.success()) {
+                assert!(keep(&pipe).is_err(), "and it does not wait");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

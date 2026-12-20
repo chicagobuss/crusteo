@@ -2886,7 +2886,7 @@ function hostEditor(box) {
     form.append(i);
   };
   field("name", "Name");
-  field("endpoint", "Address: host:port, or ssh://user@host");
+  field("endpoint", "Address: host:port, wss://host:port?pin=…, or ssh://user@host");
   field("password", "Daemon password (optional)", "password");
   const add = () => act("host_add", { action: "host_add", name: hostForm.name, endpoint: hostForm.endpoint, password: hostForm.password }, (r) => {
     if (r.ok) { hostForm.name = hostForm.endpoint = hostForm.password = ""; adding = false; }

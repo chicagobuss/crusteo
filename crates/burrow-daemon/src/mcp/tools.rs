@@ -1639,13 +1639,7 @@ impl Cx<'_> {
         };
         let renamed = self
             .daemon
-            .apply(|store| match store.workspaces.get(&id).cloned() {
-                Some(mut workspace) => {
-                    workspace.title = Some(title.clone());
-                    (true, store.upsert_workspace(workspace))
-                }
-                None => (false, Vec::new()),
-            });
+            .apply(|store| store.set_workspace_title(&id, Some(&title)));
         if !renamed {
             let archived = self
                 .daemon

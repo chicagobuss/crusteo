@@ -121,7 +121,7 @@ abstracting the executor; see open question 7.
 
 ### 3.1 Transport
 
-- One WebSocket per phone: `ws://<reef>/ws`, or `wss://` behind TLS (section 6).
+- One WebSocket per phone: `ws://<reef>/ws`, or `wss://` behind a TLS proxy (section 6).
 - Text frames only, one JSON object per frame. Every message has a `type`.
 - Phone frames are at most 64 KiB, except a `send` or `steer` with images once the hello was
   accepted, which may be 12 MiB. Before the hello a socket may send 64 KiB in all, and at most 16
@@ -783,7 +783,7 @@ row about 330 bytes, so a full list of 20 is under 7 KB.
 ### 3.15 Desktops in reef mode
 
 A crusteo desktop with `reef.json` in its data dir takes its hosts and labels from Reef over
-plain HTTP, gated by the device token (none with `--open`), and reaches every daemon through Reef
+HTTP, plain or over Reef's own TLS (section 7), gated by the device token (none with `--open`), and reaches every daemon through Reef
 (below). The token goes in an `Authorization: Bearer <token>` header, which a proxy's or Reef's own
 access log does not keep, as a URL is. `?t=<token>` is still read on `/api/*` for a desktop from
 before 0.2.0, and on `/image/`, where an `<img>` cannot send a header; a request with either, or
@@ -1070,7 +1070,8 @@ tailscale serve --bg --https=443 http://127.0.0.1:6798
 
 - Reef binds loopback by default. `tailscale serve` terminates TLS with a certificate for the
   machine's `*.ts.net` name and forwards to it, so only the tailnet reaches Reef and the phone
-  gets a real HTTPS origin (needed for push and home-screen install). Reef needs no TLS code.
+  gets a real HTTPS origin (needed for push and home-screen install). Reef's own TLS does not serve
+  a phone: its certificate is known by a pin, which browsers cannot check.
 - `--bind 0.0.0.0` serves a plain LAN or other private network over HTTP, which is fine where the
   network is locked down. Over plain HTTP everything works except system notifications, which
   need a secure origin (3.10).
@@ -1098,7 +1099,9 @@ Reef is meant for locked-down private networks; that is the decision for now.
   only to the fleet.
 - With `--open` there are no tokens: anyone who can reach Reef can act on any agent and add
   hosts.
-- Plain HTTP on any bind address is allowed.
+- Plain HTTP on any bind address is allowed, unless `--require-tls` refuses it from other machines.
+  The same port takes TLS (`crates/burrow-tls`, as Burrow's does), for desktops, which know Reef's
+  own certificate by its pin.
 - Image URLs carry the device token in their query (`/image/<key>?t=`), so it can show up in a
   proxy's logs or the browser's history; Reef's answers say `Referrer-Policy: no-referrer`. An
   `<img>` cannot send a header, so this stays. The `/api/*` routes, which desktops call from code,
