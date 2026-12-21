@@ -97,7 +97,7 @@ pocket:
   | **Paseo** | The reference app: sidebar, workspace header, tabs, conversation, composer, plus the New workspace, History (with archived agents) and Hosts screens. |
   | **Lanes** | Workspaces as cards in lanes grouped by label (individual labels, label combinations, or both), project, host or workspace. Expand a card to read and answer its conversation in place, relabel it, or archive it. Labels can be shown as bands. Optional coloured lanes and recency-tinted headers. |
   | **Fleet** | One column per host, every agent on it, most urgent first, with per-host state counts. Answer permission prompts and stop agents right from the cards. |
-  | **Board** | Every workspace as a card, in columns by state: Needs input, Failed, Ready to review, Working, Done. A card names its lane as Lanes does; the t1 picker narrows the Board to some lanes. |
+  | **Board** | Every workspace as a card, in columns by state: Needs input, Failed, Ready to review, Working, Done. A card names its lane as Lanes does; the t1 picker narrows the Board to some lanes. Sort orders each column, and each card shows the time it is sorted by. |
 
 - **History, docked.** The History button keeps every agent, latest first, at the window's right
   beside whatever layout is up; drag its edge to size it. A click on an agent shows it in the

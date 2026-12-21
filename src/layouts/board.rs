@@ -3,9 +3,12 @@
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Instant;
 
 use fleet::Bucket;
-use fleet::lanes::{BACKGROUND, BoardRows, CardIndex, CardLane, LaneKind, LaneState, UNPLACED};
+use fleet::lanes::{
+    BACKGROUND, BoardRows, BoardSort, CardIndex, CardLane, LaneKind, LaneState, UNPLACED,
+};
 use fleet::sidebar::{Filters, Grouping, SidebarRow, SidebarView};
 use gpui_kit::base::Selectable as _;
 use gpui_kit::component::Sizable;
@@ -14,13 +17,14 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::gpui::{
     AnyElement, AnyView, App, AppContext, ClickEvent, Context, CursorStyle, Div,
     InteractiveElement, IntoElement, ParentElement, Pixels, Render, Rgba, ScrollHandle,
-    ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
-    rgb,
+    ScrollWheelEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, Task, Window,
+    div, px, rgb,
 };
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::app::Core;
 use crate::app::nav::Picked;
+use crate::app::store::time_ago;
 use crate::layouts::columns::{self, COLUMNS_PADDING, ColumnWidth, SideScroll, edges};
 use crate::layouts::lanes::colors;
 use crate::theme::{self, palette, size};
@@ -45,6 +49,7 @@ pub struct Board {
     rows_scroll: ScrollHandle,
     /// The docked History's last pick this board scrolled to.
     revealed: u64,
+    ages_timer: Option<(Instant, Task<()>)>,
 }
 
 impl Board {
@@ -65,9 +70,11 @@ impl Board {
         let width = ColumnWidth::new("board", &core, window, cx);
         let filter = Rc::new(T1Filter { core: core.clone() });
         let rows = Rc::new(RowsToggle { core: core.clone() });
+        let sort = Rc::new(SortPicker { core: core.clone() });
         core.toolbars.update(cx, |registry, cx| {
             registry.register(filter);
             registry.register(rows);
+            registry.register(sort);
             cx.notify();
         });
         Self {
@@ -80,6 +87,7 @@ impl Board {
                 .collect(),
             rows_scroll: ScrollHandle::new(),
             revealed: 0,
+            ages_timer: None,
         }
     }
 }
@@ -150,6 +158,7 @@ impl Board {
             hide_background: !self.core.nav.read(cx).show_background(),
             ..Filters::default()
         };
+        let sort = self.core.nav.read(cx).board_sort;
         let (groups, pinned) = {
             let fleet = &self.core.store.read(cx).fleet;
             let chosen = &self.core.nav.read(cx).board_t1;
@@ -157,10 +166,14 @@ impl Board {
             let shown = |row: &SidebarRow| shown(row, picked, chosen, index);
             for (_, rows) in &mut view.groups {
                 rows.retain(shown);
+                sort.sort(rows, index);
             }
             view.pinned.retain(shown);
             (view.groups, view.pinned)
         };
+        let newest = (groups.iter().flat_map(|(_, rows)| rows).chain(&pinned))
+            .filter_map(|row| sort.time(row, index))
+            .max();
         let gap = self.width.gap(cx);
         let mut strip = div()
             .id("board-columns")
@@ -209,7 +222,7 @@ impl Board {
             for row in &rows {
                 let lane = (index.card(&row.host, &row.workspace_id))
                     .and_then(|card| self.lane_line(&card.lane, cx));
-                list = list.child(self.card(row, lane, is_picked(row, picked), cx));
+                list = list.child(self.card(row, lane, index, is_picked(row, picked), cx));
             }
             let body = div()
                 .relative()
@@ -252,6 +265,7 @@ impl Board {
                     .child(body),
             );
         }
+        self.keep_ages_current(newest, cx);
         strip
     }
 
@@ -278,6 +292,7 @@ impl Board {
             for row in &mut rows {
                 for (_, cards) in &mut row.columns {
                     cards.retain(|card| shown(card, picked, &nav.board_t1, index));
+                    nav.board_sort.sort(cards, index);
                 }
             }
             rows.retain(|row| !row.is_empty() && !store.hides_name(&row.title));
@@ -380,7 +395,7 @@ impl Board {
                     .flex_col()
                     .gap(px(6.));
                 for card in cards {
-                    cell = cell.child(self.card(card, None, is_picked(card, picked), cx));
+                    cell = cell.child(self.card(card, None, index, is_picked(card, picked), cx));
                 }
                 cells = cells.child(cell);
             }
@@ -394,6 +409,12 @@ impl Board {
                     .child(cells),
             );
         }
+        let sort = self.core.nav.read(cx).board_sort;
+        let newest = (rows.iter().flat_map(|row| &row.columns))
+            .flat_map(|(_, cards)| cards)
+            .filter_map(|card| sort.time(card, index))
+            .max();
+        self.keep_ages_current(newest, cx);
         let sheet_width =
             px(COLUMNS_PADDING * 2.) + width * count as f32 + gap * (count - 1) as f32;
         div()
@@ -422,10 +443,14 @@ impl Board {
         &self,
         row: &SidebarRow,
         lane: Option<AnyElement>,
+        index: &CardIndex,
         singled: bool,
         cx: &App,
     ) -> impl IntoElement + use<> {
         let p = palette();
+        let age = (self.core.nav.read(cx).board_sort.time(row, index))
+            .map(time_ago)
+            .filter(|ago| !ago.is_empty());
         let core = self.core.clone();
         let host = row.host.clone();
         let host_name = self.core.store.read(cx).fleet.host_name(&host).to_string();
@@ -470,7 +495,12 @@ impl Board {
                     .gap(px(6.))
                     .text_size(size::sm())
                     .text_color(p.muted)
-                    .child(div().truncate().child(row.project_name.clone()))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(row.project_name.clone()),
+                    )
                     .child("·")
                     .child(host_name)
                     .when(row.additions + row.deletions > 0, |d| {
@@ -484,6 +514,10 @@ impl Board {
                                 .text_color(p.status_danger)
                                 .child(format!("-{}", row.deletions)),
                         )
+                    })
+                    .when_some(age, |line, age| {
+                        line.child(div().flex_1())
+                            .child(div().flex_shrink_0().text_color(p.extra_muted).child(age))
                     }),
             )
             .on_click(move |_: &ClickEvent, _, cx| {
@@ -552,6 +586,29 @@ impl Board {
                 .into_any_element(),
         )
     }
+
+    /// Draws again now and then while drawn, so the cards' "3m ago"s keep
+    /// up when nothing in the fleet changes, as the Fleet layout's do.
+    fn keep_ages_current(&mut self, newest: Option<&str>, cx: &mut Context<Self>) {
+        let after = newest
+            .and_then(|at| fleet::clock::ago_redraw_after(at, crate::app::store::now_millis()));
+        let Some(after) = after else {
+            return;
+        };
+        let due = Instant::now() + after;
+        let queued = self.ages_timer.as_ref().map(|(due, _)| *due);
+        if !fleet::clock::ages_timer_needs_replacing(queued, due) {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ages_timer = None;
+                cx.notify();
+            });
+        });
+        self.ages_timer = Some((due, task));
+    }
 }
 
 fn is_picked(row: &SidebarRow, picked: Option<&Picked>) -> bool {
@@ -618,6 +675,57 @@ impl crate::toolbars::ToolbarItem for RowsToggle {
                     grouping.label().to_lowercase()
                 ))
                 .on_click(move |_, _, cx| nav.update(cx, |nav, cx| nav.set_board_rows(!on, cx)))
+                .into_any_element(),
+        )
+    }
+}
+
+struct SortPicker {
+    core: Core,
+}
+
+impl crate::toolbars::ToolbarItem for SortPicker {
+    fn id(&self) -> &str {
+        "board.sort"
+    }
+    fn title(&self) -> SharedString {
+        "Board: sort".into()
+    }
+    fn home(&self) -> (&'static str, crate::toolbars::Side) {
+        (crate::toolbars::LAYOUT, crate::toolbars::Side::Left)
+    }
+    fn order(&self) -> i32 {
+        2
+    }
+    fn shows_in(&self, layout: &str, _: &App) -> bool {
+        layout == "board"
+    }
+    fn render(&self, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        let p = palette();
+        let nav = self.core.nav.clone();
+        let current = nav.read(cx).board_sort;
+        Some(
+            Button::new("board-sort")
+                .ghost()
+                .xsmall()
+                .tooltip("How each column orders its cards")
+                .child(div().text_color(p.muted).child("Sort"))
+                .child(div().text_color(p.foreground).child(current.label()))
+                .child(ui::icon("chevron-down", 12., p.muted))
+                .dropdown_menu(move |mut menu, _, cx| {
+                    let current = nav.read(cx).board_sort;
+                    for sort in BoardSort::ALL {
+                        let nav = nav.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(sort.label())
+                                .checked(sort == current)
+                                .on_click(move |_, _, cx| {
+                                    nav.update(cx, |nav, cx| nav.set_board_sort(sort, cx))
+                                }),
+                        );
+                    }
+                    menu
+                })
                 .into_any_element(),
         )
     }

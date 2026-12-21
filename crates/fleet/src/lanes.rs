@@ -280,6 +280,25 @@ pub struct Card {
     /// for an agent without one and for a workspace without agents; only
     /// [`BACKGROUND`] for a background workspace, as in [`filter_keys`].
     pub t1: BTreeSet<String>,
+    /// Its agents' latest [`Agent::activity_at`] and earliest `createdAt`:
+    /// a workspace is sent with neither.
+    pub activity_at: Option<String>,
+    pub created_at: Option<String>,
+}
+
+impl Card {
+    fn new(lane: CardLane, t1: BTreeSet<String>, agents: &[&Agent]) -> Self {
+        let activity = agents.iter().filter_map(|agent| agent.activity_at());
+        let created = agents
+            .iter()
+            .filter_map(|agent| agent.created_at.as_deref());
+        Self {
+            lane,
+            t1,
+            activity_at: activity.max().map(str::to_string),
+            created_at: created.min().map(str::to_string),
+        }
+    }
 }
 
 /// Every workspace's card, and the t1s a filter can offer, from one pass
@@ -306,10 +325,11 @@ impl CardIndex {
             for (id, workspace) in &host.directory.workspaces {
                 let mine = agents.remove(id.as_str()).unwrap_or_default();
                 let card = if workspace.background {
-                    Card {
-                        lane: Slot::background().card_lane(0),
-                        t1: BTreeSet::from([BACKGROUND.to_string()]),
-                    }
+                    Card::new(
+                        Slot::background().card_lane(0),
+                        BTreeSet::from([BACKGROUND.to_string()]),
+                        &mine,
+                    )
                 } else {
                     t1s.extend(mine.iter().filter_map(|agent| t1_of(agent)));
                     card_of(fleet, workspace, &mine)
@@ -346,10 +366,7 @@ fn card_of(fleet: &Fleet, workspace: &Workspace, agents: &[&Agent]) -> Card {
             .then(a.id.cmp(&b.id))
     });
     let Some(first) = first else {
-        return Card {
-            lane: Slot::unplaced().card_lane(0),
-            t1,
-        };
+        return Card::new(Slot::unplaced().card_lane(0), t1, agents);
     };
     let found = Some(workspace);
     let lane = agent_slot(fleet, found, first);
@@ -358,10 +375,7 @@ fn card_of(fleet: &Fleet, workspace: &Workspace, agents: &[&Agent]) -> Card {
         .filter(|key| *key != lane.key)
         .collect::<BTreeSet<_>>()
         .len();
-    Card {
-        lane: lane.card_lane(others),
-        t1,
-    }
+    Card::new(lane.card_lane(others), t1, agents)
 }
 
 fn t1_of(agent: &Agent) -> Option<String> {
@@ -475,6 +489,64 @@ impl BoardRows {
             }
         }
         out
+    }
+}
+
+/// How the Board orders the cards in each column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardSort {
+    #[default]
+    NewestInColumn,
+    LongestInColumn,
+    Activity,
+    NewestWorkspace,
+    Name,
+}
+
+impl BoardSort {
+    pub const ALL: [BoardSort; 5] = [
+        BoardSort::NewestInColumn,
+        BoardSort::LongestInColumn,
+        BoardSort::Activity,
+        BoardSort::NewestWorkspace,
+        BoardSort::Name,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BoardSort::NewestInColumn => "Newest in column",
+            BoardSort::LongestInColumn => "Longest in column",
+            BoardSort::Activity => "Last activity",
+            BoardSort::NewestWorkspace => "Newest workspace",
+            BoardSort::Name => "Name A–Z",
+        }
+    }
+
+    /// The time a card shows, so its place in the column can be read off
+    /// it: the one this order goes by, or when it entered the column.
+    pub fn time<'a>(self, row: &'a SidebarRow, index: &'a CardIndex) -> Option<&'a str> {
+        let card = || index.card(&row.host, &row.workspace_id);
+        match self {
+            BoardSort::Activity => card().and_then(|card| card.activity_at.as_deref()),
+            BoardSort::NewestWorkspace => card().and_then(|card| card.created_at.as_deref()),
+            _ => row.status_entered_at.as_deref(),
+        }
+    }
+
+    /// Orders one column's cards. Ties, and the default, go as the sidebar
+    /// orders a status group; a card without the time goes last.
+    pub fn sort(self, cards: &mut [SidebarRow], index: &CardIndex) {
+        cards.sort_by(|a, b| {
+            let (at, bt) = (self.time(a, index), self.time(b, index));
+            let first = match self {
+                BoardSort::NewestInColumn => std::cmp::Ordering::Equal,
+                BoardSort::LongestInColumn => (at.is_none(), at).cmp(&(bt.is_none(), bt)),
+                BoardSort::Activity | BoardSort::NewestWorkspace => bt.cmp(&at),
+                BoardSort::Name => natural(&a.title, &b.title),
+            };
+            first.then_with(|| status_order(a, b))
+        });
     }
 }
 
@@ -2419,6 +2491,57 @@ mod tests {
             .map(|(_, name)| name)
             .collect();
         assert_eq!(names, ["work", "home"], "styled first, as Lanes sorts them");
+    }
+
+    #[test]
+    fn a_board_column_sorts_by_the_time_its_cards_show() {
+        let (mut fleet, h) = card_fixture();
+        let dir = &mut fleet.host_mut(&h).unwrap().directory;
+        for (agent, created) in [
+            ("busy", "2026-09-03T00:00:00Z"),
+            ("asks", "2026-09-01T00:00:00Z"),
+            ("loose", "2026-09-05T00:00:00Z"),
+            ("only", "2026-09-02T00:00:00Z"),
+        ] {
+            dir.agents.get_mut(agent).unwrap().created_at = Some(created.into());
+        }
+        for (agent, active) in [
+            ("helper", "2026-10-02T06:00:00Z"),
+            ("only", "2026-10-02T02:00:00Z"),
+        ] {
+            dir.agents.get_mut(agent).unwrap().updated_at = Some(active.into());
+        }
+        let index = CardIndex::build(&fleet);
+        let view = SidebarView::build(&fleet, Grouping::Project, &Filters::default());
+        let mut cards: Vec<SidebarRow> = view.projects.into_iter().flat_map(|p| p.rows).collect();
+        for card in &mut cards {
+            card.status_entered_at = match card.title.as_str() {
+                "w" => Some("2026-10-02T03:00:00Z".into()),
+                "bg" => Some("2026-10-02T02:00:00Z".into()),
+                "solo" => Some("2026-10-02T01:00:00Z".into()),
+                _ => None,
+            };
+        }
+        let mut order = |sort: BoardSort| -> Vec<String> {
+            sort.sort(&mut cards, &index);
+            cards.iter().map(|card| card.title.clone()).collect()
+        };
+        assert_eq!(
+            order(BoardSort::NewestInColumn),
+            ["w", "bg", "solo", "empty"]
+        );
+        assert_eq!(
+            order(BoardSort::LongestInColumn),
+            ["solo", "bg", "w", "empty"]
+        );
+        // A workspace's latest agent counts, though one of `w`'s is older
+        // than `solo`'s; its first-made one dates it.
+        assert_eq!(order(BoardSort::Activity), ["bg", "w", "solo", "empty"]);
+        assert_eq!(
+            order(BoardSort::NewestWorkspace),
+            ["solo", "w", "bg", "empty"]
+        );
+        assert_eq!(order(BoardSort::Name), ["bg", "empty", "solo", "w"]);
     }
 
     #[test]
