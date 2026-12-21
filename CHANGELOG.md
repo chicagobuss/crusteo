@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **The Board's columns can be sorted.** Sort, in the Board's toolbar, orders each column by
+  newest in column (the order until now), longest in column, last activity, newest workspace or
+  name, and is kept across restarts. Each card shows the time its order goes by, such as how long
+  ago it entered its column. A workspace's activity is its latest agent's, and its age its first
+  agent's, as a workspace is sent with neither.
+
 ### Changed
 
 - `reef --demo` files each workspace's agents in one lane, so the Board's cards name a lane that

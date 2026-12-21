@@ -275,6 +275,7 @@ pub struct UiState {
     pub agent_choices: std::collections::BTreeMap<String, fleet::creation::AgentChoice>,
     /// The Board split into one row per Lanes lane.
     pub board_rows: bool,
+    pub board_sort: fleet::lanes::BoardSort,
 }
 
 pub fn load_ui() -> UiState {

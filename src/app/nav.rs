@@ -295,6 +295,7 @@ pub struct Nav {
     pub board_t1: BTreeSet<String>,
     /// The Board split into one row per lane, as Lanes groups them.
     pub board_rows: bool,
+    pub board_sort: fleet::lanes::BoardSort,
     /// Workspaces pinned to the top of their lane, as [`workspace_key`]s.
     pub pinned_workspaces: BTreeSet<String>,
     /// The card order the user gave inside a workspace's box.
@@ -439,6 +440,7 @@ impl Nav {
             lane_filter: LaneFilter::default(),
             board_t1: BTreeSet::new(),
             board_rows: ui.board_rows,
+            board_sort: ui.board_sort,
             pinned_workspaces: ui.pinned_workspaces.into_iter().collect(),
             card_order: ui.card_order,
             ordering_revision: 0,
@@ -580,6 +582,7 @@ impl Nav {
             add_project_host: self.add_project_host.clone(),
             agent_choices: self.agent_choices.clone(),
             board_rows: self.board_rows,
+            board_sort: self.board_sort,
         };
         config::save_ui(&ui);
     }
@@ -1167,6 +1170,14 @@ impl Nav {
     pub fn set_board_rows(&mut self, rows: bool, cx: &mut Context<Self>) {
         if self.board_rows != rows {
             self.board_rows = rows;
+            self.save();
+            cx.notify();
+        }
+    }
+
+    pub fn set_board_sort(&mut self, sort: fleet::lanes::BoardSort, cx: &mut Context<Self>) {
+        if self.board_sort != sort {
+            self.board_sort = sort;
             self.save();
             cx.notify();
         }
