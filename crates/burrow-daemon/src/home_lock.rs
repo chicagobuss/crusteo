@@ -94,7 +94,9 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
         assert!(refused.to_string().contains("already runs on"), "{refused}");
         drop(first);
-        assert!(take_within(&home, Duration::ZERO).unwrap().is_some());
+        // Not at once: a child another test is starting holds a copy of the
+        // lock's file until it execs, and the lock goes with the last copy.
+        assert!(take_within(&home, STOPPING).unwrap().is_some());
         std::fs::remove_dir_all(&home).unwrap();
     }
 
